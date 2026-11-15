@@ -129,7 +129,7 @@ export const ConnectionStatusIndicator: React.FC = () => {
           <>
             <WifiOff className="w-3.5 h-3.5 text-rose-400 animate-bounce" />
             <span className="text-[11px] font-bold text-rose-300">{t("connection.disconnectedBadge")}</span>
-            <span className="bg-rose-500 text-white rounded px-1.5 py-0.2 text-[10px] ml-0.5">{t("connection.reconnectBtn")}</span>
+            <span className="bg-rose-500 text-white rounded px-1.5 py-0.5 text-[10px] ml-0.5">{t("connection.reconnectBtn")}</span>
           </>
         )}
       </button>
@@ -141,7 +141,7 @@ export const ConnectionStatusIndicator: React.FC = () => {
             className="fixed inset-0 z-40"
             onClick={() => setIsOpen(false)}
           />
-          <div className="absolute right-0 top-full mt-1.5 w-76 bg-surface border border-border rounded-lg shadow-2xl p-3 z-50 text-textPrimary text-xs space-y-3 backdrop-blur-md animate-in fade-in zoom-in-95 duration-100">
+          <div className="absolute right-0 top-full mt-1.5 w-72 bg-surface border border-border rounded-lg shadow-2xl p-3 z-50 text-textPrimary text-xs space-y-3 backdrop-blur-md animate-in fade-in zoom-in-95 duration-100">
             <div className="flex items-center justify-between border-b border-border pb-2">
               <span className="font-semibold text-textPrimary flex items-center gap-1.5">
                 {isConnected ? (
@@ -191,7 +191,7 @@ export const ConnectionStatusIndicator: React.FC = () => {
                   <button
                     onClick={handleLaunchServer}
                     disabled={isLaunching || isConnecting}
-                    className="w-full flex items-center justify-center gap-1.5 bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-medium py-1.5 px-2 rounded shadow-xs cursor-pointer transition active:scale-98"
+                    className="w-full flex items-center justify-center gap-1.5 bg-accent hover:bg-accent/90 disabled:opacity-50 text-white font-medium py-1.5 px-2 rounded shadow-xs cursor-pointer transition active:scale-95"
                     title="バックエンドサーバーのみを起動（クライアントは多重起動しません）"
                   >
                     {isLaunching ? (

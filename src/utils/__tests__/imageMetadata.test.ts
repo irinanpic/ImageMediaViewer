@@ -115,4 +115,65 @@ describe("imageMetadata 多言語化およびメタデータ解析テスト", ()
     const metaEn = analyzeImageMetadata(detail, t);
     expect(metaEn.compressionRatioDisplay).toBe("Unable to calculate (resolution unknown)");
   });
+
+  /**
+   * カメラRAW 9形式のフォーマット名・圧縮方式（日本語 / 英語 / t省略）テスト
+   *
+   * 変更理由: format.raw ビルトインプラグイン対応に伴い、9メーカーすべてのRAW拡張子で
+   * 詳細パネル表記および多言語圧縮方式が正しく算出されることを検証する。
+   */
+  const rawFormatCases = [
+    { ext: "arw", expected: "RAW (Sony ARW)", samplePath: "/photos/DSC00001.ARW" },
+    { ext: "cr2", expected: "RAW (Canon CR2)", samplePath: "/photos/IMG_0001.cr2" },
+    { ext: "cr3", expected: "RAW (Canon CR3)", samplePath: "/photos/IMG_0002.CR3" },
+    { ext: "nef", expected: "RAW (Nikon NEF)", samplePath: "/photos/DSC_0001.nef" },
+    { ext: "raf", expected: "RAW (Fujifilm RAF)", samplePath: "/photos/DSCF0001.RAF" },
+    { ext: "orf", expected: "RAW (OM / Olympus ORF)", samplePath: "/photos/P1010001.orf" },
+    { ext: "rw2", expected: "RAW (Panasonic RW2)", samplePath: "/photos/P1000001.RW2" },
+    { ext: "pef", expected: "RAW (Pentax PEF)", samplePath: "/photos/IMGP0001.pef" },
+    { ext: "dng", expected: "RAW (Adobe DNG)", samplePath: "/photos/L1000001.DNG" },
+  ] as const;
+
+  it.each(rawFormatCases)(
+    "RAW拡張子 $ext に対して正規化フォーマット名 $expected が算出されること",
+    ({ ext, expected, samplePath }) => {
+      expect(getImageFormatName(ext)).toBe(expected);
+      expect(getImageFormatName(ext.toUpperCase())).toBe(expected);
+      expect(getImageFormatName(null, samplePath)).toBe(expected);
+      expect(getImageFormatName(undefined, samplePath)).toBe(expected);
+    }
+  );
+
+  it.each(rawFormatCases)(
+    "RAWフォーマット $expected の圧縮方式が日本語・英語・t省略時で正しく返ること",
+    ({ expected }) => {
+      useAppStore.setState({ locale: "ja" });
+      expect(getCompressionType(expected, t)).toBe("カメラRAW (センサー記録データ)");
+
+      useAppStore.setState({ locale: "en" });
+      expect(getCompressionType(expected, t)).toBe("Camera RAW (Sensor Data)");
+
+      expect(getCompressionType(expected)).toBe("カメラRAW (センサー記録データ)");
+    }
+  );
+
+  it("RAW画像メタデータの包括解析が多言語で正しく動作すること", () => {
+    const detail = {
+      width: 6000,
+      height: 4000,
+      fileSize: 24 * 1024 * 1024,
+      format: "arw",
+      filePath: "/photos/DSC00001.ARW",
+    };
+
+    useAppStore.setState({ locale: "ja" });
+    const metaJa = analyzeImageMetadata(detail, t);
+    expect(metaJa.formatName).toBe("RAW (Sony ARW)");
+    expect(metaJa.compressionType).toBe("カメラRAW (センサー記録データ)");
+
+    useAppStore.setState({ locale: "en" });
+    const metaEn = analyzeImageMetadata(detail, t);
+    expect(metaEn.formatName).toBe("RAW (Sony ARW)");
+    expect(metaEn.compressionType).toBe("Camera RAW (Sensor Data)");
+  });
 });

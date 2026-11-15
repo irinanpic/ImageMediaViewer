@@ -1349,6 +1349,37 @@ fn handle_http_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
                         }
                     }
 
+                    (Method::Post, "/api/bookmarks/resolve") => {
+                        let mut body_str = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body_str);
+                        #[derive(serde::Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct ResolveBookmarkReq {
+                            image_id: Option<i64>,
+                            file_path: Option<String>,
+                            folder_id: Option<i64>,
+                            sort: Option<crate::models::TimelineSort>,
+                            filter: Option<crate::models::TimelineFilter>,
+                        }
+                        match serde_json::from_str::<ResolveBookmarkReq>(&body_str) {
+                            Ok(req) => match state.db.reader() {
+                                Ok(conn) => match crate::db::repo::resolve_bookmark_target(
+                                    &conn,
+                                    req.image_id,
+                                    req.file_path.as_deref(),
+                                    req.folder_id,
+                                    req.sort,
+                                    req.filter.as_ref(),
+                                ) {
+                                    Ok(resolved) => json_response(&resolved, 200),
+                                    Err(e) => error_response(AppError::from(e), 500),
+                                },
+                                Err(e) => error_response(AppError::from(e), 500),
+                            },
+                            Err(_) => error_response(AppError::invalid_argument("無効なJSON"), 400),
+                        }
+                    }
+
                     (Method::Delete, p) if p.starts_with("/api/bookmarks/") => {
                         let id = p.trim_start_matches("/api/bookmarks/");
                         if !id.is_empty() {

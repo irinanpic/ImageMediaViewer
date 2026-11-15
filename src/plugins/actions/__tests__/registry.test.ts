@@ -4,12 +4,18 @@ import {
   createCustomActionPlugin,
   createDynamicPluginAction,
   ContextMenuRegistry,
+  executeSimilarImageSearch,
   isPluginIdEnabled,
+  resolveSearchEngines,
 } from "../registry";
 import { backendApi } from "../../../lib/ipc";
 import type { ImageRecord } from "../../../types/generated/ImageRecord";
 import type { ImageDetail } from "../../../types/generated/ImageDetail";
-import type { AppSettings, CustomContextMenuItem } from "../../../types/settings";
+import {
+  DEFAULT_IMAGE_SEARCH_ENGINES,
+  type AppSettings,
+  type CustomContextMenuItem,
+} from "../../../types/settings";
 
 describe("ContextMenuRegistry & Plugins", () => {
   const dummyRecord: ImageRecord = {
@@ -322,5 +328,52 @@ describe("ContextMenuRegistry & Plugins", () => {
 
     expect(isPluginIdEnabled("archive.zip", ["archive.*"])).toBe(true);
     expect(isPluginIdEnabled("archive.zip", ["archive.*", "!archive.zip"])).toBe(false);
+  });
+
+  it("action.search_similar_web が sourceUrl の有無に応じて URL テンプレート検索とクリップボード貼り付け検索を自動分岐すること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+
+      // 1. sourceUrl が http(s) で存在する場合: クリップボードにコピーしつつ urlTemplate で直接検索を開く
+      const webDetail: ImageDetail = {
+        ...dummyJpgDetail,
+        sourceUrl: "https://example.com/illust/123.jpg",
+      };
+      await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja");
+      expect(copySpy).toHaveBeenCalledWith(1);
+      expect(openUrlSpy).toHaveBeenCalledWith(
+        `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(
+          "https://example.com/illust/123.jpg"
+        )}`
+      );
+
+      openUrlSpy.mockClear();
+
+      // 2. ローカルファイル（sourceUrl なし）の場合: クリップボードへコピーして pasteUrl を開く
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+      expect(openUrlSpy).toHaveBeenCalledWith("https://www.google.com/?olud");
+
+      // 3. resolveSearchEngines が有効エンジンとデフォルトエンジンを正しく解決すること
+      const resolved = resolveSearchEngines({
+        stay_in_tray: true,
+        locale: "ja",
+        enabled_plugins: ["*"],
+        custom_context_menu_items: [],
+        default_search_engine_id: "saucenao",
+        image_search_engines: DEFAULT_IMAGE_SEARCH_ENGINES,
+      });
+      expect(resolved.defaultEngine?.id).toBe("saucenao");
+      expect(resolved.enabledEngines.length).toBe(4);
+    } finally {
+      copySpy.mockRestore();
+      openUrlSpy.mockRestore();
+    }
   });
 });

@@ -130,12 +130,12 @@ export const LogViewerModal: React.FC = () => {
     try {
       const res = await backendApi.openLogFolder();
       if (res.path) {
-        setActionMessage(t("logModal.openedFolderMsg", { path: res.path }));
+        setActionMessage(t("logModal.openedLogFolderMsg", { path: res.path }));
         setTimeout(() => setActionMessage(null), 4000);
       }
     } catch (e: unknown) {
       const err = e as { message?: string };
-      setActionMessage(t("logModal.openFolderFailedMsg", { err: err?.message || String(e) }));
+      setActionMessage(t("logModal.openLogFolderFailedMsg", { error: err?.message || String(e) }));
       setTimeout(() => setActionMessage(null), 4000);
     }
   };
@@ -150,7 +150,7 @@ export const LogViewerModal: React.FC = () => {
       await fetchData();
     } catch (e: unknown) {
       const err = e as { message?: string };
-      setActionMessage(t("logModal.retryErrorMsg", { err: err?.message || String(e) }));
+      setActionMessage(t("logModal.retryFailedMsg", { error: err?.message || String(e) }));
       setTimeout(() => setActionMessage(null), 4000);
     } finally {
       setIsLoading(false);
@@ -195,7 +195,7 @@ export const LogViewerModal: React.FC = () => {
               <AlertTriangle className="w-3.5 h-3.5" />
               <span>{t("logModal.tabFailedImages")}</span>
               <span
-                className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
                   failedImages.length > 0
                     ? "bg-amber-500/20 text-amber-400"
                     : "bg-surfaceLight text-textSecondary"
@@ -215,7 +215,7 @@ export const LogViewerModal: React.FC = () => {
             >
               <Info className="w-3.5 h-3.5" />
               <span>{t("logModal.tabSystemLogs")}</span>
-              <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-surfaceLight text-textSecondary">
+              <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-surfaceLight text-textSecondary">
                 {logs.length}
               </span>
             </button>
@@ -268,17 +268,17 @@ export const LogViewerModal: React.FC = () => {
                 title={t("logModal.copyLogsTooltip")}
               >
                 {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{isCopied ? t("logModal.copiedBtn") : t("logModal.copyLogsBtn")}</span>
+                <span>{isCopied ? t("logModal.copyLogsDone") : t("logModal.copyLogsBtn")}</span>
               </button>
             )}
 
             <button
               onClick={handleOpenLogFolder}
               className="flex items-center gap-1 px-2.5 py-1 text-xs rounded bg-surfaceLight hover:bg-surfaceLight/80 text-textPrimary border border-border transition"
-              title={t("logModal.openFolderTooltip")}
+              title={t("logModal.openLogFolderTooltip")}
             >
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>{t("logModal.openFolderBtn")}</span>
+              <span>{t("logModal.openLogFolderBtn")}</span>
             </button>
           </div>
         </div>
@@ -299,7 +299,7 @@ export const LogViewerModal: React.FC = () => {
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs text-textSecondary leading-relaxed">
-                  {t("logModal.failedReasonDesc")}
+                  {t("logModal.failedDesc")}
                 </p>
                 {failedImages.length > 0 && (
                   <button
@@ -316,16 +316,16 @@ export const LogViewerModal: React.FC = () => {
               {failedImages.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-16 text-center text-textSecondary">
                   <Check className="w-10 h-10 text-emerald-400 mb-2" />
-                  <p className="text-sm font-medium text-textPrimary">{t("logModal.noFailedImagesTitle")}</p>
-                  <p className="text-xs mt-1">{t("logModal.noFailedImagesDesc")}</p>
+                  <p className="text-sm font-medium text-textPrimary">{t("logModal.noFailedImages")}</p>
+                  <p className="text-xs mt-1">{t("logModal.noFailedImagesSub")}</p>
                 </div>
               ) : (
                 <div className="border border-border rounded-lg overflow-hidden bg-surface">
                   <div className="grid grid-cols-[1fr_80px_100px_90px] px-4 py-2 bg-surfaceLight/50 border-b border-border text-[11px] font-semibold text-textSecondary uppercase tracking-wider">
-                    <div>{t("logModal.colPath")}</div>
+                    <div>{t("logModal.colFilePath")}</div>
                     <div className="text-right">{t("logModal.colSize")}</div>
                     <div className="text-center">{t("logModal.colFormat")}</div>
-                    <div className="text-right">{t("logModal.colActions")}</div>
+                    <div className="text-right">{t("logModal.colAction")}</div>
                   </div>
                   <div className="divide-y divide-border/60">
                     {failedImages.map((item) => (
@@ -336,8 +336,8 @@ export const LogViewerModal: React.FC = () => {
                         <div className="truncate pr-2" title={item.filePath}>
                           <span className="text-textPrimary">{item.filePath}</span>
                           {item.fileSize === 0 && (
-                            <span className="ml-2 text-[10px] text-rose-400 font-sans font-medium bg-rose-500/10 px-1.5 py-0.2 rounded border border-rose-500/20">
-                              {t("logModal.zeroByteBadge")}
+                            <span className="ml-2 text-[10px] text-rose-400 font-sans font-medium bg-rose-500/10 px-1.5 py-0.5 rounded border border-rose-500/20">
+                              {t("logModal.zeroByteFile")}
                             </span>
                           )}
                         </div>
@@ -351,9 +351,9 @@ export const LogViewerModal: React.FC = () => {
                           <button
                             onClick={() => backendApi.revealInFileManager(item.id)}
                             className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
-                            title={t("logModal.revealTooltip")}
+                            title={t("logModal.revealFileTooltip")}
                           >
-                            <span>{t("logModal.actionReveal")}</span>
+                            <span>{t("logModal.revealFile")}</span>
                             <ExternalLink className="w-3 h-3" />
                           </button>
                         </div>
@@ -366,7 +366,7 @@ export const LogViewerModal: React.FC = () => {
           ) : (
             <div className="h-full flex flex-col space-y-2">
               <div className="flex items-center justify-between text-xs text-textSecondary">
-                <span>{t("logModal.recentLogsCount", { count: filteredLogs.length })}</span>
+                <span>{t("logModal.recentLogsHeader", { count: filteredLogs.length })}</span>
                 <span className="text-[11px]">{t("logModal.logStoragePath")}</span>
               </div>
 
@@ -379,7 +379,7 @@ export const LogViewerModal: React.FC = () => {
                     return (
                       <div key={idx} className="flex items-start gap-2 hover:bg-surfaceLight/30 px-1 py-0.5 rounded">
                         <span className="text-textSecondary/70 shrink-0 text-[10px] pt-0.5">{log.timestamp}</span>
-                        <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold shrink-0 ${getLevelBadgeClass(log.level)}`}>
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${getLevelBadgeClass(log.level)}`}>
                           {log.level}
                         </span>
                         <span className="text-accent/80 shrink-0 max-w-[140px] truncate" title={log.target}>
@@ -402,7 +402,7 @@ export const LogViewerModal: React.FC = () => {
 
         {/* フッター */}
         <div className="px-5 py-2.5 border-t border-border bg-surfaceLight/20 flex items-center justify-between text-xs text-textSecondary">
-          <span>{t("logModal.closeHint")}</span>
+          <span>{t("logModal.footerHint")}</span>
           <button
             onClick={closeLogModal}
             className="px-4 py-1.5 rounded-lg bg-surfaceLight hover:bg-surfaceLight/80 text-textPrimary border border-border transition text-xs font-medium"

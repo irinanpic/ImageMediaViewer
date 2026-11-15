@@ -338,5 +338,25 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<()> {
         info!("Completed migration v10 (user_version = 10)");
     }
 
+    if current_version < 11 {
+        info!("Applying migration v11...");
+        let tx = conn.transaction()?;
+
+        // しおり（ブックマーク）がタイムライン連番ではなく特定の画像ID・ファイルパスを記憶できるよう拡張
+        // 変更理由: 画像追加等でタイムライン上の通し番号がずれても、対象画像の現在位置へ正確に復帰できるようにするため
+        tx.execute(
+            "ALTER TABLE bookmarks ADD COLUMN image_id INTEGER;",
+            [],
+        )?;
+        tx.execute(
+            "ALTER TABLE bookmarks ADD COLUMN file_path TEXT;",
+            [],
+        )?;
+
+        tx.pragma_update(None, "user_version", 11)?;
+        tx.commit()?;
+        info!("Completed migration v11 (user_version = 11)");
+    }
+
     Ok(())
 }

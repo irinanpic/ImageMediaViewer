@@ -498,7 +498,7 @@ export const ImageViewerModal: React.FC = () => {
           <ImageDetailPanel
             detail={detail}
             onClose={() => setShowInfo(false)}
-            className="w-84 max-w-[90vw] max-h-[85vh] overflow-y-auto"
+            className="w-80 sm:w-96 max-w-[90vw] max-h-[85vh] overflow-y-auto"
           />
         </div>
       )}

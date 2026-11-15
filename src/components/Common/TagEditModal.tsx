@@ -4,6 +4,7 @@ import { backendApi } from "../../lib/ipc";
 import { useTranslation } from "../../locales";
 import { useAppStore } from "../../store";
 import type { ImageTagAssignment } from "../../types/filter";
+import { confirmDialog } from "../../utils/dialog";
 
 /**
  * 新規タグ作成時のプリセットカラーパレット
@@ -138,11 +139,11 @@ export const TagEditModal: React.FC = () => {
   const handleDeleteTag = async (e: React.MouseEvent, item: ImageTagAssignment) => {
     e.stopPropagation();
     if (isBusy) return;
-    if (
-      typeof window !== "undefined" &&
-      typeof window.confirm === "function" &&
-      !window.confirm(t("tagModal.deleteTagConfirm", { name: item.name }))
-    ) {
+    // 変更理由: Tauri v2 の window.confirm 不具合を回避するため共通の confirmDialog を使用
+    const confirmed = await confirmDialog(
+      t("tagModal.deleteTagConfirm", { name: item.name })
+    );
+    if (!confirmed) {
       return;
     }
 

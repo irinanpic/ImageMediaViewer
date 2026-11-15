@@ -1,0 +1,486 @@
+import { getOriginalImageUrl, getThumbnailUrl } from "../lib/thumbUrl";
+import type { Board, BoardItem, BoardNote } from "../types/board";
+
+/**
+ * ムードボードを1枚のPNG画像としてエクスポートするためのオプションインターフェース
+ *
+ * 変更理由: 仕様書§3.2に基づき、ムードボード上のすべての画像（クリッピング・回転・反転・不透明度）と
+ * 付箋メモ（背景色・回転・複数行テキスト）を1枚の高解像度PNGへレンダリングする設定を受け取るため。
+ */
+export interface ExportMoodboardOptions {
+  /** 対象ムードボード情報 */
+  board: Board;
+  /** ボード上に配置されている画像アイテム一覧 */
+  items: BoardItem[];
+  /** ボード上に配置されている付箋メモ一覧 */
+  notes: BoardNote[];
+  /** 出力解像度の長辺上限ピクセル（デフォルト: 4096） */
+  maxDimension?: number;
+  /** 周囲の余白ピクセル（ワールド座標系、デフォルト: 48） */
+  padding?: number;
+  /** 背景を透過にするか（デフォルト: false = ボード背景色で塗りつぶし） */
+  transparentBg?: boolean;
+}
+
+/**
+ * バウンディングボックス（AABB）および出力スケール計算結果
+ */
+export interface MoodboardExportLayout {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  padding: number;
+  worldW: number;
+  worldH: number;
+  outScale: number;
+  canvasW: number;
+  canvasH: number;
+}
+
+/**
+ * 付箋メモの背景色に対応するテキスト色・枠線色の定義テーブル
+ */
+const NOTE_STYLE_MAP: Record<string, { text: string; border: string }> = {
+  "#fef08a": { text: "#1c1917", border: "#fde047" },
+  "#bae6fd": { text: "#0c4a6e", border: "#7dd3fc" },
+  "#bbf7d0": { text: "#064e3b", border: "#86efac" },
+  "#fbcfe8": { text: "#831843", border: "#f472b6" },
+  "#e9d5ff": { text: "#581c87", border: "#c084fc" },
+  "#27272a": { text: "#f4f4f5", border: "#3f3f46" },
+};
+
+/**
+ * 2次元座標を中心点まわりに指定角度（度）だけ回転させるヘルパー関数
+ *
+ * @param px 対象点のX座標
+ * @param py 対象点のY座標
+ * @param cx 回転中心のX座標
+ * @param cy 回転中心のY座標
+ * @param degree 回転角度（度数法）
+ * @return 回転後のワールド座標 `{ x, y }`
+ */
+export function rotatePointAroundCenter(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  degree: number
+): { x: number; y: number } {
+  const rad = (degree * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = px - cx;
+  const dy = py - cy;
+  return {
+    x: cx + dx * cos - dy * sin,
+    y: cy + dx * sin + dy * cos,
+  };
+}
+
+/**
+ * ムードボード上の全アイテム・メモから全体バウンディングボックス（AABB）と出力スケールを算出する
+ *
+ * 変更理由: 仕様書§3.2.2に基づき、クリッピング領域および回転を考慮した正確な外接矩形と、
+ * 長辺上限（デフォルト4096px）にクランプした出力スケールを計算・単体テスト可能にするため。
+ *
+ * @param options エクスポート設定オプション
+ * @return 算出されたバウンディングボックスとキャンバス出力サイズ情報
+ * @throws アイテムとメモがともに0件の場合にエラーを送出
+ */
+export function calculateMoodboardExportLayout(
+  options: Pick<ExportMoodboardOptions, "items" | "notes" | "maxDimension" | "padding">
+): MoodboardExportLayout {
+  const { items, notes } = options;
+  if (items.length === 0 && notes.length === 0) {
+    throw new Error("エクスポート対象のアイテムまたはメモが存在しません。");
+  }
+
+  const padding = options.padding ?? 48;
+  const maxDimension = options.maxDimension ?? 4096;
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  // 1. 各 BoardItem のクリッピング後有効矩形の4頂点を回転させてAABBを更新
+  for (const item of items) {
+    const w = item.width * item.scale;
+    const h = item.height * item.scale;
+    const cx = item.x + w / 2;
+    const cy = item.y + h / 2;
+
+    const cropX = Number.isFinite(item.cropX) ? item.cropX : 0;
+    const cropY = Number.isFinite(item.cropY) ? item.cropY : 0;
+    const cropW = Number.isFinite(item.cropW) && item.cropW > 0 ? item.cropW : 1;
+    const cropH = Number.isFinite(item.cropH) && item.cropH > 0 ? item.cropH : 1;
+
+    const left = item.x + cropX * w;
+    const right = item.x + (cropX + cropW) * w;
+    const top = item.y + cropY * h;
+    const bottom = item.y + (cropY + cropH) * h;
+
+    const corners = [
+      { x: left, y: top },
+      { x: right, y: top },
+      { x: right, y: bottom },
+      { x: left, y: bottom },
+    ];
+
+    for (const c of corners) {
+      const rotated = rotatePointAroundCenter(c.x, c.y, cx, cy, item.rotation || 0);
+      if (rotated.x < minX) minX = rotated.x;
+      if (rotated.y < minY) minY = rotated.y;
+      if (rotated.x > maxX) maxX = rotated.x;
+      if (rotated.y > maxY) maxY = rotated.y;
+    }
+  }
+
+  // 2. 各 BoardNote の4頂点を回転させてAABBを更新
+  for (const note of notes) {
+    const w = note.width * note.scale;
+    const h = note.height * note.scale;
+    const cx = note.x + w / 2;
+    const cy = note.y + h / 2;
+
+    const corners = [
+      { x: note.x, y: note.y },
+      { x: note.x + w, y: note.y },
+      { x: note.x + w, y: note.y + h },
+      { x: note.x, y: note.y + h },
+    ];
+
+    for (const c of corners) {
+      const rotated = rotatePointAroundCenter(c.x, c.y, cx, cy, note.rotation || 0);
+      if (rotated.x < minX) minX = rotated.x;
+      if (rotated.y < minY) minY = rotated.y;
+      if (rotated.x > maxX) maxX = rotated.x;
+      if (rotated.y > maxY) maxY = rotated.y;
+    }
+  }
+
+  const worldW = Math.max(1, maxX - minX + padding * 2);
+  const worldH = Math.max(1, maxY - minY + padding * 2);
+
+  const baseScale = 2.0;
+  const maxWorldSide = Math.max(worldW, worldH);
+  const outScale =
+    Math.max(worldW * baseScale, worldH * baseScale) > maxDimension
+      ? maxDimension / maxWorldSide
+      : baseScale;
+
+  const canvasW = Math.max(1, Math.round(worldW * outScale));
+  const canvasH = Math.max(1, Math.round(worldH * outScale));
+
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    padding,
+    worldW,
+    worldH,
+    outScale,
+    canvasW,
+    canvasH,
+  };
+}
+
+/**
+ * URLからHTMLImageElementを非同期ロードする内部ヘルパー
+ *
+ * @param url 画像URL
+ * @return ロード完了したHTMLImageElement
+ */
+function loadImageElement(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(err);
+    img.src = url;
+  });
+}
+
+/**
+ * 画像IDとリビジョンから原寸画像をロードし、失敗時はサムネイルへフォールバックする
+ *
+ * @param imageId 画像レコードID
+ * @param rev キャッシュバスター用リビジョン
+ * @return ロード完了したHTMLImageElement
+ */
+async function loadBoardItemImage(imageId: number, rev: number): Promise<HTMLImageElement> {
+  const originalUrl = getOriginalImageUrl(imageId, rev);
+  try {
+    return await loadImageElement(originalUrl);
+  } catch {
+    const thumbUrl = getThumbnailUrl(imageId, rev);
+    return await loadImageElement(thumbUrl);
+  }
+}
+
+/**
+ * Canvas 2Dコンテキスト上に角丸矩形パスを作成する内部ヘルパー
+ *
+ * @param ctx CanvasRenderingContext2D
+ * @param x 左上X座標
+ * @param y 左上Y座標
+ * @param w 幅
+ * @param h 高さ
+ * @param r 角丸半径
+ */
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+/**
+ * テキストを指定された最大幅（maxWidth）に収まるよう改行および文字単位で折り返し分割する
+ *
+ * @param ctx CanvasRenderingContext2D
+ * @param text 元テキスト
+ * @param maxWidth 1行の最大幅（ピクセル）
+ * @return 折り返し後の行配列
+ */
+export function wrapCanvasTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  if (!text) return [];
+  const paragraphs = text.replace(/\r\n/g, "\n").split("\n");
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      lines.push("");
+      continue;
+    }
+    let currentLine = "";
+    for (const ch of Array.from(para)) {
+      const testLine = currentLine + ch;
+      const metrics = ctx.measureText(testLine);
+      if (metrics.width > maxWidth && currentLine.length > 0) {
+        lines.push(currentLine);
+        currentLine = ch;
+      } else {
+        currentLine = testLine;
+      }
+    }
+    if (currentLine.length > 0) {
+      lines.push(currentLine);
+    }
+  }
+
+  return lines;
+}
+
+/**
+ * ムードボード上のすべての画像アイテムと付箋メモを `zIndex` 昇順でオフスクリーンCanvasへ統合描画し、
+ * PNGバイナリ（`Uint8Array`）として出力する
+ *
+ * 変更理由: 仕様書§3.2に基づき、クリッピング・回転・反転・不透明度・付箋メモの見た目を維持したまま
+ * 1枚の資料シート画像としてクリップボードコピー・ファイル保存・ドローソフト連携を行うため。
+ *
+ * @param options エクスポート設定オプション
+ * @return PNG画像のバイト列（`Uint8Array`）
+ */
+export async function renderMoodboardToPngBytes(
+  options: ExportMoodboardOptions
+): Promise<Uint8Array> {
+  const layout = calculateMoodboardExportLayout(options);
+  const { board, items, notes, transparentBg = false } = options;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = layout.canvasW;
+  canvas.height = layout.canvasH;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas 2D コンテキストの初期化に失敗しました。");
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  // 1. 背景塗りつぶし（透過OFF時）
+  if (!transparentBg) {
+    ctx.fillStyle = board.backgroundColor || "#1a1a20";
+    ctx.fillRect(0, 0, layout.canvasW, layout.canvasH);
+  }
+
+  // 2. ワールド座標系へのスケール・平行移動変換
+  ctx.save();
+  ctx.scale(layout.outScale, layout.outScale);
+  ctx.translate(-layout.minX + layout.padding, -layout.minY + layout.padding);
+
+  // 3. 全アイテムとメモを zIndex 昇順で統合ソート
+  type RenderEntry =
+    | { kind: "item"; zIndex: number; id: number; data: BoardItem }
+    | { kind: "note"; zIndex: number; id: number; data: BoardNote };
+
+  const entries: RenderEntry[] = [
+    ...items.map((item) => ({ kind: "item" as const, zIndex: item.zIndex, id: item.id, data: item })),
+    ...notes.map((note) => ({ kind: "note" as const, zIndex: note.zIndex, id: note.id, data: note })),
+  ].sort((a, b) => {
+    if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
+    if (a.kind !== b.kind) return a.kind === "item" ? -1 : 1;
+    return a.id - b.id;
+  });
+
+  // 4. 各要素を順番に描画
+  for (const entry of entries) {
+    if (entry.kind === "item") {
+      const item = entry.data;
+      const displayW = item.width * item.scale;
+      const displayH = item.height * item.scale;
+      if (displayW <= 0 || displayH <= 0) continue;
+
+      let img: HTMLImageElement;
+      try {
+        img = await loadBoardItemImage(item.imageId, item.rev);
+      } catch {
+        // 画像がロード不能な場合は枠のみスキップして全体出力を止めない
+        continue;
+      }
+
+      const cropX = Number.isFinite(item.cropX) ? item.cropX : 0;
+      const cropY = Number.isFinite(item.cropY) ? item.cropY : 0;
+      const cropW = Number.isFinite(item.cropW) && item.cropW > 0 ? item.cropW : 1;
+      const cropH = Number.isFinite(item.cropH) && item.cropH > 0 ? item.cropH : 1;
+
+      ctx.save();
+      ctx.translate(item.x + displayW / 2, item.y + displayH / 2);
+      ctx.rotate(((item.rotation || 0) * Math.PI) / 180);
+
+      // 非破壊クリッピング領域の適用
+      ctx.beginPath();
+      ctx.rect(
+        -displayW / 2 + cropX * displayW,
+        -displayH / 2 + cropY * displayH,
+        cropW * displayW,
+        cropH * displayH
+      );
+      ctx.clip();
+
+      // 反転と不透明度の適用
+      ctx.scale(item.flipH ? -1 : 1, item.flipV ? -1 : 1);
+      ctx.globalAlpha = Number.isFinite(item.opacity) ? item.opacity : 1;
+
+      // object-cover 相当の中央トリミング描画
+      const natW = img.naturalWidth || img.width || displayW;
+      const natH = img.naturalHeight || img.height || displayH;
+      const imgAspect = natW / Math.max(1, natH);
+      const boxAspect = displayW / Math.max(1, displayH);
+
+      let sx = 0;
+      let sy = 0;
+      let sw = natW;
+      let sh = natH;
+
+      if (imgAspect > boxAspect) {
+        sw = natH * boxAspect;
+        sx = (natW - sw) / 2;
+      } else if (imgAspect < boxAspect) {
+        sh = natW / boxAspect;
+        sy = (natH - sh) / 2;
+      }
+
+      ctx.drawImage(
+        img,
+        sx,
+        sy,
+        sw,
+        sh,
+        -displayW / 2,
+        -displayH / 2,
+        displayW,
+        displayH
+      );
+      ctx.restore();
+    } else {
+      const note = entry.data;
+      const displayW = note.width * note.scale;
+      const displayH = note.height * note.scale;
+      if (displayW <= 0 || displayH <= 0) continue;
+
+      const bgColor = note.color || "#fef08a";
+      const styleInfo = NOTE_STYLE_MAP[bgColor.toLowerCase()] || {
+        text: "#1c1917",
+        border: "rgba(0, 0, 0, 0.12)",
+      };
+
+      ctx.save();
+      ctx.translate(note.x + displayW / 2, note.y + displayH / 2);
+      ctx.rotate(((note.rotation || 0) * Math.PI) / 180);
+
+      const halfW = displayW / 2;
+      const halfH = displayH / 2;
+
+      // 付箋の角丸背景と薄い枠線
+      traceRoundedRect(ctx, -halfW, -halfH, displayW, displayH, 12);
+      ctx.fillStyle = bgColor;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = styleInfo.border;
+      ctx.stroke();
+
+      // 内部領域のクリップ（長文が枠外へはみ出さないようにする）
+      ctx.clip();
+
+      // 本文の折り返し描画（表題ヘッダーは廃止し、メモ領域全体を本文表示に活用）
+      const padX = 12;
+      ctx.fillStyle = styleInfo.text;
+      ctx.textBaseline = "top";
+      ctx.globalAlpha = 1;
+      const fontSize = Math.max(10, (note.fontSize || 14) * note.scale);
+      ctx.font = `400 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+      const maxTextWidth = Math.max(16, displayW - 24);
+      const lines = wrapCanvasTextLines(ctx, note.text || "", maxTextWidth);
+      const lineHeight = fontSize * 1.45;
+      let cursorY = -halfH + 12;
+
+      for (const line of lines) {
+        if (cursorY + fontSize > halfH - 8) break;
+        ctx.fillText(line, -halfW + padX, cursorY);
+        cursorY += lineHeight;
+      }
+
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+
+  // 5. PNG Blob の生成と Uint8Array への変換
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => {
+      if (b) {
+        resolve(b);
+      } else {
+        reject(new Error("PNG画像のエンコードに失敗しました。"));
+      }
+    }, "image/png");
+  });
+
+  const arrayBuffer = await blob.arrayBuffer();
+  return new Uint8Array(arrayBuffer);
+}

@@ -323,7 +323,7 @@ export const TimelineToolbar: React.FC = () => {
             <Filter className="w-3.5 h-3.5" />
             {!isCompact && <span>{t("timeline.filterBtn")}</span>}
             {popoverConditionCount > 0 && (
-              <span className="bg-accent text-white text-[10px] font-bold px-1.5 py-0.2 rounded-full leading-tight">
+              <span className="bg-accent text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full leading-tight">
                 {popoverConditionCount}
               </span>
             )}

@@ -15,6 +15,19 @@ export interface Bookmark {
   scrollTop: number;
   rowIndex: number;
   imageIndex: number | null;
+  /** アンカー対象の画像ID（タイムライン件数変動時の追従復元用） */
+  imageId?: number | null;
+  /** アンカー対象の画像パス（ID変更時のフォールバック解決用） */
+  filePath?: string | null;
   dayLabel: string;
   createdAt: number;
+}
+
+/**
+ * しおり復元時に現在のタイムライン上で解決されたターゲット画像位置情報
+ */
+export interface ResolvedBookmarkTarget {
+  imageId: number;
+  imageIndex: number;
+  dayLabel: string;
 }

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { TimelineScrubber } from "./TimelineScrubber";
+import { backendApi } from "../../lib/ipc";
 import { isMobileEnvironment } from "../../lib/thumbUrl";
 import { copyImageWithToast } from "../../plugins/actions/registry";
 import { isTimelineFilterActive } from "../../types/filter";
@@ -51,8 +52,15 @@ export const VirtualTimeline: React.FC = () => {
   const isViewerOpen = useAppStore((state) => state.isViewerOpen);
   const timelineRefreshTick = useAppStore((state) => state.timelineRefreshTick);
   const refreshTimeline = useAppStore((state) => state.refreshTimeline);
+  const selectedFolderId = useAppStore((state) => state.selectedFolderId);
+  const timelineSort = useAppStore((state) => state.timelineSort);
+  const openContextMenu = useAppStore((state) => state.openContextMenu);
   const targetScroll = useAppStore((state) => state.targetScroll);
   const setCurrentVisibleInfo = useAppStore((state) => state.setCurrentVisibleInfo);
+  const resolvedBookmarkCacheRef = useRef<{
+    key: string;
+    target: { imageId: number; imageIndex: number; dayLabel: string } | null;
+  } | null>(null);
 
   // ドラッグ矩形選択（ラバーバンド選択）用のステートとRef
   const [selectionBox, setSelectionBox] = useState<{
@@ -181,53 +189,108 @@ export const VirtualTimeline: React.FC = () => {
   );
 
   // しおりジャンプ等による指定スクロール位置への移動
-  // 変更理由: 列数（ウィンドウ幅・ズーム）が変わっても、保存時に画面左上にあった画像が
-  // 確実に画面最上端へスクロールされるよう、imageIndexから現在の行を動的に特定してジャンプする
+  // 変更理由: 画像追加等でタイムライン上の並び位置が変化した場合でも、記憶した画像ID/ファイルパスから
+  // 現在のインデックスを動的解決してその画像位置へ正確にジャンプできるようにする。
   useEffect(() => {
-    if (!targetScroll || !containerRef.current) return;
+    if (!targetScroll || !containerRef.current || rows.length === 0) return;
 
-    // 1. 保存された画像通し番号 (imageIndex) から現在のレイアウト上の行を動的に特定
-    if (typeof targetScroll.imageIndex === "number" && rows.length > 0) {
-      const targetImgIdx = targetScroll.imageIndex;
+    let cancelled = false;
+
+    const scrollByIndex = (imgIdx: number): boolean => {
       const foundRowIdx = rows.findIndex((r) => {
         if (r.kind === "cells") {
-          return targetImgIdx >= r.startIndex && targetImgIdx < r.startIndex + r.count;
+          return imgIdx >= r.startIndex && imgIdx < r.startIndex + r.count;
         }
         return false;
       });
-
       if (foundRowIdx >= 0) {
         virtualizer.scrollToIndex(foundRowIdx, { align: "start" });
+        return true;
+      }
+      return false;
+    };
+
+    const runFallbackScroll = () => {
+      if (cancelled || !containerRef.current) return;
+
+      // 1. 保存された画像通し番号 (imageIndex) から現在のレイアウト上の行を特定
+      if (typeof targetScroll.imageIndex === "number" && scrollByIndex(targetScroll.imageIndex)) {
         return;
       }
-    }
 
-    // 2. 日付ヘッダーによるフォールバック探索
-    if (targetScroll.dayLabel && targetScroll.dayLabel !== "タイムライン" && rows.length > 0) {
-      const headerRowIdx = rows.findIndex(
-        (r) => r.kind === "header" && (r as { day: string }).day === targetScroll.dayLabel
-      );
-      if (headerRowIdx >= 0) {
-        virtualizer.scrollToIndex(headerRowIdx, { align: "start" });
+      // 2. 日付ヘッダーによるフォールバック探索
+      if (targetScroll.dayLabel && targetScroll.dayLabel !== "タイムライン") {
+        const headerRowIdx = rows.findIndex(
+          (r) => r.kind === "header" && (r as { day: string }).day === targetScroll.dayLabel
+        );
+        if (headerRowIdx >= 0) {
+          virtualizer.scrollToIndex(headerRowIdx, { align: "start" });
+          return;
+        }
+      }
+
+      // 3. 行番号によるフォールバック
+      if (typeof targetScroll.rowIndex === "number" && targetScroll.rowIndex >= 0) {
+        virtualizer.scrollToIndex(targetScroll.rowIndex, { align: "start" });
         return;
       }
-    }
 
-    // 3. 行番号によるフォールバック
-    if (typeof targetScroll.rowIndex === "number" && targetScroll.rowIndex >= 0) {
-      virtualizer.scrollToIndex(targetScroll.rowIndex, { align: "start" });
-      return;
-    }
+      // 4. ピクセル位置による最終フォールバック
+      if (typeof targetScroll.scrollTop === "number") {
+        containerRef.current.scrollTo({ top: targetScroll.scrollTop, behavior: "smooth" });
+      }
+    };
 
-    // 4. ピクセル位置による最終フォールバック
-    if (typeof targetScroll.scrollTop === "number") {
-      containerRef.current.scrollTo({ top: targetScroll.scrollTop, behavior: "smooth" });
-    }
-  }, [targetScroll, virtualizer, rows]);
+    const executeJump = async () => {
+      if (targetScroll.imageId || targetScroll.filePath) {
+        const cacheKey = `${targetScroll.timestamp}:${selectedFolderId ?? "all"}:${timelineSort}:${JSON.stringify(filterState)}`;
+        let resolved: { imageId: number; imageIndex: number; dayLabel: string } | null = null;
+        if (resolvedBookmarkCacheRef.current?.key === cacheKey) {
+          resolved = resolvedBookmarkCacheRef.current.target;
+        } else {
+          try {
+            resolved = await backendApi.resolveBookmarkTarget({
+              imageId: targetScroll.imageId ?? null,
+              filePath: targetScroll.filePath ?? null,
+              folderId: selectedFolderId,
+              sort: timelineSort,
+              filter: filterState,
+            });
+            resolvedBookmarkCacheRef.current = { key: cacheKey, target: resolved };
+          } catch {
+            resolved = null;
+          }
+        }
 
-  // 現在の可視位置のメタ情報をストアへ同期（しおり保存用）
-  // 変更理由: 仮想スクロールの事前レンダリングバッファ（画面外の上の行）を除外し、
-  // ユーザーが実際に画面左上に見ている最上端の表示行・画像を正確に特定して記録する
+        if (cancelled) return;
+        if (resolved && scrollByIndex(resolved.imageIndex)) {
+          setSelectedCellIndex(resolved.imageIndex);
+          setSelectedImageIds([resolved.imageId]);
+          return;
+        }
+      }
+
+      runFallbackScroll();
+    };
+
+    void executeJump();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    targetScroll,
+    virtualizer,
+    rows,
+    selectedFolderId,
+    timelineSort,
+    filterState,
+    setSelectedCellIndex,
+    setSelectedImageIds,
+  ]);
+
+  // 現在の可視位置のメタ情報をストアへ同期（画像アンカー型しおり保存用）
+  // 変更理由: 画面左上に表示中の行と代表画像ID/パスを記録し、後で画像数が増えても位置ズレしないしおりを保存可能にする
   useEffect(() => {
     if (virtualItems.length === 0 || !containerRef.current) return;
     const scrollTop = containerRef.current.scrollTop;
@@ -240,20 +303,29 @@ export const VirtualTimeline: React.FC = () => {
     const row = rows[firstVisibleItem.index];
     if (!row) return;
 
-    let dayLabel = row.day;
+    const dayLabel = row.day;
     let imageIndex: number | null = null;
+    let imageId: number | null = null;
+    let filePath: string | null = null;
     if (row.kind === "cells") {
       imageIndex = row.startIndex;
+      const firstImg = getImageByIndex(row.startIndex);
+      if (firstImg) {
+        imageId = firstImg.id;
+        filePath = firstImg.filePath ?? null;
+      }
     }
 
     setCurrentVisibleInfo({
       scrollTop,
       rowIndex: firstVisibleItem.index,
       imageIndex,
+      imageId,
+      filePath,
       dayLabel: dayLabel || "タイムライン",
     });
     setSavedTimelineScrollTop(scrollTop);
-  }, [virtualItems, rows, setCurrentVisibleInfo, setSavedTimelineScrollTop]);
+  }, [virtualItems, rows, getImageByIndex, versionTick, setCurrentVisibleInfo, setSavedTimelineScrollTop]);
 
   // 再マウント時のスクロール位置復元
   const restoredScrollRef = useRef(false);
@@ -354,6 +426,40 @@ export const VirtualTimeline: React.FC = () => {
     dragStartPosRef.current = null;
     setSelectionBox(null);
   }, []);
+
+  // 空きスペース右クリックからの「読み込み済みすべて選択」カスタムイベント受信
+  useEffect(() => {
+    const handleSelectAllEvent = () => {
+      const allLoadedIds = getAllLoadedIds();
+      if (allLoadedIds.length > 0) {
+        setSelectedImageIds(allLoadedIds);
+      }
+    };
+    window.addEventListener("imv:timeline-select-all", handleSelectAllEvent);
+    return () => window.removeEventListener("imv:timeline-select-all", handleSelectAllEvent);
+  }, [getAllLoadedIds, setSelectedImageIds]);
+
+  /**
+   * タイムライン空きスペースの右クリック時にアプリ専用コンテキストメニューを表示する
+   */
+  const handleTimelineContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("[data-image-id]") ||
+        target?.closest("[data-scrubber='true']") ||
+        target?.closest("button") ||
+        target?.closest("input") ||
+        target?.closest("select")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      openContextMenu({ x: e.clientX, y: e.clientY, record: null });
+    },
+    [openContextMenu]
+  );
 
   // グローバルなマウスアップ安全ガード
   useEffect(() => {
@@ -480,7 +586,10 @@ export const VirtualTimeline: React.FC = () => {
     const hasFilter = isTimelineFilterActive(filterState);
 
     return (
-      <div className="flex-1 flex flex-col items-center justify-center text-textSecondary select-none p-8">
+      <div
+        onContextMenu={handleTimelineContextMenu}
+        className="flex-1 flex flex-col items-center justify-center text-textSecondary select-none p-8"
+      >
         <div className="w-16 h-16 rounded-full bg-surface flex items-center justify-center mb-4">
           {hasFilter ? (
             <FilterX className="w-8 h-8 text-accent/80" />
@@ -589,6 +698,7 @@ export const VirtualTimeline: React.FC = () => {
         onMouseDown={handleTimelineMouseDown}
         onMouseMove={handleTimelineMouseMove}
         onMouseUp={handleTimelineMouseUp}
+        onContextMenu={handleTimelineContextMenu}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative bg-background select-none outline-none focus:ring-1 focus:ring-accent/40"
       >
         <div

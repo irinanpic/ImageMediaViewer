@@ -12,6 +12,7 @@ use super::extractor::{
 };
 use super::format::ImageFormatPlugin;
 use super::manifest::{ExtractorConfig, PluginManifest};
+use super::raw_extractor::{extract_raw_preview_and_exif, RawExtractionResult, RAW_EXTENSIONS};
 
 /// メタデータ抽出直後のサムネイル生成で同一プラグインファイルの再抽出を回避する短命リングキャッシュ上限
 const PLUGIN_PREVIEW_CACHE_CAP: usize = 8;
@@ -267,6 +268,205 @@ impl ImageFormatPlugin for DynamicFormatPlugin {
         path: &Path,
     ) -> Result<(Vec<u8>, String), String> {
         self.extract_image_bytes(path, None)
+    }
+}
+
+/// Camera RAW 短命リングキャッシュのエントリ
+struct RawPreviewCacheEntry {
+    path: PathBuf,
+    file_size: u64,
+    mtime_secs: i64,
+    result: RawExtractionResult,
+}
+
+/// Rustネイティブ実装による内蔵 Camera RAW フォーマット対応プラグイン (`format.raw`)
+///
+/// 変更理由: 外部Cライブラリ（LibRaw等）に依存せずPure Rustで主要カメラ9形式のRAWファイルから
+/// 最大プレビューJPEGとEXIF情報を高速抽出し、8エントリ短命リングキャッシュにより
+/// メタデータ抽出・サムネイル生成・原寸表示間でのファイル再読み込みを回避するため。
+pub struct BuiltinRawFormatPlugin {
+    extensions: Vec<String>,
+    preview_cache: Mutex<VecDeque<RawPreviewCacheEntry>>,
+}
+
+impl BuiltinRawFormatPlugin {
+    /// 内蔵 Camera RAW プラグインインスタンスを生成する
+    ///
+    /// @return 初期化済みの BuiltinRawFormatPlugin
+    pub fn new() -> Self {
+        Self {
+            extensions: RAW_EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
+            preview_cache: Mutex::new(VecDeque::with_capacity(PLUGIN_PREVIEW_CACHE_CAP)),
+        }
+    }
+
+    /// キャッシュキー `(file_size, mtime_secs)` をファイルメタデータから取得する
+    fn read_cache_key(path: &Path, file_opt: Option<&File>) -> (u64, i64) {
+        let meta_res = match file_opt {
+            Some(f) => f.metadata(),
+            None => std::fs::metadata(path),
+        };
+        match meta_res {
+            Ok(meta) => {
+                let sz = meta.len();
+                let mt = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (sz, mt)
+            }
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// キャッシュを参照し、未存在時は `extract_raw_preview_and_exif` を実行してキャッシュへ登録する
+    ///
+    /// @param path 対象RAWファイルのパス
+    /// @param file_opt オープン済みファイルハンドル（任意）
+    /// @return 抽出されたプレビューJPEGとEXIF情報
+    fn get_or_extract(
+        &self,
+        path: &Path,
+        file_opt: Option<&File>,
+    ) -> Result<RawExtractionResult, String> {
+        let (file_size, mtime_secs) = Self::read_cache_key(path, file_opt);
+
+        if file_size > 0 {
+            if let Ok(cache) = self.preview_cache.lock() {
+                if let Some(hit) = cache.iter().find(|e| {
+                    e.file_size == file_size && e.mtime_secs == mtime_secs && e.path == path
+                }) {
+                    return Ok(hit.result.clone());
+                }
+            }
+        }
+
+        let extracted = extract_raw_preview_and_exif(path)?;
+
+        if file_size > 0 && extracted.jpeg_bytes.len() <= 24 * 1024 * 1024 {
+            if let Ok(mut cache) = self.preview_cache.lock() {
+                if cache.len() >= PLUGIN_PREVIEW_CACHE_CAP {
+                    cache.pop_front();
+                }
+                cache.push_back(RawPreviewCacheEntry {
+                    path: path.to_path_buf(),
+                    file_size,
+                    mtime_secs,
+                    result: extracted.clone(),
+                });
+            }
+        }
+
+        Ok(extracted)
+    }
+}
+
+impl Default for BuiltinRawFormatPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImageFormatPlugin for BuiltinRawFormatPlugin {
+    /// プラグイン識別子を返す
+    ///
+    /// @return `"format.raw"`
+    fn id(&self) -> &str {
+        "format.raw"
+    }
+
+    /// プラグイン表示名を返す
+    ///
+    /// @return `"Camera RAW フォーマット対応プラグイン"`
+    fn name(&self) -> &str {
+        "Camera RAW フォーマット対応プラグイン"
+    }
+
+    /// サポート対象RAW拡張子一覧を返す
+    ///
+    /// @return 9形式の小文字拡張子スライス
+    fn supported_extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    /// RAWファイルからメタデータ（寸法・撮影日時・Orientation）を抽出する
+    ///
+    /// @param path RAWファイルパス
+    /// @param file オープン済みファイルハンドル
+    /// @param mtime_secs ファイル更新日時のUNIX秒
+    /// @return 抽出されたメタデータ構造体
+    fn extract_metadata(
+        &self,
+        path: &Path,
+        file: &mut File,
+        mtime_secs: i64,
+    ) -> Result<ExtractedMetadata, String> {
+        use chrono::TimeZone;
+
+        let extracted = self.get_or_extract(path, Some(file))?;
+
+        let (taken_at, taken_at_source) = if let Some(ts) = extracted.taken_at {
+            (ts, 0)
+        } else {
+            // mtime をローカル壁時計時刻としてUTCに揃える（pipeline/exif.rs と同一基準）
+            let local_dt: chrono::DateTime<chrono::Local> =
+                chrono::DateTime::from_timestamp(mtime_secs, 0)
+                    .map(|utc| utc.with_timezone(&chrono::Local))
+                    .unwrap_or_else(chrono::Local::now);
+            let naive = local_dt.naive_local();
+            let normalized_epoch = chrono::Utc.from_utc_datetime(&naive).timestamp();
+            (normalized_epoch, 1)
+        };
+
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+
+        Ok(ExtractedMetadata {
+            taken_at,
+            taken_at_source,
+            width: Some(extracted.width),
+            height: Some(extracted.height),
+            orientation: extracted.orientation as u32,
+            format,
+        })
+    }
+
+    /// 抽出済みプレビューJPEGから WebP サムネイルを生成する
+    ///
+    /// 変更理由: `image::load_from_memory` はEXIF Orientationを無視して生ピクセルを返すため、
+    /// `resize_and_encode_webp(..., orientation)` に渡すことで二重回転を防ぎつつ正しく正立化する。
+    ///
+    /// @param path RAWファイルパス
+    /// @param orientation Exif Orientation (1..=8)
+    /// @return 生成されたWebPバイナリデータ
+    fn generate_thumbnail(
+        &self,
+        path: &Path,
+        orientation: u32,
+    ) -> Result<Vec<u8>, String> {
+        let extracted = self.get_or_extract(path, None)?;
+
+        let img = image::load_from_memory(&extracted.jpeg_bytes)
+            .map_err(|e| format!("RAWプレビューJPEGのデコードに失敗 (id={}): {}", self.id(), e))?;
+
+        let webp_mem = crate::pipeline::thumbnail::resize_and_encode_webp(img, orientation)?;
+        Ok(webp_mem.to_vec())
+    }
+
+    /// 原寸プレビュー用JPEGバイナリとMIMEタイプを返す
+    ///
+    /// @param path RAWファイルパス
+    /// @return `(EXIF Orientation整合済みJPEGバイト列, "image/jpeg")`
+    fn extract_original_preview(
+        &self,
+        path: &Path,
+    ) -> Result<(Vec<u8>, String), String> {
+        let extracted = self.get_or_extract(path, None)?;
+        Ok((extracted.jpeg_bytes, "image/jpeg".to_string()))
     }
 }
 
@@ -1224,5 +1424,69 @@ mod tests {
         // 2回目はインメモリキャッシュから高速返却されること
         let data1_cached = plugin.extract_entry(&zip_path, "ch1/001.jpg").unwrap();
         assert_eq!(data1_cached, b"JPG_DATA_1");
+    }
+
+    #[test]
+    fn test_builtin_raw_format_plugin_cache_and_thumbnail() {
+        let temp_dir = tempdir().unwrap();
+        let raf_path = temp_dir.path().join("sample.raf");
+
+        let img = image::RgbImage::from_fn(320, 200, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 64])
+        });
+        let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg).unwrap();
+        let mut jpeg_bytes = jpeg_buf.into_inner();
+
+        // APP1 (Orientation = 6) を埋め込んで縦向きメタデータとキャッシュ動作を検証
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        app1.extend_from_slice(&34u16.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(b"II");
+        app1.extend_from_slice(&0x002Au16.to_le_bytes());
+        app1.extend_from_slice(&8u32.to_le_bytes());
+        app1.extend_from_slice(&1u16.to_le_bytes());
+        app1.extend_from_slice(&0x0112u16.to_le_bytes());
+        app1.extend_from_slice(&3u16.to_le_bytes());
+        app1.extend_from_slice(&1u32.to_le_bytes());
+        app1.extend_from_slice(&6u16.to_le_bytes());
+        app1.extend_from_slice(&0u16.to_le_bytes());
+        app1.extend_from_slice(&0u32.to_le_bytes());
+        jpeg_bytes.splice(2..2, app1);
+
+        let offset: u32 = 128;
+        let len: u32 = jpeg_bytes.len() as u32;
+        let mut raf_data = vec![0u8; offset as usize];
+        raf_data[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf_data[84..88].copy_from_slice(&offset.to_be_bytes());
+        raf_data[88..92].copy_from_slice(&len.to_be_bytes());
+        raf_data.extend_from_slice(&jpeg_bytes);
+        std::fs::write(&raf_path, &raf_data).unwrap();
+
+        let plugin = BuiltinRawFormatPlugin::new();
+        assert_eq!(plugin.id(), "format.raw");
+        assert_eq!(plugin.name(), "Camera RAW フォーマット対応プラグイン");
+        assert_eq!(plugin.supported_extensions().len(), 9);
+
+        let mut file = File::open(&raf_path).unwrap();
+        let meta = plugin.extract_metadata(&raf_path, &mut file, 1700000000).unwrap();
+        assert_eq!(meta.width, Some(200));
+        assert_eq!(meta.height, Some(320));
+        assert_eq!(meta.orientation, 6);
+        assert_eq!(meta.format, Some("raf".to_string()));
+
+        // 短命リングキャッシュに1件格納されていること
+        assert_eq!(plugin.preview_cache.lock().unwrap().len(), 1);
+
+        let (orig_bytes, mime) = plugin.extract_original_preview(&raf_path).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert!(!orig_bytes.is_empty());
+
+        let thumb = plugin.generate_thumbnail(&raf_path, meta.orientation).unwrap();
+        assert_eq!(&thumb[0..4], b"RIFF");
+        assert_eq!(&thumb[8..12], b"WEBP");
+        let thumb_img = image::load_from_memory(&thumb).unwrap();
+        assert!(thumb_img.height() > thumb_img.width(), "Orientation=6 により縦長WebPサムネイルが生成されること");
     }
 }

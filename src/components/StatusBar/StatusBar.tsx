@@ -126,7 +126,7 @@ export const StatusBar: React.FC = () => {
           <FileText className="w-3.5 h-3.5" />
           <span>{t("statusBar.logsBtn")}</span>
           {failedCount > 0 && (
-            <span className="px-1.5 py-0.2 text-[10px] bg-amber-500/20 text-amber-400 rounded-full font-bold">
+            <span className="px-1.5 py-0.5 text-[10px] bg-amber-500/20 text-amber-400 rounded-full font-bold">
               {failedCount}
             </span>
           )}

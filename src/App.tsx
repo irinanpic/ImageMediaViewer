@@ -32,7 +32,19 @@ export const App: React.FC = () => {
   }, [loadAppSettings]);
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-background text-textPrimary">
+    <div
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (["INPUT", "TEXTAREA"].includes(target.tagName) || target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+      }}
+      className="flex flex-col h-screen w-screen overflow-hidden bg-background text-textPrimary"
+    >
       {/* メインレイアウト（サイドバー + タイムラインまたはムードボードキャンバス） */}
       <div className="flex flex-1 overflow-hidden relative">
         <Sidebar />

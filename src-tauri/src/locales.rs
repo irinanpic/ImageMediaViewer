@@ -32,17 +32,29 @@ pub const TRAY_JA: TrayMessages = TrayMessages {
     quit: "終了",
 };
 
+/// 簡体字中国語言語リソース
+pub const TRAY_ZH: TrayMessages = TrayMessages {
+    tooltip: "ImageMediaViewer (运行中)",
+    open_client: "打开客户端",
+    stay_in_tray: "托盘常驻",
+    rescan: "重新扫描文件夹",
+    open_data_folder: "打开数据文件夹",
+    open_log_folder: "打开日志文件夹",
+    quit: "退出",
+};
+
 /// 指定されたロケールに対応するトレイメッセージを取得
 ///
 /// 変更理由: 性能劣化を防ぐためヒープ割り当て（String）を行わず、
 /// 'static ライフタイムの構造体参照を返却する。
 /// 未知または未定義の言語が指定された場合は自動的に英語（TRAY_EN）へフォールバックする。
 ///
-/// @param locale 言語コード ("ja", "en" 等)
+/// @param locale 言語コード ("ja", "en", "zh" 等)
 /// @return トレイメッセージ構造体への不変静的参照
 pub fn get_tray_messages(locale: &str) -> &'static TrayMessages {
     match locale {
         "ja" => &TRAY_JA,
+        "zh" | "zh-CN" | "zh-TW" => &TRAY_ZH,
         _ => &TRAY_EN, // デフォルト言語（英語）へフォールバック
     }
 }
@@ -60,6 +72,11 @@ mod tests {
         // 英語
         let en = get_tray_messages("en");
         assert_eq!(en.open_client, "Open Client");
+
+        // 中国語
+        let zh = get_tray_messages("zh");
+        assert_eq!(zh.open_client, "打开客户端");
+        assert_eq!(zh.quit, "退出");
 
         // 未知言語の場合は英語へ透過的にフォールバック
         let fallback = get_tray_messages("fr");

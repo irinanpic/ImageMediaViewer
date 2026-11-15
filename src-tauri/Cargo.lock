@@ -2029,6 +2029,8 @@ dependencies = [
  "url",
  "walkdir",
  "webp",
+ "webview2-com",
+ "windows",
  "zip",
 ]
 

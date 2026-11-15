@@ -14,6 +14,7 @@ pub mod state;
 pub mod android_native;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod tray;
+pub mod webview_drop;
 
 use std::sync::atomic::AtomicBool;
 #[allow(unused_imports)]
@@ -276,6 +277,9 @@ pub fn run() {
 
             // メインウィンドウを表示（保存済みサイズ・位置・最大化状態を復元）
             if let Some(w) = app.get_webview_window("main") {
+                // 変更理由: dragDropEnabled: false 環境でもエクスプローラからのローカルファイル/フォルダ D&D の
+                // 絶対パスを WebView2 AdditionalObjects 経由で 0ms 解決できるようハンドラを登録する
+                crate::webview_drop::register_webview2_drop_handler(&w);
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     if let Ok(state) = commands::get_window_state_sync() {
@@ -343,6 +347,7 @@ pub fn run() {
             commands::get_bookmarks,
             commands::create_bookmark,
             commands::delete_bookmark,
+            commands::resolve_bookmark_target,
             commands::heartbeat,
             commands::get_locale,
             commands::set_locale,
@@ -362,6 +367,9 @@ pub fn run() {
             commands::open_plugins_folder,
             commands::install_plugin,
             commands::copy_image_to_clipboard,
+            commands::copy_png_bytes_to_clipboard,
+            commands::save_board_export_png,
+            commands::open_board_export_in_app,
             commands::get_subfolder_tree,
             commands::get_folder_hierarchy,
             commands::open_archive_folder,

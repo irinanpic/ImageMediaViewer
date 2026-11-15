@@ -90,6 +90,8 @@ export const BookmarkPopover: React.FC = () => {
       scrollTop: currentVisibleInfo.scrollTop,
       rowIndex: currentVisibleInfo.rowIndex,
       imageIndex: currentVisibleInfo.imageIndex,
+      imageId: currentVisibleInfo.imageId ?? null,
+      filePath: currentVisibleInfo.filePath ?? null,
       dayLabel: currentVisibleInfo.dayLabel,
     });
 
@@ -117,7 +119,7 @@ export const BookmarkPopover: React.FC = () => {
         <BookmarkIcon className="w-3.5 h-3.5" />
         <span>{t("bookmark.button")}</span>
         {bookmarks.length > 0 && (
-          <span className="ml-0.5 px-1.5 py-0.2 bg-accent/30 text-accent font-semibold rounded-full text-[10px] group-hover:bg-accent group-hover:text-white">
+          <span className="ml-0.5 px-1.5 py-0.5 bg-accent/30 text-accent font-semibold rounded-full text-[10px] group-hover:bg-accent group-hover:text-white">
             {bookmarks.length}
           </span>
         )}

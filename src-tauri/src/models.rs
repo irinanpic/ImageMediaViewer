@@ -671,7 +671,7 @@ pub struct UpdateBoardNotePayload {
 
 /// タイムラインしおり（ブックマーク）レコード
 ///
-/// 変更理由: 閲覧位置（日付、通し番号、スクロール位置、フォルダ、ソート順）をDBに永続化するため
+/// 変更理由: 閲覧位置（画像ID・ファイルパス・日付・通し番号・スクロール位置・フォルダ・ソート順）をDBに永続化するため
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../src/types/generated/")]
@@ -687,6 +687,11 @@ pub struct BookmarkRecord {
     pub row_index: i32,
     #[ts(type = "number | null")]
     pub image_index: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub image_id: Option<i64>,
+    #[serde(default)]
+    pub file_path: Option<String>,
     pub day_label: String,
     #[ts(type = "number")]
     pub created_at: i64,
@@ -708,9 +713,29 @@ pub struct CreateBookmarkPayload {
     pub row_index: i32,
     #[ts(type = "number | null")]
     pub image_index: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub image_id: Option<i64>,
+    #[serde(default)]
+    pub file_path: Option<String>,
     pub day_label: String,
     #[ts(type = "number | null")]
     pub created_at: Option<i64>,
+}
+
+/// しおり先画像の現在のタイムライン上の位置解決結果
+///
+/// 変更理由: 新規画像の追加等でタイムラインの連番（imageIndex）がずれても、
+/// 記憶された画像IDやファイルパスから現在のソート・フィルタ下での正確な表示位置へ復帰するため
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../src/types/generated/")]
+pub struct ResolvedBookmarkTarget {
+    #[ts(type = "number")]
+    pub image_id: i64,
+    #[ts(type = "number")]
+    pub image_index: usize,
+    pub day_label: String,
 }
 
 #[cfg(test)]
@@ -738,6 +763,7 @@ mod tests {
     fn export_bindings_bookmark() {
         BookmarkRecord::export().expect("Failed to export BookmarkRecord bindings");
         CreateBookmarkPayload::export().expect("Failed to export CreateBookmarkPayload bindings");
+        ResolvedBookmarkTarget::export().expect("Failed to export ResolvedBookmarkTarget bindings");
     }
 
     #[test]

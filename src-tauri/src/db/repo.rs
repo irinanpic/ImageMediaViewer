@@ -221,17 +221,43 @@ pub fn parse_search_query_tokens(query: &str) -> (Vec<String>, Vec<String>) {
     (positive, negative)
 }
 
-/// LIKE パターン用に特殊文字（`\`, `%`, `_`）をエスケープする
-fn escape_like_pattern(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// ワイルドカード（`*`, `?` および全角 `＊`, `？`）を含む検索キーワードを SQL LIKE パターン（前後に `%` を伴う部分一致）に変換する
+///
+/// 変更理由: ユーザー要望により、タイムラインのファイル名検索で `*`（0文字以上の任意文字列）および
+/// `?`（任意の1文字）を使った汎用的なワイルドカード検索を利用可能にするため。
+/// SQL LIKE の特殊文字（`\`, `%`, `_`）はリテラルとして扱われるよう事前にエスケープする。
+///
+/// @param input 検索トークン文字列
+/// @return SQL `LIKE ... ESCAPE '\'` に渡すパターン文字列
+fn wildcard_to_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('%');
+    let mut last_was_wildcard = true;
     for c in input.chars() {
         match c {
+            '*' | '＊' => {
+                if !last_was_wildcard {
+                    out.push('%');
+                    last_was_wildcard = true;
+                }
+            }
+            '?' | '？' => {
+                out.push('_');
+                last_was_wildcard = false;
+            }
             '\\' | '%' | '_' => {
                 out.push('\\');
                 out.push(c);
+                last_was_wildcard = false;
             }
-            _ => out.push(c),
+            _ => {
+                out.push(c);
+                last_was_wildcard = false;
+            }
         }
+    }
+    if !last_was_wildcard {
+        out.push('%');
     }
     out
 }
@@ -402,7 +428,7 @@ fn build_timeline_where_clause(
         clauses.push(format!("{}file_path NOT GLOB '*!/*'", pfx));
     }
 
-    // 2. ファイル名検索（AND / OR / NOT）
+    // 2. ファイル名検索（AND / OR / NOT ＋ ワイルドカード * / ? 対応）
     if let Some(ref q) = f.query {
         let (pos_tokens, neg_tokens) = parse_search_query_tokens(q);
         if !pos_tokens.is_empty() {
@@ -413,7 +439,7 @@ fn build_timeline_where_clause(
                 .unwrap_or(false);
             let mut token_conds = Vec::with_capacity(pos_tokens.len());
             for tok in pos_tokens {
-                let pat = format!("%{}%", escape_like_pattern(&tok));
+                let pat = wildcard_to_sql_like(&tok);
                 token_conds.push(format!("LOWER({}file_path) LIKE ? ESCAPE '\\'", pfx));
                 params_vec.push(rusqlite::types::Value::Text(pat));
             }
@@ -421,7 +447,7 @@ fn build_timeline_where_clause(
             clauses.push(format!("({})", token_conds.join(joiner)));
         }
         for neg in neg_tokens {
-            let pat = format!("%{}%", escape_like_pattern(&neg));
+            let pat = wildcard_to_sql_like(&neg);
             clauses.push(format!("LOWER({}file_path) NOT LIKE ? ESCAPE '\\'", pfx));
             params_vec.push(rusqlite::types::Value::Text(pat));
         }
@@ -577,16 +603,10 @@ pub fn get_timeline_images(
     get_timeline_images_filtered(conn, offset, limit, folder_id, sort_by, None)
 }
 
-/// フィルタ条件付きでタイムライン用の画像一覧をページング取得
-pub fn get_timeline_images_filtered(
-    conn: &Connection,
-    offset: i64,
-    limit: i64,
-    folder_id: Option<i64>,
-    sort_by: Option<TimelineSort>,
-    filter: Option<&TimelineFilter>,
-) -> Result<Vec<ImageRecord>> {
-    let sort = sort_by.unwrap_or(TimelineSort::TakenAtDesc);
+/// タイムラインの表示ソート順とフィルタ条件に応じた SQL ORDER BY 句を返す共通ヘルパー
+///
+/// 変更理由: 画像ページング取得と「しおり」対象画像のインデックス解決で並び順の判定ロジックを完全に共有するため。
+fn build_timeline_order_sql(sort: TimelineSort, filter: Option<&TimelineFilter>) -> &'static str {
     // 変更理由: アーカイブ閲覧時およびファイル名ソート時において、`page1.jpg, page2.jpg, ..., page10.jpg` の
     // 自然順（COLLATE NATURAL）が維持されるようにし、漫画・連番作品が正しいページ順で表示されるようにする。
     let is_archive_filter = filter
@@ -607,7 +627,7 @@ pub fn get_timeline_images_filtered(
         })
         .unwrap_or(false);
 
-    let order_sql = match sort {
+    match sort {
         TimelineSort::TakenAtDesc => "ORDER BY i.taken_at DESC, i.id DESC",
         TimelineSort::TakenAtAsc => "ORDER BY i.taken_at ASC, i.id ASC",
         TimelineSort::Folder => {
@@ -619,7 +639,20 @@ pub fn get_timeline_images_filtered(
         }
         TimelineSort::NameAsc => "ORDER BY i.file_path COLLATE NATURALSORT ASC, i.id ASC",
         TimelineSort::NameDesc => "ORDER BY i.file_path COLLATE NATURALSORT DESC, i.id DESC",
-    };
+    }
+}
+
+/// フィルタ条件付きでタイムライン用の画像一覧をページング取得
+pub fn get_timeline_images_filtered(
+    conn: &Connection,
+    offset: i64,
+    limit: i64,
+    folder_id: Option<i64>,
+    sort_by: Option<TimelineSort>,
+    filter: Option<&TimelineFilter>,
+) -> Result<Vec<ImageRecord>> {
+    let sort = sort_by.unwrap_or(TimelineSort::TakenAtDesc);
+    let order_sql = build_timeline_order_sql(sort, filter);
 
     let (where_sql, mut params_vec) = build_timeline_where_clause(conn, "i", folder_id, filter)?;
     let sql = format!(
@@ -1879,13 +1912,13 @@ pub fn delete_board_note(conn: &Connection, id: i64) -> Result<()> {
 
 /// タイムラインの全しおり（ブックマーク）を取得
 ///
-/// 変更理由: 保存されたタイムライン位置一覧を取得するため
+/// 変更理由: 保存されたタイムライン位置一覧（アンカー画像ID・ファイルパス含む）を取得するため
 ///
 /// @param conn DB読み取り接続
 /// @return しおりレコード一覧（作成日時の新しい順）
 pub fn get_bookmarks(conn: &Connection) -> Result<Vec<crate::models::BookmarkRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, folder_id, folder_name, sort, scroll_top, row_index, image_index, day_label, created_at
+        "SELECT id, title, folder_id, folder_name, sort, scroll_top, row_index, image_index, image_id, file_path, day_label, created_at
          FROM bookmarks
          ORDER BY created_at DESC;"
     )?;
@@ -1900,8 +1933,10 @@ pub fn get_bookmarks(conn: &Connection) -> Result<Vec<crate::models::BookmarkRec
             scroll_top: r.get(5)?,
             row_index: r.get(6)?,
             image_index: r.get(7)?,
-            day_label: r.get(8)?,
-            created_at: r.get(9)?,
+            image_id: r.get(8)?,
+            file_path: r.get(9)?,
+            day_label: r.get(10)?,
+            created_at: r.get(11)?,
         })
     })?;
 
@@ -1914,7 +1949,8 @@ pub fn get_bookmarks(conn: &Connection) -> Result<Vec<crate::models::BookmarkRec
 
 /// タイムラインのしおりを作成または保存
 ///
-/// 変更理由: 閲覧位置（日付、通し番号、スクロール位置、フォルダ、ソート順）をDBに永続化するため
+/// 変更理由: 閲覧位置（対象画像のID/ファイルパス、日付、通し番号、スクロール位置、フォルダ、ソート順）をDBに永続化するため。
+/// image_id のみが渡された場合は images テーブルから file_path を補完保存し、ファイル再登録後のフォールバック検索にも備える。
 ///
 /// @param conn DB書き込み接続
 /// @param payload しおり作成データ
@@ -1926,16 +1962,44 @@ pub fn create_bookmark(
     now: i64,
 ) -> Result<crate::models::BookmarkRecord> {
     let id = payload.id.clone().unwrap_or_else(|| {
-        let hash = blake3::hash(format!("{}_{}_{}", now, payload.title, payload.scroll_top).as_bytes());
+        let hash = blake3::hash(
+            format!(
+                "{}_{}_{}_{:?}",
+                now, payload.title, payload.scroll_top, payload.image_id
+            )
+            .as_bytes(),
+        );
         format!("bm_{}", &hash.to_hex()[..16])
     });
     let created_at = payload.created_at.unwrap_or(now);
 
+    // image_id または file_path の一方が欠落している場合は DB から補完する
+    let mut resolved_image_id = payload.image_id;
+    let mut resolved_file_path = payload.file_path.clone();
+
+    if let (Some(img_id), None) = (resolved_image_id, resolved_file_path.as_ref()) {
+        if let Ok(path) = conn.query_row(
+            "SELECT file_path FROM images WHERE id = ?1;",
+            params![img_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            resolved_file_path = Some(path);
+        }
+    } else if let (None, Some(fp)) = (resolved_image_id, resolved_file_path.as_ref()) {
+        if let Ok(img_id) = conn.query_row(
+            "SELECT id FROM images WHERE file_path = ?1;",
+            params![fp],
+            |r| r.get::<_, i64>(0),
+        ) {
+            resolved_image_id = Some(img_id);
+        }
+    }
+
     conn.execute(
         "INSERT OR REPLACE INTO bookmarks (
             id, title, folder_id, folder_name, sort,
-            scroll_top, row_index, image_index, day_label, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            scroll_top, row_index, image_index, image_id, file_path, day_label, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
         params![
             id,
             payload.title,
@@ -1945,6 +2009,8 @@ pub fn create_bookmark(
             payload.scroll_top,
             payload.row_index,
             payload.image_index,
+            resolved_image_id,
+            resolved_file_path,
             payload.day_label,
             created_at,
         ],
@@ -1959,6 +2025,8 @@ pub fn create_bookmark(
         scroll_top: payload.scroll_top,
         row_index: payload.row_index,
         image_index: payload.image_index,
+        image_id: resolved_image_id,
+        file_path: resolved_file_path,
         day_label: payload.day_label.clone(),
         created_at,
     })
@@ -1973,6 +2041,118 @@ pub fn create_bookmark(
 pub fn delete_bookmark(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("DELETE FROM bookmarks WHERE id = ?1;", params![id])?;
     Ok(())
+}
+
+/// しおりが記憶している画像（image_id または file_path）について、
+/// 現在のフォルダ・ソート順・フィルタ条件におけるタイムライン上の 0 始まりインデックスを解決する
+///
+/// 変更理由: 新しい画像がフォルダへ追加されてタイムライン上の連番が後ろへずれても、
+/// しおりが「その画像」の場所を記憶して正確に追従・復帰できるようにするため。
+///
+/// @param conn DB読み取り接続
+/// @param image_id しおり対象の元画像ID
+/// @param file_path image_id が見つからない場合のフォールバック検索用ファイルパス
+/// @param folder_id 現在のタイムラインフォルダ絞り込み
+/// @param sort 現在のタイムラインソート順
+/// @param filter 現在のタイムライン検索・絞り込み条件
+/// @return 対象画像が見つかりタイムライン条件に合致する場合は ResolvedBookmarkTarget、該当なしの場合は None
+pub fn resolve_bookmark_target(
+    conn: &Connection,
+    image_id: Option<i64>,
+    file_path: Option<&str>,
+    folder_id: Option<i64>,
+    sort: Option<TimelineSort>,
+    filter: Option<&TimelineFilter>,
+) -> Result<Option<crate::models::ResolvedBookmarkTarget>> {
+    // 1. まず対象画像がDB内に存在するか特定（ID優先、見つからなければファイルパスで検索）
+    let mut target_id: Option<i64> = None;
+    if let Some(id) = image_id {
+        if conn
+            .query_row("SELECT id FROM images WHERE id = ?1;", params![id], |r| r.get::<_, i64>(0))
+            .is_ok()
+        {
+            target_id = Some(id);
+        }
+    }
+    if target_id.is_none() {
+        if let Some(fp) = file_path {
+            let trimmed = fp.trim();
+            if !trimmed.is_empty() {
+                if let Ok(found_id) = conn.query_row(
+                    "SELECT id FROM images WHERE file_path = ?1;",
+                    params![trimmed],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    target_id = Some(found_id);
+                } else {
+                    let alt = if trimmed.contains('\\') {
+                        trimmed.replace('\\', "/")
+                    } else {
+                        trimmed.replace('/', "\\")
+                    };
+                    if let Ok(found_id) = conn.query_row(
+                        "SELECT id FROM images WHERE file_path = ?1;",
+                        params![alt],
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        target_id = Some(found_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(resolved_id) = target_id else {
+        return Ok(None);
+    };
+
+    // 2. 現在のタイムライン条件と完全に同じ WHERE / ORDER BY で並び位置を特定
+    let sort_val = sort.unwrap_or(TimelineSort::TakenAtDesc);
+    let order_sql = build_timeline_order_sql(sort_val, filter);
+    let (where_sql, params_vec) = build_timeline_where_clause(conn, "i", folder_id, filter)?;
+
+    let sql = format!(
+        "SELECT i.id, strftime('%Y-%m-%d', i.taken_at, 'unixepoch'), i.folder_id
+         FROM images i
+         WHERE {}
+         {};",
+        where_sql, order_sql
+    );
+
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+
+    let mut index: usize = 0;
+    while let Some(row) = rows.next()? {
+        let row_id: i64 = row.get(0)?;
+        if row_id == resolved_id {
+            let day_label = match sort_val {
+                TimelineSort::Folder => {
+                    let fid: i64 = row.get(2)?;
+                    conn.query_row(
+                        "SELECT path FROM watched_folders WHERE id = ?1;",
+                        params![fid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_else(|_| "タイムライン".to_string())
+                }
+                TimelineSort::NameAsc => "ファイル名 (A → Z)".to_string(),
+                TimelineSort::NameDesc => "ファイル名 (Z → A)".to_string(),
+                TimelineSort::TakenAtDesc | TimelineSort::TakenAtAsc => row
+                    .get::<_, Option<String>>(1)?
+                    .unwrap_or_else(|| "1970-01-01".to_string()),
+            };
+
+            return Ok(Some(crate::models::ResolvedBookmarkTarget {
+                image_id: resolved_id,
+                image_index: index,
+                day_label,
+            }));
+        }
+        index += 1;
+    }
+
+    Ok(None)
 }
 
 
@@ -3044,10 +3224,12 @@ mod tests {
                 title: "テストしおり".to_string(),
                 folder_id: None,
                 folder_name: Some("すべての画像".to_string()),
-                sort: "date_desc".to_string(),
+                sort: "takenAtDesc".to_string(),
                 scroll_top: 1250.0,
                 row_index: 10,
                 image_index: Some(42),
+                image_id: Some(99),
+                file_path: Some("D:/test/sample.png".to_string()),
                 day_label: "2024-05-01".to_string(),
                 created_at: Some(1000),
             },
@@ -3058,11 +3240,15 @@ mod tests {
         assert_eq!(bm.id, "bm_test_1");
         assert_eq!(bm.title, "テストしおり");
         assert_eq!(bm.scroll_top, 1250.0);
+        assert_eq!(bm.image_id, Some(99));
+        assert_eq!(bm.file_path.as_deref(), Some("D:/test/sample.png"));
 
         // 2. しおり一覧取得
         let bookmarks = get_bookmarks(&conn).expect("しおり一覧取得失敗");
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks[0].id, "bm_test_1");
+        assert_eq!(bookmarks[0].image_id, Some(99));
+        assert_eq!(bookmarks[0].file_path.as_deref(), Some("D:/test/sample.png"));
 
         // 3. しおり削除
         delete_bookmark(&conn, "bm_test_1").expect("しおり削除失敗");
@@ -3560,6 +3746,343 @@ mod tests {
         let normal_item = mixed.iter().find(|r| r.id == normal_img).expect("通常画像レコードが見つかること");
         assert_eq!(normal_item.is_archive, None);
         assert_eq!(normal_item.file_name, None);
+    }
+
+    #[test]
+    fn test_wildcard_search_and_bookmark_image_anchor_resolution() {
+        let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
+        let conn = db.writer();
+
+        let folder = add_watched_folder(&conn, "D:/photos", 1700000000).expect("フォルダ登録失敗");
+
+        let img_old = upsert_single_image_and_get_id(
+            &conn,
+            &NewImageRecord {
+                folder_id: folder.id,
+                file_path: "D:/photos/chara_a01_final.png".to_string(),
+                file_size: 1000,
+                file_mtime: 1700000100,
+                taken_at: 1700000100,
+                taken_at_source: 1,
+                width: Some(800),
+                height: Some(600),
+                orientation: 1,
+                format: Some("png".to_string()),
+                quick_hash: "h_old".to_string(),
+                indexed_at: 1700000100,
+                source_url: None,
+            },
+        )
+        .unwrap();
+
+        let img_mid = upsert_single_image_and_get_id(
+            &conn,
+            &NewImageRecord {
+                folder_id: folder.id,
+                file_path: "D:/photos/chara_b02_draft.jpg".to_string(),
+                file_size: 1200,
+                file_mtime: 1700000200,
+                taken_at: 1700000200,
+                taken_at_source: 1,
+                width: Some(800),
+                height: Some(600),
+                orientation: 1,
+                format: Some("jpg".to_string()),
+                quick_hash: "h_mid".to_string(),
+                indexed_at: 1700000200,
+                source_url: None,
+            },
+        )
+        .unwrap();
+
+        // 1. ワイルドカード検索テスト: "chara*final", "chara_??2*", "-*draft*"
+        let f_star = crate::models::TimelineFilter {
+            query: Some("chara*final".to_string()),
+            ..Default::default()
+        };
+        let res_star = get_timeline_images_filtered(&conn, 0, 50, Some(folder.id), None, Some(&f_star)).unwrap();
+        assert_eq!(res_star.len(), 1);
+        assert_eq!(res_star[0].id, img_old);
+
+        let f_qmark = crate::models::TimelineFilter {
+            query: Some("chara_?02*".to_string()),
+            ..Default::default()
+        };
+        let res_qmark = get_timeline_images_filtered(&conn, 0, 50, Some(folder.id), None, Some(&f_qmark)).unwrap();
+        assert_eq!(res_qmark.len(), 1);
+        assert_eq!(res_qmark[0].id, img_mid);
+
+        let f_neg_star = crate::models::TimelineFilter {
+            query: Some("chara* -*draft*".to_string()),
+            ..Default::default()
+        };
+        let res_neg = get_timeline_images_filtered(&conn, 0, 50, Some(folder.id), None, Some(&f_neg_star)).unwrap();
+        assert_eq!(res_neg.len(), 1);
+        assert_eq!(res_neg[0].id, img_old);
+
+        // 2. しおり画像アンカー追従テスト:
+        // 最初は TakenAtDesc で [img_mid (index 0), img_old (index 1)]
+        let bm = create_bookmark(
+            &conn,
+            &crate::models::CreateBookmarkPayload {
+                id: Some("bm_anchor".to_string()),
+                title: "ターゲット画像".to_string(),
+                folder_id: Some(folder.id),
+                folder_name: Some("photos".to_string()),
+                sort: "takenAtDesc".to_string(),
+                scroll_top: 0.0,
+                row_index: 0,
+                image_index: Some(0),
+                image_id: Some(img_mid),
+                file_path: None,
+                day_label: "2023-11-14".to_string(),
+                created_at: Some(1700000250),
+            },
+            1700000250,
+        )
+        .unwrap();
+        // create_bookmark 時に file_path が自動補完されることも検証
+        assert_eq!(bm.file_path.as_deref(), Some("D:/photos/chara_b02_draft.jpg"));
+
+        // 3. 新しい画像（img_new）が2枚追加されると、TakenAtDesc の並び順では img_mid は index 0 から index 2 にずれる
+        for i in 1..=2 {
+            upsert_single_image_and_get_id(
+                &conn,
+                &NewImageRecord {
+                    folder_id: folder.id,
+                    file_path: format!("D:/photos/new_{}.png", i),
+                    file_size: 1500,
+                    file_mtime: 1700000300 + i,
+                    taken_at: 1700000300 + i,
+                    taken_at_source: 1,
+                    width: Some(800),
+                    height: Some(600),
+                    orientation: 1,
+                    format: Some("png".to_string()),
+                    quick_hash: format!("h_new_{}", i),
+                    indexed_at: 1700000300 + i,
+                    source_url: None,
+                },
+            )
+            .unwrap();
+        }
+
+        // resolve_bookmark_target により、img_mid の最新インデックスが 2 に更新解決されること
+        let resolved = resolve_bookmark_target(
+            &conn,
+            bm.image_id,
+            bm.file_path.as_deref(),
+            Some(folder.id),
+            Some(TimelineSort::TakenAtDesc),
+            None,
+        )
+        .unwrap()
+        .expect("しおり画像が解決されること");
+
+        assert_eq!(resolved.image_id, img_mid);
+        assert_eq!(resolved.image_index, 2);
+
+        // image_id が一致しない場合（仮に別IDだった場合）でも file_path からフォールバック解決できること
+        let resolved_by_path = resolve_bookmark_target(
+            &conn,
+            Some(999999),
+            bm.file_path.as_deref(),
+            Some(folder.id),
+            Some(TimelineSort::TakenAtDesc),
+            None,
+        )
+        .unwrap()
+        .expect("file_pathフォールバックで解決されること");
+        assert_eq!(resolved_by_path.image_id, img_mid);
+        assert_eq!(resolved_by_path.image_index, 2);
+    }
+
+    #[test]
+    fn test_watched_folder_add_and_remove_preserves_board_images() {
+        let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
+        let conn = db.writer();
+
+        // 1. 監視フォルダを追加して一覧から取得できること
+        let folder = add_watched_folder(&conn, "D:/photos/test_watch", 1700001000)
+            .expect("監視フォルダ追加失敗");
+        let folders = get_watched_folders(&conn).expect("監視フォルダ一覧取得失敗");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, folder.id);
+        assert_eq!(folders[0].path, "D:/photos/test_watch");
+
+        // 2. 監視フォルダ配下に2枚登録し、1枚だけボードに配置する
+        let img_timeline_only = upsert_single_image_and_get_id(
+            &conn,
+            &NewImageRecord {
+                folder_id: folder.id,
+                file_path: "D:/photos/test_watch/a.png".to_string(),
+                file_size: 1000,
+                file_mtime: 1700001001,
+                taken_at: 1700001001,
+                taken_at_source: 1,
+                width: Some(640),
+                height: Some(480),
+                orientation: 1,
+                format: Some("png".to_string()),
+                quick_hash: "h_wf_1".to_string(),
+                indexed_at: 1700001001,
+                source_url: None,
+            },
+        )
+        .expect("画像1登録失敗");
+
+        let img_on_board = upsert_single_image_and_get_id(
+            &conn,
+            &NewImageRecord {
+                folder_id: folder.id,
+                file_path: "D:/photos/test_watch/b.png".to_string(),
+                file_size: 2000,
+                file_mtime: 1700001002,
+                taken_at: 1700001002,
+                taken_at_source: 1,
+                width: Some(800),
+                height: Some(600),
+                orientation: 1,
+                format: Some("png".to_string()),
+                quick_hash: "h_wf_2".to_string(),
+                indexed_at: 1700001002,
+                source_url: None,
+            },
+        )
+        .expect("画像2登録失敗");
+
+        let board = create_board(
+            &conn,
+            &CreateBoardPayload {
+                name: "退避確認ボード".to_string(),
+                background_color: None,
+            },
+            1700001003,
+        )
+        .expect("ボード作成失敗");
+        add_board_items(&conn, board.id, &[img_on_board], 1700001004)
+            .expect("ボードアイテム追加失敗");
+
+        // 解除前はタイムライン・サムネ総数ともに2件
+        assert_eq!(get_timeline_images(&conn, 0, 100, None, None).unwrap().len(), 2);
+        assert_eq!(get_thumb_progress(&conn).unwrap(), (0, 0, 2));
+
+        // 3. 監視フォルダを解除
+        remove_watched_folder(&conn, folder.id).expect("監視フォルダ解除失敗");
+
+        // 監視フォルダ・タイムライン・サムネイル進捗はすべて0件に同期すること
+        assert!(get_watched_folders(&conn).unwrap().is_empty());
+        assert!(get_timeline_images(&conn, 0, 100, None, None).unwrap().is_empty());
+        assert_eq!(get_thumb_progress(&conn).unwrap(), (0, 0, 0));
+
+        // ボード未配置画像はCASCADE削除され、ボード配置画像は folder_id = 0 で生き残ること
+        let timeline_only_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE id = ?1;",
+                params![img_timeline_only],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(timeline_only_exists, 0);
+
+        let salvaged_folder_id: i64 = conn
+            .query_row(
+                "SELECT folder_id FROM images WHERE id = ?1;",
+                params![img_on_board],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(salvaged_folder_id, 0);
+        assert_eq!(get_board_items(&conn, board.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_board_create_update_delete_lifecycle() {
+        let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
+        let conn = db.writer();
+
+        // 1. 作成
+        let created = create_board(
+            &conn,
+            &CreateBoardPayload {
+                name: "新規ボード 1".to_string(),
+                background_color: Some("#20242c".to_string()),
+            },
+            1700002000,
+        )
+        .expect("ボード作成失敗");
+        assert_eq!(created.name, "新規ボード 1");
+        assert_eq!(created.background_color, "#20242c");
+
+        let list = get_boards(&conn).expect("ボード一覧取得失敗");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, created.id);
+
+        // 2. 更新（名前・背景色・カメラ位置）
+        update_board(
+            &conn,
+            created.id,
+            &crate::models::UpdateBoardPayload {
+                name: Some("背景資料ボード".to_string()),
+                background_color: Some("#111318".to_string()),
+                pan_x: Some(-120.5),
+                pan_y: Some(85.0),
+                zoom: Some(1.25),
+            },
+            1700002010,
+        )
+        .expect("ボード更新失敗");
+
+        let updated_list = get_boards(&conn).expect("更新後一覧取得失敗");
+        assert_eq!(updated_list.len(), 1);
+        assert_eq!(updated_list[0].name, "背景資料ボード");
+        assert_eq!(updated_list[0].background_color, "#111318");
+        assert_eq!(updated_list[0].pan_x, -120.5);
+        assert_eq!(updated_list[0].pan_y, 85.0);
+        assert_eq!(updated_list[0].zoom, 1.25);
+
+        // 3. アイテムとメモを配置した状態で削除し、CASCADE削除されること
+        let img_id = upsert_single_image_and_get_id(
+            &conn,
+            &NewImageRecord {
+                folder_id: 0,
+                file_path: "D:/unwatched/board_item.png".to_string(),
+                file_size: 512,
+                file_mtime: 1700002015,
+                taken_at: 1700002015,
+                taken_at_source: 1,
+                width: Some(100),
+                height: Some(100),
+                orientation: 1,
+                format: Some("png".to_string()),
+                quick_hash: "h_board_life".to_string(),
+                indexed_at: 1700002015,
+                source_url: None,
+            },
+        )
+        .expect("画像登録失敗");
+        add_board_items(&conn, created.id, &[img_id], 1700002016).expect("アイテム追加失敗");
+        create_board_note(
+            &conn,
+            &CreateBoardNotePayload {
+                board_id: created.id,
+                text: Some("削除テスト用メモ".to_string()),
+                x: Some(10.0),
+                y: Some(20.0),
+                width: None,
+                height: None,
+                color: None,
+                font_size: None,
+            },
+            1700002017,
+        )
+        .expect("メモ作成失敗");
+
+        delete_board(&conn, created.id).expect("ボード削除失敗");
+
+        assert!(get_boards(&conn).unwrap().is_empty());
+        assert!(get_board_items(&conn, created.id).unwrap().is_empty());
+        assert!(get_board_notes(&conn, created.id).unwrap().is_empty());
     }
 }
 

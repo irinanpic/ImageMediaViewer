@@ -20,7 +20,7 @@ import type {
   UpdateBoardNotePayload,
   UpdateBoardPayload,
 } from "../types/board";
-import type { Bookmark } from "../types/bookmark";
+import type { Bookmark, ResolvedBookmarkTarget } from "../types/bookmark";
 import type { PluginActionDefinition } from "../types/generated/PluginActionDefinition";
 import type { InstalledPluginInfo } from "../types/generated/InstalledPluginInfo";
 import type {
@@ -349,17 +349,25 @@ export const backendApi = {
     callIpc<void>("open_source_url", { url }),
 
   /**
-   * ドロップされたフォルダ名と直下エントリ一覧からPC内のローカルパスを特定し監視フォルダとして追加
+   * ドロップされたフォルダ名・直下エントリ一覧・プローブ相対パスからPC内のローカルパスを特定し監視フォルダとして追加
+   *
+   * 変更理由: 同名フォルダの厳密識別およびエクスプローラーで開いているフォルダとの照合精度を
+   * 高めるため、フォルダ内実ファイルの相対パス（probeRelativePath）を受け渡す。
+   *
    * @param folderName フォルダ名
    * @param childNames 直下の子エントリ名一覧
+   * @param probeRelativePath フォルダ内で見つかった実ファイルの相対パス（オプション）
+   * @returns 追加された監視フォルダ情報
    */
   resolveAndAddDroppedFolder: (
     folderName: string,
-    childNames: string[]
+    childNames: string[],
+    probeRelativePath?: string
   ): Promise<WatchedFolder> =>
     callIpc<WatchedFolder>("resolve_and_add_dropped_folder", {
       folderName,
       childNames,
+      probeRelativePath: probeRelativePath ?? null,
     }),
 
   /**
@@ -425,6 +433,20 @@ export const backendApi = {
    */
   deleteBookmark: (id: string): Promise<{ success: boolean }> =>
     callIpc<{ success: boolean }>("delete_bookmark", { id }),
+
+  /**
+   * しおりに記録された画像ID/ファイルパスから現在のタイムライン位置を解決する
+   * @param params 画像ID・ファイルパスおよび現在のタイムライン表示条件
+   * @return 解決されたタイムライン位置情報（該当画像が現在の条件に存在しない場合はnull）
+   */
+  resolveBookmarkTarget: (params: {
+    imageId?: number | null;
+    filePath?: string | null;
+    folderId?: number | null;
+    sort?: TimelineSort | null;
+    filter?: TimelineFilter | null;
+  }): Promise<ResolvedBookmarkTarget | null> =>
+    callIpc<ResolvedBookmarkTarget | null>("resolve_bookmark_target", params),
 
   /**
    * サーバー生存確認（ハートビート）
@@ -592,12 +614,60 @@ export const backendApi = {
 
   /**
    * 指定した画像本体（RGBAピクセルデータ）をOSのシステムクリップボードへコピー
-   * @param params imageId または filePath
+   * @param params 画像ID（数値）または { id, imageId, filePath }
    */
-  copyImageToClipboard: (params: { imageId?: number; filePath?: string }): Promise<void> =>
-    callIpc<void>("copy_image_to_clipboard", {
-      imageId: params.imageId,
+  copyImageToClipboard: (
+    params: number | { id?: number; imageId?: number; filePath?: string }
+  ): Promise<void> => {
+    if (typeof params === "number") {
+      return callIpc<void>("copy_image_to_clipboard", { id: params, imageId: params });
+    }
+    return callIpc<void>("copy_image_to_clipboard", {
+      id: params.id ?? params.imageId,
+      imageId: params.imageId ?? params.id,
       filePath: params.filePath,
+    });
+  },
+
+  /**
+   * フロントエンドで合成したPNGバイト列をOSのシステムクリップボードへコピー
+   * @param pngBytes PNG画像のバイト配列
+   */
+  copyPngBytesToClipboard: (pngBytes: Uint8Array | number[]): Promise<void> =>
+    callIpc<void>("copy_png_bytes_to_clipboard", {
+      pngBytes: Array.from(pngBytes),
+    }),
+
+  /**
+   * ムードボードを統合した1枚のPNG画像をファイルとして保存
+   * @param params pngBytes, targetPath, defaultFileName
+   */
+  saveBoardExportPng: (params: {
+    pngBytes: Uint8Array | number[];
+    targetPath?: string | null;
+    defaultFileName: string;
+  }): Promise<string> =>
+    callIpc<string>("save_board_export_png", {
+      pngBytes: Array.from(params.pngBytes),
+      targetPath: params.targetPath ?? null,
+      defaultFileName: params.defaultFileName,
+    }),
+
+  /**
+   * ムードボードを統合した1枚のPNG画像を一時ファイルへ書き出し、指定した外部アプリで直接開く
+   * @param params pngBytes, boardName, appTarget, customArgs
+   */
+  openBoardExportInApp: (params: {
+    pngBytes: Uint8Array | number[];
+    boardName: string;
+    appTarget: string;
+    customArgs?: string[];
+  }): Promise<string> =>
+    callIpc<string>("open_board_export_in_app", {
+      pngBytes: Array.from(params.pngBytes),
+      boardName: params.boardName,
+      appTarget: params.appTarget,
+      customArgs: params.customArgs,
     }),
 
   /**

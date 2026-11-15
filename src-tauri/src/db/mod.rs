@@ -183,8 +183,14 @@ mod tests {
         let fk: i32 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0)).unwrap();
         assert_eq!(fk, 1);
 
-        // user_versionが10（マイグレーションv10適用済み）になっているか確認
+        // user_versionが11（マイグレーションv11適用済み）になっているか確認
         let uv: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(uv, 10);
+        assert_eq!(uv, 11);
+
+        // bookmarksテーブルにv11カラム（image_id, file_path）が存在することを確認
+        let has_image_id: bool = conn
+            .prepare("SELECT image_id, file_path FROM bookmarks LIMIT 0;")
+            .is_ok();
+        assert!(has_image_id);
     }
 }

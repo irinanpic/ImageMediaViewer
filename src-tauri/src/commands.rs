@@ -9,9 +9,10 @@ use crate::error::AppError;
 use crate::models::{
     Board, BoardItem, BoardNote, BookmarkRecord, CreateBoardNotePayload, CreateBoardPayload,
     CreateBookmarkPayload, FolderTreeNode, GetImagesPayload, ImageDetail, ImageRecord,
-    ImageTagAssignment, PlatformInfo, PresetFolder, SubfolderEntry, TagRecord, TagWithCount,
-    ThumbProgress, TimelineFilter, TimelineSummary, UpdateBoardItemPayload, UpdateBoardNotePayload,
-    UpdateBoardPayload, WatchedFolder, WindowState,
+    ImageTagAssignment, PlatformInfo, PresetFolder, ResolvedBookmarkTarget, SubfolderEntry,
+    TagRecord, TagWithCount, ThumbProgress, TimelineFilter, TimelineSummary,
+    UpdateBoardItemPayload, UpdateBoardNotePayload, UpdateBoardPayload, WatchedFolder,
+    WindowState,
 };
 use crate::pipeline::JobPriority;
 use crate::scanner::walker::{is_sub_directory, normalize_path};
@@ -93,6 +94,13 @@ fn extract_image_bytes(
 /// 監視対象フォルダを追加し走査を開始する
 ///
 /// 変更理由: 仕様書§2.2(F-01)「既登録フォルダの子を追加しようとした場合は拒否。親を追加した場合は既存の子を削除して親で再走査」
+/// に加え、空フォルダ追加時でもUIサマリ（総枚数・フォルダ一覧）が即座に同期されるよう
+/// DB追加直後にカタログバージョン更新と `"catalog-changed"` イベント発行を行う。
+///
+/// @param app Tauri AppHandle
+/// @param state アプリケーション共有状態
+/// @param path 追加する監視対象ディレクトリのパス
+/// @return 登録された WatchedFolder 情報
 #[command]
 pub async fn add_watch_folder(
     app: AppHandle,
@@ -103,6 +111,7 @@ pub async fn add_watch_folder(
     let path_obj = Path::new(&normalized);
 
     if !path_obj.exists() || !path_obj.is_dir() {
+        warn!("監視フォルダ追加に失敗しました（存在しないディレクトリ）: path={:?}", normalized);
         return Err(AppError::invalid_argument("指定されたディレクトリが存在しません"));
     }
 
@@ -115,6 +124,10 @@ pub async fn add_watch_folder(
     // 1. 既登録フォルダの子を追加しようとした場合は拒否
     for folder in &existing {
         if is_sub_directory(&folder.path, &normalized) {
+            warn!(
+                "監視フォルダ追加を拒否しました（既登録親フォルダ配下）: path={:?}, parent={:?}",
+                normalized, folder.path
+            );
             return Err(AppError::invalid_argument(format!(
                 "指定されたフォルダは既に登録済みの親フォルダ [{}] の配下です",
                 folder.path
@@ -139,6 +152,14 @@ pub async fn add_watch_folder(
         crate::db::repo::add_watched_folder(&conn, &normalized, now)?
     };
 
+    // 空フォルダ追加や初期表示の即時同期のため、走査開始前にカタログ変更を通知する
+    let ver = state.bump_catalog_version();
+    let _ = app.emit("catalog-changed", serde_json::json!({ "version": ver }));
+    info!(
+        "監視フォルダを追加しました: folder_id={}, path={:?}, catalog_version={}",
+        watched_folder.id, watched_folder.path, ver
+    );
+
     // バックグラウンドで走査を実行
     let state_clone = Arc::clone(&state);
     let folder_id = watched_folder.id;
@@ -152,17 +173,54 @@ pub async fn add_watch_folder(
     Ok(watched_folder)
 }
 
-/// 監視フォルダを解除
+/// 監視フォルダのDB解除とカタログバージョン・サムネイル進捗状態の同期を実行する内部ヘルパー
 ///
-/// 変更理由: 仕様書§2.2(F-01)解除時はDBレコードのみ削除
+/// 変更理由: `state.db.writer()` の Mutex ロックを必ずスコープ内で解放してから
+/// `bump_catalog_version()` を呼び出すことで自己デッドロックを防ぎ、単体テストでも検証可能にするため。
+///
+/// @param state アプリケーション共有状態
+/// @param id 解除対象の監視フォルダID
+/// @return 更新後のカタログバージョン
+fn remove_watch_folder_and_sync_state(state: &AppState, id: i64) -> Result<i64, AppError> {
+    {
+        let conn = state.db.writer();
+        crate::db::repo::remove_watched_folder(&conn, id)?;
+    }
+    let ver = state.bump_catalog_version();
+    state.init_thumb_progress();
+    state.emit_thumb_progress_throttled();
+    Ok(ver)
+}
+
+/// 監視対象フォルダを解除するコマンド
+///
+/// 変更理由: 仕様書§2.2(F-01)に基づきDBレコードのみ削除する。
+/// DB書き込みロック解放後にカタログバージョン更新・サムネイル進捗リセット・`"catalog-changed"`
+/// 通知を実行し、「すべての写真」表示中を含めUI側の件数とタイムラインを即時同期する。
+///
+/// @param app Tauri AppHandle
+/// @param state アプリケーション共有状態
+/// @param id 解除対象の監視フォルダID
+/// @return 成功時は `Ok(())`
 #[command]
 pub async fn remove_watch_folder(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<(), AppError> {
-    let conn = state.db.writer();
-    crate::db::repo::remove_watched_folder(&conn, id)?;
-    state.bump_catalog_version();
+    info!("監視フォルダ解除要求を受信しました: folder_id={}", id);
+    let ver = match remove_watch_folder_and_sync_state(&state, id) {
+        Ok(ver) => ver,
+        Err(e) => {
+            warn!("監視フォルダ解除に失敗しました: folder_id={}, error={:?}", id, e);
+            return Err(e);
+        }
+    };
+    let _ = app.emit("catalog-changed", serde_json::json!({ "version": ver }));
+    info!(
+        "監視フォルダを解除しました: folder_id={}, catalog_version={}",
+        id, ver
+    );
     Ok(())
 }
 
@@ -557,7 +615,13 @@ pub async fn get_boards(state: State<'_, Arc<AppState>>) -> Result<Vec<Board>, A
     Ok(boards)
 }
 
-/// ムードボードを新規作成
+/// ムードボードを新規作成するコマンド
+///
+/// 変更理由: ボード新規作成操作のトレーサビリティ向上のため、成功時・失敗時の診断ログを記録する。
+///
+/// @param state アプリケーション共有状態
+/// @param payload 作成するボード名・背景色ペイロード
+/// @return 作成された Board レコード
 #[command]
 pub async fn create_board(
     state: State<'_, Arc<AppState>>,
@@ -565,11 +629,32 @@ pub async fn create_board(
 ) -> Result<Board, AppError> {
     let writer = state.db.writer();
     let now = chrono::Utc::now().timestamp();
-    let board = crate::db::repo::create_board(&writer, &payload, now)?;
-    Ok(board)
+    match crate::db::repo::create_board(&writer, &payload, now) {
+        Ok(board) => {
+            info!(
+                "ムードボードを作成しました: board_id={}, name={:?}",
+                board.id, board.name
+            );
+            Ok(board)
+        }
+        Err(e) => {
+            warn!(
+                "ムードボードの作成に失敗しました: name={:?}, error={:?}",
+                payload.name, e
+            );
+            Err(e.into())
+        }
+    }
 }
 
-/// ムードボードを更新
+/// ムードボードの設定・名称・カメラ位置を更新するコマンド
+///
+/// 変更理由: ボード名変更や設定変更時のトラブル調査を容易にするため成否ログを記録する。
+///
+/// @param state アプリケーション共有状態
+/// @param id 更新対象ボードID
+/// @param payload 更新フィールドペイロード
+/// @return 成功フラグ JSON
 #[command]
 pub async fn update_board(
     state: State<'_, Arc<AppState>>,
@@ -578,7 +663,17 @@ pub async fn update_board(
 ) -> Result<serde_json::Value, AppError> {
     let writer = state.db.writer();
     let now = chrono::Utc::now().timestamp();
-    crate::db::repo::update_board(&writer, id, &payload, now)?;
+    if let Err(e) = crate::db::repo::update_board(&writer, id, &payload, now) {
+        warn!(
+            "ムードボードの更新に失敗しました: board_id={}, error={:?}",
+            id, e
+        );
+        return Err(e.into());
+    }
+    info!(
+        "ムードボードを更新しました: board_id={}, name={:?}",
+        id, payload.name
+    );
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -783,17 +878,31 @@ pub fn register_clipboard_image_to_board_core(
     )
 }
 
-/// ムードボードを削除
+/// ムードボードを削除するコマンド
+///
+/// 変更理由: ボード削除時のDB記録成否を診断可能にし、削除後に孤立クリップ画像も確実に回収する。
+///
+/// @param state アプリケーション共有状態
+/// @param id 削除対象ボードID
+/// @return 成功フラグ JSON
 #[command]
 pub async fn delete_board(
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<serde_json::Value, AppError> {
-    {
+    let delete_result = {
         let writer = state.db.writer();
-        crate::db::repo::delete_board(&writer, id)?;
+        crate::db::repo::delete_board(&writer, id)
+    };
+    if let Err(e) = delete_result {
+        warn!(
+            "ムードボードの削除に失敗しました: board_id={}, error={:?}",
+            id, e
+        );
+        return Err(e.into());
     }
     cleanup_orphan_clipboard_files(&state);
+    info!("ムードボードを削除しました: board_id={}", id);
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -1377,129 +1486,403 @@ pub async fn resolve_dropped_files_to_board(
     .map_err(|e| AppError::internal(format!("ドロップファイル解決タスク失敗: {}", e)))?
 }
 
-/// ドロップされたフォルダ名と直下エントリ情報からローカルPC上の該当絶対パスを逆引き探索する
+/// フォルダパス逆引き探索時に走査対象から除外すべきシステム・ビルド用ディレクトリかを判定する
 ///
-/// @param state アプリケーション共有状態
-/// @param folder_name フォルダ名
-/// @param child_names 直下の子ファイル/フォルダ名一覧
-/// @return 特定できたフォルダパス（見つからない場合はNone）
-fn find_matching_folder_path(
-    state: &AppState,
+/// @param name ディレクトリ名
+/// @return 除外すべき場合は true
+fn is_excluded_search_dir_name(name: &str) -> bool {
+    if name.starts_with('.') || name.starts_with('$') {
+        return true;
+    }
+    matches!(
+        name,
+        "Windows"
+            | "Program Files"
+            | "Program Files (x86)"
+            | "ProgramData"
+            | "AppData"
+            | "System Volume Information"
+            | "Recovery"
+            | "PerfLogs"
+            | "MSOCache"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "venv"
+    )
+}
+
+/// エクスプローラー取得用 PowerShell 出力から選択中ディレクトリと開いているディレクトリを抽出する
+///
+/// 変更理由: 仮想フォルダやファイルパス・重複行を除外し、実在ディレクトリのみを
+/// 取得順（優先度順）を保って抽出する処理を OS 呼び出しから分離してテスト可能にするため。
+///
+/// @param stdout PowerShell の標準出力テキスト（`SEL:` / `ROOT:` プレフィックス行）
+/// @return `(選択中ディレクトリパス一覧, 開いているフォルダパス一覧)` のタプル
+fn parse_explorer_query_output(stdout: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut selected = Vec::new();
+    let mut roots = Vec::new();
+    let mut seen_sel = std::collections::HashSet::new();
+    let mut seen_roots = std::collections::HashSet::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(raw_path) = trimmed.strip_prefix("SEL:") {
+            let p = PathBuf::from(raw_path.trim());
+            if p.is_dir() && seen_sel.insert(p.clone()) {
+                selected.push(p);
+            }
+        } else if let Some(raw_path) = trimmed.strip_prefix("ROOT:") {
+            let p = PathBuf::from(raw_path.trim());
+            if p.is_dir() && seen_roots.insert(p.clone()) {
+                roots.push(p);
+            }
+        }
+    }
+
+    (selected, roots)
+}
+
+/// Windows エクスプローラーで現在開いているフォルダおよび選択中フォルダを取得する
+///
+/// 変更理由: 監視フォルダや標準ユーザーフォルダ以外の任意ドライブ・深い階層にあるフォルダが
+/// ドロップされた場合でも、`Shell.Application` COM からエクスプローラーの開中状態を取得して
+/// O(1) で特定できるようにするため。コンソールウィンドウ抑止（`CREATE_NO_WINDOW`）付きで実行する。
+///
+/// @return `(選択中ディレクトリ一覧, 開いているエクスプローラーのディレクトリ一覧)`
+#[cfg(target_os = "windows")]
+fn query_open_explorer_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  $shell = New-Object -ComObject Shell.Application
+  foreach ($w in $shell.Windows()) {
+    try {
+      $doc = $w.Document
+      if ($null -ne $doc -and $null -ne $doc.Folder -and $null -ne $doc.Folder.Self) {
+        $rootPath = $doc.Folder.Self.Path
+        if ($rootPath) { Write-Output ("ROOT:" + $rootPath) }
+        try {
+          foreach ($item in $doc.SelectedItems()) {
+            if ($item.Path) { Write-Output ("SEL:" + $item.Path) }
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+} catch {}
+"#;
+
+    let output = match std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            warn!(
+                "エクスプローラー開中フォルダ取得用 PowerShell 起動に失敗しました: {:?}",
+                err
+            );
+            return (Vec::new(), Vec::new());
+        }
+    };
+
+    if !output.status.success() {
+        warn!(
+            "エクスプローラー開中フォルダ取得用 PowerShell が異常終了しました: status={:?}",
+            output.status.code()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_explorer_query_output(&stdout)
+}
+
+/// 非 Windows 環境向けエクスプローラー開中パス取得スタブ
+///
+/// @return 常に空の `(Vec::new(), Vec::new())`
+#[cfg(not(target_os = "windows"))]
+fn query_open_explorer_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    (Vec::new(), Vec::new())
+}
+
+/// プローブファイルの相対パス文字列を検証し、パストラバーサル等を含まない安全な相対 `PathBuf` に変換する
+///
+/// 変更理由: フロントエンドから受け取った `probe_relative_path` に `..` や絶対パス・ドライブ指定が
+/// 含まれる場合でも、候補ディレクトリ外への参照（パストラバーサル）を防ぐため。
+///
+/// @param raw 検証対象の相対パス文字列
+/// @return 安全な相対 `PathBuf`（不正な場合は `None`）
+fn sanitize_relative_probe_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || Path::new(trimmed).is_absolute()
+    {
+        return None;
+    }
+
+    let mut sanitized = PathBuf::new();
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        sanitized.push(segment);
+    }
+
+    if sanitized.as_os_str().is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+/// 候補ディレクトリに対して、直下エントリ名およびプローブ相対パス一致に基づくスコアを算出する
+///
+/// 変更理由: child_names が指定されている場合に無関係な同名フォルダへの誤爆を防ぎつつ、
+/// `probe_relative_path` によるサブ階層実ファイル照合で +500 の高精度識別を行えるようにするため。
+/// また、直下エントリ一致 0 件やプローブ相対パス不一致の場合は候補外（None）として除外する。
+///
+/// @param path 候補ディレクトリパス
+/// @param child_names ドロップ元フォルダの直下エントリ名一覧
+/// @param probe_relative_path ドロップ元フォルダ内の代表実ファイルの相対パス（任意）
+/// @return 一致スコア（アクセス不可・プローブ不一致・直下エントリ不一致時は None）
+fn score_candidate_dir(
+    path: &Path,
+    child_names: &[String],
+    probe_relative_path: Option<&str>,
+) -> Option<usize> {
+    if !path.is_dir() {
+        return None;
+    }
+
+    let mut probe_bonus = 0usize;
+    if let Some(raw_rel) = probe_relative_path {
+        if !raw_rel.trim().is_empty() {
+            let safe_rel = sanitize_relative_probe_path(raw_rel)?;
+            let probe_target = path.join(safe_rel);
+            if !probe_target.is_file() {
+                return None;
+            }
+            probe_bonus = 500;
+        }
+    }
+
+    if child_names.is_empty() {
+        return Some(10 + probe_bonus);
+    }
+
+    let sub_entries = std::fs::read_dir(path).ok()?;
+    let actual_children: std::collections::HashSet<String> = sub_entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    let mut matched = 0usize;
+    for child in child_names {
+        if actual_children.contains(&child.to_lowercase()) {
+            matched += 1;
+        }
+    }
+
+    if matched > 0 {
+        let mut score = 100 + matched * 20;
+        if actual_children.len().abs_diff(child_names.len()) <= 2 {
+            score += 10;
+        }
+        Some(score + probe_bonus)
+    } else {
+        // 直下エントリが指定されていて1件も一致しない場合は無関係な同名フォルダとみなし除外
+        None
+    }
+}
+
+/// 現在の最良候補をスコア比較で更新するヘルパー
+fn update_best_match(
+    best_match: &mut Option<(PathBuf, usize)>,
+    path: PathBuf,
+    score: usize,
+) {
+    match best_match {
+        Some((_, best_score)) if score <= *best_score => {}
+        _ => *best_match = Some((path, score)),
+    }
+}
+
+/// 指定されたエクスプローラー情報・優先ルート群・ドライブ群から一致フォルダを段階的に逆引き探索するコアロジック
+///
+/// 変更理由: Stage 0 として Windows エクスプローラーの選択項目・開いているフォルダ周辺を O(1) 照合し、
+/// `probe_relative_path` 一致・`child_names` 全一致・唯一候補のいずれかで即確定することで、
+/// 任意ドライブ・任意階層からのフォルダ D&D を高速かつ高精度に特定するため。
+///
+/// @param explorer_selected エクスプローラーで現在選択中のディレクトリ一覧
+/// @param explorer_roots エクスプローラーで現在開いているディレクトリ一覧
+/// @param priority_roots 監視フォルダ周辺やユーザー標準フォルダなど優先探索ルート
+/// @param drive_roots ドライブ直下 O(1) チェック用ルート
+/// @param folder_name 検索対象フォルダ名
+/// @param child_names ドロップされたフォルダ直下のエントリ名一覧
+/// @param probe_relative_path ドロップ元フォルダ内の代表実ファイル相対パス（任意）
+/// @return 最も一致スコアが高いフォルダの絶対パス
+fn find_matching_folder_in_roots(
+    explorer_selected: &[PathBuf],
+    explorer_roots: &[PathBuf],
+    priority_roots: &[PathBuf],
+    drive_roots: &[PathBuf],
     folder_name: &str,
     child_names: &[String],
+    probe_relative_path: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut candidate_roots = Vec::new();
+    let trimmed_name = folder_name.trim();
+    if trimmed_name.is_empty() {
+        return None;
+    }
+    let target_name_lower = trimmed_name.to_lowercase();
+    let has_valid_probe = probe_relative_path.is_some_and(|r| !r.trim().is_empty());
+    let expected_probe_bonus = if has_valid_probe { 500 } else { 0 };
+    let full_child_match_threshold = if child_names.is_empty() {
+        10 + expected_probe_bonus
+    } else {
+        100 + child_names.len() * 20 + expected_probe_bonus
+    };
+    let mut best_match: Option<(PathBuf, usize)> = None;
 
-    // 1. 登録済み監視フォルダ、その親、その祖父
-    if let Ok(conn) = state.db.reader() {
-        if let Ok(watched) = crate::db::repo::get_watched_folders(&conn) {
-            for wf in watched {
-                let p = PathBuf::from(&wf.path);
-                if let Some(parent) = p.parent() {
-                    candidate_roots.push(parent.to_path_buf());
-                    if let Some(gparent) = parent.parent() {
-                        candidate_roots.push(gparent.to_path_buf());
-                    }
+    // Stage 0: Windows エクスプローラー選択中アイテム・開中フォルダ周辺の O(1) 直接照合
+    let mut stage0_candidates: Vec<(PathBuf, usize)> = Vec::new();
+    let mut seen_stage0 = std::collections::HashSet::new();
+
+    for sel in explorer_selected {
+        let Some(name) = sel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.to_lowercase() == target_name_lower && seen_stage0.insert(sel.clone()) {
+            if let Some(score) = score_candidate_dir(sel, child_names, probe_relative_path) {
+                // 選択中項目が複数候補と競合した場合に最優先となるよう +50 を加算する
+                stage0_candidates.push((sel.clone(), score + 50));
+            }
+        }
+    }
+
+    for root in explorer_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut raw_candidates = Vec::new();
+        // (a) 開いているフォルダの直下子フォルダ
+        raw_candidates.push(root.join(trimmed_name));
+        // (b) 開いているフォルダ自身
+        if root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_lowercase() == target_name_lower)
+        {
+            raw_candidates.push(root.clone());
+        }
+        // (c) 親ディレクトリ直下の兄弟フォルダ
+        if let Some(parent) = root.parent() {
+            raw_candidates.push(parent.join(trimmed_name));
+        }
+        // (d) 直下1階層サブディレクトリ配下
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let sub_path = entry.path();
+                if sub_path.is_dir() {
+                    raw_candidates.push(sub_path.join(trimmed_name));
+                }
+            }
+        }
+
+        for cand in raw_candidates {
+            if seen_stage0.insert(cand.clone()) {
+                if let Some(score) = score_candidate_dir(&cand, child_names, probe_relative_path) {
+                    stage0_candidates.push((cand, score));
                 }
             }
         }
     }
 
-    // 2. ユーザー標準フォルダ
-    if let Some(p) = dirs::picture_dir() {
-        candidate_roots.push(p);
-    }
-    if let Some(p) = dirs::download_dir() {
-        candidate_roots.push(p);
-    }
-    if let Some(p) = dirs::desktop_dir() {
-        candidate_roots.push(p);
-    }
-    if let Some(p) = dirs::document_dir() {
-        candidate_roots.push(p);
-    }
-    if let Some(p) = dirs::home_dir() {
-        candidate_roots.push(p);
-    }
-
-    // 3. ドライブ直下（Windows）
-    #[cfg(target_os = "windows")]
-    {
-        for b in b'C'..=b'Z' {
-            let drive = format!("{}:\\", b as char);
-            let drive_path = PathBuf::from(&drive);
-            if drive_path.exists() {
-                candidate_roots.push(drive_path);
+    if !stage0_candidates.is_empty() {
+        for (cand, score) in &stage0_candidates {
+            update_best_match(&mut best_match, cand.clone(), *score);
+        }
+        if let Some((ref best_path, best_score)) = best_match {
+            let probe_matched = has_valid_probe && best_score >= 500;
+            let full_child_matched =
+                !child_names.is_empty() && best_score >= full_child_match_threshold;
+            let single_candidate = stage0_candidates.len() == 1;
+            if probe_matched || full_child_matched || single_candidate {
+                return Some(best_path.clone());
             }
         }
     }
 
-    // 重複除去
-    candidate_roots.sort();
-    candidate_roots.dedup();
-
-    let target_name_lower = folder_name.to_lowercase();
-    let mut best_match: Option<(PathBuf, usize)> = None;
-
-    for root in candidate_roots {
+    // 第1段階: 優先ルートおよびドライブルート直下の O(1) チェック
+    for root in priority_roots.iter().chain(drive_roots.iter()) {
         if !root.is_dir() {
             continue;
         }
+        let direct = root.join(trimmed_name);
+        if let Some(score) = score_candidate_dir(&direct, child_names, probe_relative_path) {
+            update_best_match(&mut best_match, direct, score);
+            if score >= full_child_match_threshold {
+                return best_match.map(|(p, _)| p);
+            }
+        }
+    }
 
-        // ドライブ直下は深さ2まで、ユーザーフォルダや監視フォルダ周辺は深さ3まで探索
-        let max_depth = if root.parent().is_none() { 2 } else { 3 };
-
-        for entry in walkdir::WalkDir::new(&root)
+    // 第2段階: 優先ルートの深さ 3 までの限定階層探索
+    for root in priority_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(root)
             .min_depth(1)
-            .max_depth(max_depth)
+            .max_depth(3)
             .into_iter()
             .filter_entry(|e| {
                 if !e.file_type().is_dir() {
                     return false;
                 }
-                let n = e.file_name().to_string_lossy();
-                !n.starts_with('.')
-                    && !n.starts_with('$')
-                    && n != "Windows"
-                    && n != "Program Files"
-                    && n != "Program Files (x86)"
-                    && n != "ProgramData"
-                    && n != "AppData"
-                    && n != "node_modules"
-                    && n != "target"
+                // 探索起点自身 (depth == 0) が target/build 等の除外語を含むパスでもスキップしない
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                if name.to_lowercase() == target_name_lower {
+                    return true;
+                }
+                !is_excluded_search_dir_name(&name)
             })
             .flatten()
         {
             let path = entry.path();
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
             };
-
             if name.to_lowercase() == target_name_lower {
-                let mut score = 1;
-                if !child_names.is_empty() {
-                    if let Ok(sub_entries) = std::fs::read_dir(path) {
-                        let actual_children: std::collections::HashSet<String> = sub_entries
-                            .flatten()
-                            .filter_map(|e| e.file_name().into_string().ok())
-                            .map(|s| s.to_lowercase())
-                            .collect();
-
-                        for c in child_names {
-                            if actual_children.contains(&c.to_lowercase()) {
-                                score += 10;
-                            }
-                        }
+                if let Some(score) = score_candidate_dir(path, child_names, probe_relative_path) {
+                    update_best_match(&mut best_match, path.to_path_buf(), score);
+                    if score >= full_child_match_threshold {
+                        return best_match.map(|(p, _)| p);
                     }
-                }
-
-                if let Some((_, best_score)) = &best_match {
-                    if score > *best_score {
-                        best_match = Some((path.to_path_buf(), score));
-                    }
-                } else {
-                    best_match = Some((path.to_path_buf(), score));
                 }
             }
         }
@@ -1508,16 +1891,149 @@ fn find_matching_folder_path(
     best_match.map(|(p, _)| p)
 }
 
+/// ドロップされたフォルダ名と直下エントリ情報からローカルPC上の該当絶対パスを逆引き探索する
+///
+/// 変更理由: Stage 0 として現在開いているエクスプローラーの選択・フォルダパスを取得して最優先照合し、
+/// 後続探索でも `explorer_roots`（およびその親）を `priority_roots` 先頭に配置することで、
+/// 任意ドライブ・任意階層のフォルダを高速特定するため。
+/// 同時に `C:\Users` 等の全祖先や `home_dir()` を除外し、挿入順を保持したまま重複除去する。
+///
+/// @param state アプリケーション共有状態
+/// @param folder_name フォルダ名
+/// @param child_names 直下の子ファイル/フォルダ名一覧
+/// @param probe_relative_path フォルダ内代表実ファイルの相対パス（任意）
+/// @return 特定できたフォルダパス（見つからない場合はNone）
+fn find_matching_folder_path(
+    state: &AppState,
+    folder_name: &str,
+    child_names: &[String],
+    probe_relative_path: Option<&str>,
+) -> Option<PathBuf> {
+    let (explorer_selected, explorer_roots) = query_open_explorer_paths();
+    let mut priority_roots: Vec<PathBuf> = Vec::new();
+    let mut drive_roots: Vec<PathBuf> = Vec::new();
+
+    // 0. エクスプローラーで開いているディレクトリおよびその1階層上の親（ドライブルート除く）を最優先配置
+    for root in &explorer_roots {
+        if root.is_dir() && root.parent().is_some() {
+            priority_roots.push(root.clone());
+        }
+        if let Some(parent) = root.parent() {
+            if parent.parent().is_some() && parent.is_dir() {
+                priority_roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    for sel in &explorer_selected {
+        if let Some(parent) = sel.parent() {
+            if parent.parent().is_some() && parent.is_dir() {
+                priority_roots.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    // 1. 登録済み監視フォルダ自身およびその1階層上の親ディレクトリ（ドライブルート除く）
+    if let Ok(conn) = state.db.reader() {
+        if let Ok(watched) = crate::db::repo::get_watched_folders(&conn) {
+            for wf in watched {
+                let p = PathBuf::from(&wf.path);
+                if p.is_dir() && p.parent().is_some() {
+                    priority_roots.push(p.clone());
+                }
+                if let Some(parent) = p.parent() {
+                    if parent.parent().is_some() && parent.is_dir() {
+                        priority_roots.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ユーザー標準フォルダ（home_dir は広すぎるため除外）
+    for opt_dir in [
+        dirs::picture_dir(),
+        dirs::download_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::video_dir(),
+        dirs::audio_dir(),
+    ] {
+        if let Some(p) = opt_dir {
+            priority_roots.push(p);
+        }
+    }
+
+    // 3. Windows OneDrive 環境変数および既定サブフォルダ＋ドライブ直下 O(1) ルート
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let od_root = PathBuf::from(val);
+                if od_root.is_dir() {
+                    for sub in [
+                        "Pictures",
+                        "Desktop",
+                        "Documents",
+                        "画像",
+                        "デスクトップ",
+                        "ドキュメント",
+                    ] {
+                        let sub_path = od_root.join(sub);
+                        if sub_path.is_dir() {
+                            priority_roots.push(sub_path);
+                        }
+                    }
+                    priority_roots.push(od_root);
+                }
+            }
+        }
+
+        for b in b'C'..=b'Z' {
+            let drive = format!("{}:\\", b as char);
+            let drive_path = PathBuf::from(&drive);
+            if drive_path.exists() {
+                drive_roots.push(drive_path);
+            }
+        }
+    }
+
+    // 挿入順（優先度順）を維持したまま重複除去
+    let mut seen_priority = std::collections::HashSet::new();
+    priority_roots.retain(|p| seen_priority.insert(p.clone()));
+    let mut seen_drives = std::collections::HashSet::new();
+    drive_roots.retain(|p| seen_drives.insert(p.clone()));
+
+    info!(
+        "フォールバック探索ルート構築完了: explorer_selected={}, explorer_roots={}, priority_roots={}, drive_roots={}",
+        explorer_selected.len(),
+        explorer_roots.len(),
+        priority_roots.len(),
+        drive_roots.len()
+    );
+
+    find_matching_folder_in_roots(
+        &explorer_selected,
+        &explorer_roots,
+        &priority_roots,
+        &drive_roots,
+        folder_name,
+        child_names,
+        probe_relative_path,
+    )
+}
+
 /// ドロップされたフォルダ名と直下エントリ情報からローカルパスを特定し、監視フォルダとして追加
 ///
 /// 変更理由: HTML5 D&D API (dragDropEnabled: false) ではセキュリティ上ローカル絶対パスが取得できないため、
-/// ユーザーが普段利用する既知のディレクトリや既登録フォルダ周辺から一致する実パスを逆引き特定し、
-/// サイドバーへのスムーズなフォルダD&D体験を維持するため。
+/// WebView2 AdditionalObjects 解決にフォールバックした場合でも、エクスプローラー開中フォルダ・
+/// プローブファイル相対パス（`probe_relative_path`）・直下エントリ名照合を組み合わせて実パスを特定するため。
+/// 探索処理が Tokio の非同期ランタイムをブロックしないよう spawn_blocking で実行する。
 ///
 /// @param app Tauriアプリケーションハンドル
 /// @param state アプリケーション共有状態
 /// @param folder_name ドロップされたフォルダ名
 /// @param child_names 直下の子ファイル/フォルダ名一覧
+/// @param probe_relative_path ドロップ元フォルダ内の代表実ファイルの相対パス（任意）
 /// @return 登録された監視フォルダ情報
 #[command]
 pub async fn resolve_and_add_dropped_folder(
@@ -1525,10 +2041,53 @@ pub async fn resolve_and_add_dropped_folder(
     state: State<'_, Arc<AppState>>,
     folder_name: String,
     child_names: Vec<String>,
+    probe_relative_path: Option<String>,
 ) -> Result<WatchedFolder, AppError> {
-    let found_path = find_matching_folder_path(&state, &folder_name, &child_names)
-        .ok_or_else(|| AppError::not_found(format!("フォルダ [{}] のローカルパスを特定できませんでした", folder_name)))?;
+    info!(
+        "ドロップフォルダフォールバック解決を開始: folder_name={:?}, child_count={}, probe_relative_path={:?}",
+        folder_name,
+        child_names.len(),
+        probe_relative_path
+    );
+    let state_clone = Arc::clone(&state);
+    let folder_name_clone = folder_name.clone();
+    let child_names_clone = child_names.clone();
+    let probe_relative_clone = probe_relative_path.clone();
 
+    let found_path = tauri::async_runtime::spawn_blocking(move || {
+        find_matching_folder_path(
+            &state_clone,
+            &folder_name_clone,
+            &child_names_clone,
+            probe_relative_clone.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| {
+        warn!(
+            "ドロップフォルダ探索タスクの待機に失敗しました: folder_name={:?}, error={}",
+            folder_name, e
+        );
+        AppError::internal(format!("フォルダ特定タスクの実行に失敗しました: {}", e))
+    })?;
+
+    let Some(found_path) = found_path else {
+        warn!(
+            "ドロップフォルダのローカルパスを特定できませんでした: folder_name={:?}, child_count={}, probe_relative_path={:?}",
+            folder_name,
+            child_names.len(),
+            probe_relative_path
+        );
+        return Err(AppError::not_found(format!(
+            "フォルダ [{}] のローカルパスを特定できませんでした",
+            folder_name
+        )));
+    };
+
+    info!(
+        "ドロップフォルダのローカルパスを特定しました: folder_name={:?} -> path={:?}",
+        folder_name, found_path
+    );
     add_watch_folder(app, state, found_path.to_string_lossy().to_string()).await
 }
 
@@ -1641,6 +2200,44 @@ pub async fn delete_bookmark(
     let writer = state.db.writer();
     crate::db::repo::delete_bookmark(&writer, &id)?;
     Ok(serde_json::json!({ "success": true }))
+}
+
+/// しおりが記憶している画像について、現在のソート順・フィルタ下でのタイムライン位置を解決する
+///
+/// 変更理由: 画像が追加されてタイムライン上のインデックスがずれた場合でも、
+/// 記憶している画像IDまたはファイルパスを基準に正確な表示位置へ復帰できるようにするため。
+///
+/// @param state アプリケーション共有状態
+/// @param image_id しおり対象の元画像ID
+/// @param file_path フォールバック検索用のファイルパス
+/// @param folder_id 現在のフォルダ絞り込み
+/// @param sort 現在のソート順
+/// @param filter 現在のフィルタ条件
+/// @return 見つかった場合は ResolvedBookmarkTarget、該当なしの場合は None
+#[command]
+pub async fn resolve_bookmark_target(
+    state: State<'_, Arc<AppState>>,
+    image_id: Option<i64>,
+    file_path: Option<String>,
+    folder_id: Option<i64>,
+    sort: Option<crate::models::TimelineSort>,
+    filter: Option<TimelineFilter>,
+) -> Result<Option<ResolvedBookmarkTarget>, AppError> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let res = crate::db::repo::resolve_bookmark_target(
+            &conn,
+            image_id,
+            file_path.as_deref(),
+            folder_id,
+            sort,
+            filter.as_ref(),
+        )?;
+        Ok::<Option<ResolvedBookmarkTarget>, AppError>(res)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("しおり位置解決タスク失敗: {}", e)))?
 }
 
 /// 生存確認用ハートビートコマンド
@@ -2728,21 +3325,234 @@ pub fn copy_image_to_clipboard_core(
 
 /// 指定した画像本体（RGBAピクセルデータ）をOSのシステムクリップボードへコピーするコマンド
 ///
+/// 変更理由: 仕様書§2.3の `id` 引数および既存の `imageId`/`filePath` 引数の両方に対応し後方互換性を維持するため。
+///
 /// @param state アプリケーション共有状態
-/// @param image_id 対象画像ID（オプション）
+/// @param id 対象画像ID（オプション）
+/// @param image_id 対象画像ID（オプション、後方互換用）
 /// @param file_path 対象画像ファイルパス（オプション）
 #[command]
 pub async fn copy_image_to_clipboard(
     state: State<'_, Arc<AppState>>,
+    id: Option<i64>,
     image_id: Option<i64>,
     file_path: Option<String>,
 ) -> Result<(), AppError> {
+    let target_id = id.or(image_id);
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        copy_image_to_clipboard_core(&state_clone, image_id, file_path)
+        copy_image_to_clipboard_core(&state_clone, target_id, file_path)
     })
     .await
     .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))?
+}
+
+/// PNGバイト列をデコードしてOSのシステムクリップボードへコピーする内部コア処理
+///
+/// 変更理由: ムードボードの1枚画像統合レンダリング結果（PNGバイト列）をOSクリップボードへ直接書き込み、
+/// ペイントソフトやSNSへそのまま貼り付けられるようにするため。
+pub fn copy_png_bytes_to_clipboard_core(png_bytes: &[u8]) -> Result<(), AppError> {
+    if png_bytes.is_empty() {
+        return Err(AppError::invalid_argument("PNGデータが空です"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use std::borrow::Cow;
+
+        let dyn_img = image::load_from_memory(png_bytes)
+            .map_err(|e| AppError::internal(format!("PNG画像のデコードに失敗: {}", e)))?;
+        let rgba = dyn_img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let raw_bytes = rgba.into_raw();
+
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+            AppError::internal(format!("システムクリップボードの初期化に失敗: {}", e))
+        })?;
+
+        let img_data = arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(raw_bytes),
+        };
+
+        clipboard.set_image(img_data).map_err(|e| {
+            AppError::internal(format!("クリップボードへの画像書き込みに失敗: {}", e))
+        })?;
+
+        info!(
+            "Copied synthesized PNG bytes to clipboard ({}x{})",
+            width, height
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err(AppError::invalid_argument(
+            "モバイル環境ではシステムクリップボードへの直接画像コピーはサポートされていません",
+        ))
+    }
+}
+
+/// フロントエンドで合成したPNGバイト列をOSのシステムクリップボードへコピーするコマンド
+///
+/// @param png_bytes PNG画像のバイト配列
+#[command]
+pub async fn copy_png_bytes_to_clipboard(png_bytes: Vec<u8>) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || copy_png_bytes_to_clipboard_core(&png_bytes))
+        .await
+        .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))?
+}
+
+/// ファイル名として安全な文字列にサニタイズするヘルパー
+fn sanitize_export_file_stem(raw_name: &str) -> String {
+    let trimmed = raw_name.trim().trim_end_matches(".png").trim_end_matches(".PNG");
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = sanitized.trim().trim_matches('.');
+    if clean.is_empty() {
+        "moodboard".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// ムードボードを統合した1枚のPNG画像をファイルとして保存するコマンド
+///
+/// 変更理由: 仕様書§3.3に基づき、PCでの保存ダイアログ指定パスへの書き出し、
+/// およびモバイル・クイック保存時の Pictures/ImageMediaViewer フォルダへの保存を一元処理するため。
+///
+/// @param state アプリケーション共有状態
+/// @param png_bytes PNG画像のバイト配列
+/// @param target_path 保存先フルパス（PCの保存ダイアログで指定された場合）
+/// @param default_file_name デフォルトファイル名またはボード名
+/// @return 保存されたファイルの絶対パス文字列
+#[command]
+pub async fn save_board_export_png(
+    state: State<'_, Arc<AppState>>,
+    png_bytes: Vec<u8>,
+    target_path: Option<String>,
+    default_file_name: String,
+) -> Result<String, AppError> {
+    if png_bytes.is_empty() {
+        return Err(AppError::invalid_argument("保存するPNGデータが空です"));
+    }
+
+    let final_path = if let Some(tp) = target_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let mut p = PathBuf::from(&tp);
+        if p.extension().is_none() {
+            p.set_extension("png");
+        }
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AppError::io(format!("保存先フォルダの作成に失敗: {}", e)))?;
+            }
+        }
+        p
+    } else {
+        let stem = sanitize_export_file_stem(&default_file_name);
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let file_name = format!("{}_{}.png", stem, ts);
+
+        #[cfg(target_os = "android")]
+        let base_dir = {
+            let android_pic = PathBuf::from("/storage/emulated/0/Pictures/ImageMediaViewer");
+            if std::fs::create_dir_all(&android_pic).is_ok() {
+                android_pic
+            } else {
+                state.data_dir.join("exports")
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let base_dir = dirs::picture_dir()
+            .map(|d| d.join("ImageMediaViewer"))
+            .unwrap_or_else(|| state.data_dir.join("exports"));
+
+        std::fs::create_dir_all(&base_dir)
+            .map_err(|e| AppError::io(format!("エクスポート保存先フォルダの作成に失敗: {}", e)))?;
+        base_dir.join(file_name)
+    };
+
+    std::fs::write(&final_path, &png_bytes)
+        .map_err(|e| AppError::io(format!("PNGファイルの書き込みに失敗: {}", e)))?;
+
+    let saved_str = final_path.to_string_lossy().to_string();
+    info!("Saved moodboard export PNG: {}", saved_str);
+    Ok(saved_str)
+}
+
+/// ムードボードを統合した1枚のPNG画像を一時出力し、指定された外部アプリケーション（ドローソフト等）で直接開くコマンド
+///
+/// 変更理由: 仕様書§3.3に基づき、CLIP STUDIO PAINT等の連携プラグイン、カスタム外部アプリ、またはOS既定アプリへ
+/// 統合した1枚の資料シート画像を直接渡して起動できるようにするため。
+///
+/// @param app Tauri AppHandle
+/// @param state アプリケーション共有状態
+/// @param png_bytes PNG画像のバイト配列
+/// @param board_name ボード名
+/// @param app_target 起動ターゲット ("default" | "plugin:<action_id>" | "custom:<app_path>")
+/// @param custom_args カスタム外部アプリ用の引数配列（オプション）
+/// @return 出力された一時PNGファイルの絶対パス文字列
+#[command]
+pub async fn open_board_export_in_app(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    png_bytes: Vec<u8>,
+    board_name: String,
+    app_target: String,
+    custom_args: Option<Vec<String>>,
+) -> Result<String, AppError> {
+    if png_bytes.is_empty() {
+        return Err(AppError::invalid_argument("出力するPNGデータが空です"));
+    }
+
+    let exports_dir = state.data_dir.join("moodboard_exports");
+    std::fs::create_dir_all(&exports_dir)
+        .map_err(|e| AppError::io(format!("一時出力フォルダの作成に失敗: {}", e)))?;
+
+    let stem = sanitize_export_file_stem(&board_name);
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
+    let export_path = exports_dir.join(format!("{}_{}.png", stem, ts));
+    std::fs::write(&export_path, &png_bytes)
+        .map_err(|e| AppError::io(format!("一時PNGファイルの書き出しに失敗: {}", e)))?;
+
+    let path_str = export_path.to_string_lossy().to_string();
+
+    if let Some(action_id) = app_target.strip_prefix("plugin:") {
+        execute_plugin_action(
+            app,
+            state,
+            action_id.to_string(),
+            None,
+            Some(path_str.clone()),
+        )
+        .await?;
+    } else if let Some(app_path) = app_target.strip_prefix("custom:") {
+        open_file_with_app(
+            app,
+            state,
+            app_path.to_string(),
+            custom_args,
+            None,
+            Some(path_str.clone()),
+        )
+        .await?;
+    } else {
+        open_file_with_default_app(app, state, None, Some(path_str.clone())).await?;
+    }
+
+    Ok(path_str)
 }
 
 /// 指定した監視フォルダ配下のサブフォルダ階層ツリーと各画像枚数を取得するコマンド
@@ -2970,6 +3780,9 @@ pub async fn create_tag(
 }
 
 /// タグの名前・カラー・表示順を更新するコマンド
+///
+/// 変更理由: `writer()` ロックを保持したまま `bump_catalog_version()` を呼ぶと
+/// 自己デッドロックするため、DB更新後に必ずロックを解放してからカタログバージョンを更新する。
 #[command]
 pub async fn update_tag(
     state: State<'_, Arc<AppState>>,
@@ -2978,26 +3791,33 @@ pub async fn update_tag(
     color: Option<String>,
     sort_order: Option<i32>,
 ) -> Result<TagRecord, AppError> {
-    let conn = state.db.writer();
-    let record = crate::db::repo::update_tag(
-        &conn,
-        id,
-        name.as_deref(),
-        color.as_deref(),
-        sort_order,
-    )?;
+    let record = {
+        let conn = state.db.writer();
+        crate::db::repo::update_tag(
+            &conn,
+            id,
+            name.as_deref(),
+            color.as_deref(),
+            sort_order,
+        )?
+    };
     state.bump_catalog_version();
     Ok(record)
 }
 
 /// タグを削除するコマンド
+///
+/// 変更理由: `writer()` ロックを保持したまま `bump_catalog_version()` を呼ぶと
+/// 自己デッドロックするため、DB削除後に必ずロックを解放してからカタログバージョンを更新する。
 #[command]
 pub async fn delete_tag(
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<(), AppError> {
-    let conn = state.db.writer();
-    crate::db::repo::delete_tag(&conn, id)?;
+    {
+        let conn = state.db.writer();
+        crate::db::repo::delete_tag(&conn, id)?;
+    }
     state.bump_catalog_version();
     Ok(())
 }
@@ -3039,6 +3859,344 @@ pub async fn update_images_tags(
         crate::models::CatalogChangedPayload { version },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_matching_folder_in_roots_deep_path_and_disambiguation() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrong_root = temp.path().join("wrong_root");
+        let deep_root = temp.path().join("deep_root");
+
+        // 誤爆候補: 浅い位置 (深さ1) に同名フォルダがあるが、中身が異なる
+        let wrong_target = wrong_root.join("Photos");
+        std::fs::create_dir_all(&wrong_target).unwrap();
+        std::fs::write(wrong_target.join("unrelated.txt"), b"x").unwrap();
+
+        // 正解候補: 優先探索ルートの最大深さ3 (deep_root/a/b/Photos) にあり、中身が一致する
+        let right_target = deep_root.join("a").join("b").join("Photos");
+        std::fs::create_dir_all(&right_target).unwrap();
+        std::fs::write(right_target.join("wanted.jpg"), b"img1").unwrap();
+        std::fs::write(right_target.join("sub.png"), b"img2").unwrap();
+
+        let priority_roots = vec![wrong_root.clone(), deep_root.clone()];
+        let drive_roots = vec![];
+        let child_names = vec!["wanted.jpg".to_string(), "sub.png".to_string()];
+
+        let resolved = find_matching_folder_in_roots(
+            &[],
+            &[],
+            &priority_roots,
+            &drive_roots,
+            "Photos",
+            &child_names,
+            None,
+        );
+        assert_eq!(
+            resolved.as_deref(),
+            Some(right_target.as_path()),
+            "浅い不一致フォルダに誤爆せず、深さ3の一致フォルダを特定できること"
+        );
+
+        // ドライブ直下ルートは O(1) の直下チェックのみ行い、深い階層 WalkDir (第3段階) は行わないこと
+        let drive_sim_root = temp.path().join("drive_sim");
+        let direct_drive_target = drive_sim_root.join("ArtRefsDirect");
+        std::fs::create_dir_all(&direct_drive_target).unwrap();
+        std::fs::write(direct_drive_target.join("pose01.png"), b"p").unwrap();
+
+        let deeper_target = drive_sim_root.join("d1").join("d2").join("d3").join("ArtRefsDeep");
+        std::fs::create_dir_all(&deeper_target).unwrap();
+        std::fs::write(deeper_target.join("pose02.png"), b"p").unwrap();
+
+        let resolved_direct = find_matching_folder_in_roots(
+            &[],
+            &[],
+            &[],
+            &[drive_sim_root.clone()],
+            "ArtRefsDirect",
+            &["pose01.png".to_string()],
+            None,
+        );
+        assert_eq!(resolved_direct.as_deref(), Some(direct_drive_target.as_path()));
+
+        let resolved_deep_drive = find_matching_folder_in_roots(
+            &[],
+            &[],
+            &[],
+            &[drive_sim_root],
+            "ArtRefsDeep",
+            &["pose02.png".to_string()],
+            None,
+        );
+        assert_eq!(resolved_deep_drive, None);
+    }
+
+    #[test]
+    fn test_find_matching_folder_empty_child_names_early_return_and_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_root = temp.path().join("first_root");
+        let second_root = temp.path().join("second_root");
+
+        // 空フォルダ（child_names が空）の場合、優先順位が先の first_root 直下一致で即早期リターンすること
+        let first_empty = first_root.join("EmptyBox");
+        let second_empty = second_root.join("EmptyBox");
+        std::fs::create_dir_all(&first_empty).unwrap();
+        std::fs::create_dir_all(&second_empty).unwrap();
+
+        let resolved = find_matching_folder_in_roots(
+            &[],
+            &[],
+            &[first_root.clone(), second_root],
+            &[],
+            "EmptyBox",
+            &[],
+            None,
+        );
+        assert_eq!(resolved.as_deref(), Some(first_empty.as_path()));
+
+        // score_candidate_dir は child_names 非空で一致ゼロのとき None を返すこと
+        let wrong_dir = temp.path().join("MismatchDir");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        std::fs::write(wrong_dir.join("other.txt"), b"x").unwrap();
+        assert_eq!(
+            score_candidate_dir(&wrong_dir, &["target.png".to_string()], None),
+            None
+        );
+
+        // is_excluded_search_dir_name はドット始まり・システム・ビルド用ディレクトリを除外すること
+        assert!(is_excluded_search_dir_name(".git"));
+        assert!(is_excluded_search_dir_name(".hidden"));
+        assert!(is_excluded_search_dir_name("$Recycle.Bin"));
+        assert!(is_excluded_search_dir_name("node_modules"));
+        assert!(!is_excluded_search_dir_name("Photos"));
+    }
+
+    #[test]
+    fn test_score_candidate_dir_with_probe_relative_path_and_traversal_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("Refs");
+        let sub = target.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner.png"), b"img").unwrap();
+        std::fs::write(temp.path().join("outside.txt"), b"secret").unwrap();
+
+        // 直下は "sub" のみ、サブディレクトリ配下のプローブファイルが一致すれば +500 加算
+        let score = score_candidate_dir(&target, &["sub".to_string()], Some("sub/inner.png"));
+        assert_eq!(score, Some(100 + 20 + 10 + 500));
+
+        // 空の child_names でも probe 一致なら 10 + 500 = 510
+        assert_eq!(
+            score_candidate_dir(&target, &[], Some("sub/inner.png")),
+            Some(510)
+        );
+
+        // プローブファイルが存在しない場合は別フォルダとみなし None
+        assert_eq!(
+            score_candidate_dir(&target, &["sub".to_string()], Some("sub/missing.png")),
+            None
+        );
+
+        // パストラバーサルや絶対パス指定は安全のため拒否されること
+        assert_eq!(
+            score_candidate_dir(&target, &["sub".to_string()], Some("../outside.txt")),
+            None
+        );
+        assert_eq!(
+            score_candidate_dir(&target, &["sub".to_string()], Some("sub/../../outside.txt")),
+            None
+        );
+        assert_eq!(
+            score_candidate_dir(&target, &["sub".to_string()], Some(r"C:\Windows\win.ini")),
+            None
+        );
+
+        // 空文字プローブは未指定と同等に扱われること
+        assert_eq!(
+            score_candidate_dir(&target, &["sub".to_string()], Some("   ")),
+            Some(130)
+        );
+    }
+
+    #[test]
+    fn test_find_matching_folder_stage0_explorer_selected_and_roots_priority() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // priority_roots 側にも同じ直下構成のダミーがあるが、explorer_selected 側が最優先で選ばれること
+        let priority_dummy = temp.path().join("priority_area").join("Gallery");
+        std::fs::create_dir_all(&priority_dummy).unwrap();
+        std::fs::write(priority_dummy.join("a.png"), b"a").unwrap();
+
+        let explorer_parent = temp.path().join("custom_drive").join("workspace");
+        let explorer_selected_dir = explorer_parent.join("Gallery");
+        std::fs::create_dir_all(&explorer_selected_dir).unwrap();
+        std::fs::write(explorer_selected_dir.join("a.png"), b"a").unwrap();
+
+        let resolved_selected = find_matching_folder_in_roots(
+            &[explorer_selected_dir.clone()],
+            &[explorer_parent.clone()],
+            &[temp.path().join("priority_area")],
+            &[],
+            "gallery",
+            &["a.png".to_string()],
+            None,
+        );
+        assert_eq!(resolved_selected.as_deref(), Some(explorer_selected_dir.as_path()));
+
+        // explorer_roots の各パターン: (c) 兄弟、(d) 直下1階層サブ配下、(b) 自身、+ probe による曖昧性解消
+        let sibling_target = temp.path().join("custom_drive").join("SiblingArt");
+        std::fs::create_dir_all(sibling_target.join("nested")).unwrap();
+        std::fs::write(sibling_target.join("nested").join("p.clip"), b"clip").unwrap();
+
+        let resolved_sibling = find_matching_folder_in_roots(
+            &[],
+            &[explorer_parent.clone()],
+            &[],
+            &[],
+            "SiblingArt",
+            &["nested".to_string()],
+            Some("nested/p.clip"),
+        );
+        assert_eq!(resolved_sibling.as_deref(), Some(sibling_target.as_path()));
+
+        let sub_child_target = explorer_parent.join("year2025").join("TripShots");
+        std::fs::create_dir_all(&sub_child_target).unwrap();
+        std::fs::write(sub_child_target.join("shot01.jpg"), b"jpg").unwrap();
+
+        let resolved_sub = find_matching_folder_in_roots(
+            &[],
+            &[explorer_parent.clone()],
+            &[],
+            &[],
+            "TripShots",
+            &["shot01.jpg".to_string()],
+            Some("shot01.jpg"),
+        );
+        assert_eq!(resolved_sub.as_deref(), Some(sub_child_target.as_path()));
+
+        let resolved_self = find_matching_folder_in_roots(
+            &[],
+            &[sub_child_target.clone()],
+            &[],
+            &[],
+            "TripShots",
+            &["shot01.jpg".to_string()],
+            None,
+        );
+        assert_eq!(resolved_self.as_deref(), Some(sub_child_target.as_path()));
+    }
+
+    #[test]
+    fn test_find_matching_folder_excluded_named_root_and_explorer_parse() {
+        let temp = tempfile::tempdir().unwrap();
+        // 探索ルート自体が "target" という名前でも、ルート自身がスキップされず配下を発見できること
+        let root_named_target = temp.path().join("project").join("target");
+        let assets_inside = root_named_target.join("nested").join("Assets");
+        std::fs::create_dir_all(&assets_inside).unwrap();
+        std::fs::write(assets_inside.join("sprite.png"), b"s").unwrap();
+
+        let resolved = find_matching_folder_in_roots(
+            &[],
+            &[],
+            &[root_named_target.clone()],
+            &[],
+            "Assets",
+            &["sprite.png".to_string()],
+            Some("sprite.png"),
+        );
+        assert_eq!(resolved.as_deref(), Some(assets_inside.as_path()));
+
+        // parse_explorer_query_output: 実在ディレクトリのみを重複排除して抽出すること
+        let file_path = temp.path().join("not_a_dir.png");
+        std::fs::write(&file_path, b"img").unwrap();
+        let nonexistent = temp.path().join("does_not_exist");
+
+        let stdout = format!(
+            "ROOT:{root}\nROOT:{root}\nROOT:{nonexistent}\nSEL:{sel}\nSEL:{file}\nSEL:{sel}\n",
+            root = root_named_target.display(),
+            nonexistent = nonexistent.display(),
+            sel = assets_inside.display(),
+            file = file_path.display()
+        );
+        let (sel, roots) = parse_explorer_query_output(&stdout);
+        assert_eq!(sel, vec![assets_inside]);
+        assert_eq!(roots, vec![root_named_target]);
+    }
+
+    #[test]
+    fn test_remove_watch_folder_and_sync_state_updates_catalog_version_without_deadlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("catalog.db");
+        let data_dir = temp.path().join("data");
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = crate::db::Database::open(&db_path).expect("テストDB初期化失敗");
+        let thumb_store = Arc::new(
+            crate::db::ThumbnailStore::open_in_memory().expect("サムネストア初期化失敗"),
+        );
+        let pipeline = crate::pipeline::ThumbnailPipeline::new(
+            db.clone(),
+            Arc::clone(&thumb_store),
+            cache_dir.clone(),
+        );
+        let plugins = Arc::new(crate::plugins::FormatPluginRegistry::new(&[], &data_dir));
+        let state = AppState::new(
+            db,
+            thumb_store,
+            data_dir,
+            cache_dir,
+            pipeline,
+            plugins,
+        );
+
+        let initial_ver = state.current_catalog_version();
+
+        // 監視フォルダと画像を1件ずつ登録して進捗を初期化
+        let folder = {
+            let conn = state.db.writer();
+            let f = crate::db::repo::add_watched_folder(&conn, "D:/photos/remove_sync", 1700003000)
+                .expect("監視フォルダ登録失敗");
+            crate::db::repo::upsert_single_image_and_get_id(
+                &conn,
+                &crate::db::repo::NewImageRecord {
+                    folder_id: f.id,
+                    file_path: "D:/photos/remove_sync/img1.png".to_string(),
+                    file_size: 1234,
+                    file_mtime: 1700003001,
+                    taken_at: 1700003001,
+                    taken_at_source: 1,
+                    width: Some(100),
+                    height: Some(100),
+                    orientation: 1,
+                    format: Some("png".to_string()),
+                    quick_hash: "h_cmd_rm_1".to_string(),
+                    indexed_at: 1700003001,
+                    source_url: None,
+                },
+            )
+            .expect("画像登録失敗");
+            f
+        };
+        state.init_thumb_progress();
+        assert_eq!(state.thumb_total.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // ロック解放後に bump_catalog_version / init_thumb_progress がデッドロックせず完了すること
+        let new_ver = remove_watch_folder_and_sync_state(&state, folder.id)
+            .expect("remove_watch_folder_and_sync_state 失敗");
+
+        assert!(new_ver > initial_ver);
+        assert_eq!(state.current_catalog_version(), new_ver);
+        assert_eq!(state.thumb_total.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let conn = state.db.reader().expect("reader取得失敗");
+        assert!(crate::db::repo::get_watched_folders(&conn).unwrap().is_empty());
+
+        state.thumb_pipeline.shutdown();
+    }
 }
 
 

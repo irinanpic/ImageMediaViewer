@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -14,6 +15,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Trash2,
@@ -24,7 +26,7 @@ import {
 import { backendApi } from "../../lib/ipc";
 import { isTauriEnvironment, isMobileEnvironment } from "../../lib/thumbUrl";
 import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
-import { useTranslation } from "../../locales";
+import { SUPPORTED_LOCALES, useTranslation, type Locale } from "../../locales";
 import { useAppStore } from "../../store";
 import type { FolderTreeNode } from "../../types/filter";
 import type { WatchedFolder } from "../../types/generated/WatchedFolder";
@@ -33,7 +35,61 @@ import {
   getFolderThumbnailState,
 } from "./folderStatus";
 import { AddFolderModal } from "./AddFolderModal";
-import { extractDroppedDirectoryInfo } from "../../utils/webDropParser";
+import {
+  captureDroppedDirectorySnapshot,
+  extractDroppedDirectoriesInfoFromSnapshot,
+  resolveDroppedLocalPaths,
+} from "../../utils/webDropParser";
+import { alertDialog, confirmDialog } from "../../utils/dialog";
+
+/**
+ * ファイルのフルパスから親ディレクトリパスを抽出する（Windows/POSIX/UNC対応）
+ *
+ * 変更理由: サイドバーに誤って個別ファイルがドロップされた場合でも、
+ * その親フォルダを監視フォルダとして安全に登録できるようにするため。
+ *
+ * @param filePath 対象ファイルのフルパス
+ * @returns 親ディレクトリパス（抽出できない場合は空文字）
+ */
+function getParentDirectoryPath(filePath: string): string {
+  const trimmed = filePath.replace(/[\\/]+$/, "");
+  const match = trimmed.match(/^(.*)[\\/][^\\/]+$/);
+  if (!match) return "";
+  const parent = match[1];
+  if (/^[A-Za-z]:$/.test(parent)) {
+    return `${parent}\\`;
+  }
+  if (parent === "" && trimmed.startsWith("/")) {
+    return "/";
+  }
+  return parent;
+}
+
+/**
+ * エラーオブジェクトがバックエンドの NotFound（パス未特定）エラーかどうかを判定する
+ *
+ * @param err 捕捉した例外オブジェクト
+ * @returns NotFound エラーであれば true
+ */
+function isNotFoundAppError(err: unknown): boolean {
+  if (err && typeof err === "object" && "code" in err) {
+    return (err as { code?: unknown }).code === "NotFound";
+  }
+  return false;
+}
+
+/**
+ * 捕捉したエラーオブジェクトからユーザー表示用のメッセージ文字列を抽出する
+ *
+ * @param err 捕捉した例外オブジェクト
+ * @returns エラー詳細メッセージ
+ */
+function extractErrorMessage(err: unknown): string {
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as { message?: unknown }).message);
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 export const Sidebar: React.FC = () => {
   const { t, locale, setLocale } = useTranslation();
@@ -141,16 +197,101 @@ export const Sidebar: React.FC = () => {
     backendApi.getBoards().then(setBoards).catch(console.error);
   }, [setBoards]);
 
-  // フォルダパスを追加する共通処理
-  const addFolderByPath = async (folderPath: string) => {
-    const trimmed = folderPath.trim();
-    if (!trimmed) return;
+  // ムードボードの新規作成・リネーム（インライン入力）ステート
+  const [isCreatingBoard, setIsCreatingBoard] = useState(false);
+  const [newBoardName, setNewBoardName] = useState("");
+  const [editingBoardId, setEditingBoardId] = useState<number | null>(null);
+  const [editingBoardName, setEditingBoardName] = useState("");
+  const newBoardInputRef = React.useRef<HTMLInputElement>(null);
+  const isSubmittingBoardRef = React.useRef(false);
+
+  // 新規ボード入力欄が表示されたらフォーカス・全選択・表示位置調整を行う
+  React.useEffect(() => {
+    if (!isCreatingBoard) return;
+    const input = newBoardInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+    input.scrollIntoView({ block: "nearest" });
+  }, [isCreatingBoard]);
+
+  /**
+   * 新規ムードボードの既定名を生成する
+   *
+   * 変更理由: 「＋」ボタン押下時に初期名を自動設定し、空のまま確定しても無言キャンセル扱いにならないようにするため。
+   *
+   * @returns 連番付きの既定ボード名（例: "新規ボード 1"）
+   */
+  const getDefaultBoardName = (): string => {
+    const baseName = t("sidebar.newBoardDefaultName") || "新規ボード";
+    return `${baseName} ${boards.length + 1}`;
+  };
+
+  /**
+   * サイドバーのインライン入力から新規ムードボードを作成する
+   */
+  const handleSubmitCreateBoard = async () => {
+    if (isSubmittingBoardRef.current) return;
+    const finalName = newBoardName.trim() || getDefaultBoardName();
+    isSubmittingBoardRef.current = true;
     try {
-      await backendApi.addWatchFolder(trimmed);
+      const created = await backendApi.createBoard({ name: finalName });
+      const all = await backendApi.getBoards();
+      setBoards(all);
+      setActiveBoardId(created.id);
+      setCurrentView("board");
+      setIsCreatingBoard(false);
+      setNewBoardName("");
+    } catch (err: unknown) {
+      await alertDialog(t("sidebar.createBoardFailed", { error: extractErrorMessage(err) }));
+    } finally {
+      isSubmittingBoardRef.current = false;
+    }
+  };
+
+  /**
+   * サイドバー上のムードボード名変更を確定保存する
+   * @param boardId 対象ボードID
+   */
+  const handleCommitRenameBoard = async (boardId: number) => {
+    const trimmed = editingBoardName.trim();
+    const original = boards.find((b) => b.id === boardId);
+    setEditingBoardId(null);
+    if (!trimmed || (original && original.name === trimmed)) {
+      return;
+    }
+    try {
+      await backendApi.updateBoard(boardId, { name: trimmed });
+      setBoards(boards.map((b) => (b.id === boardId ? { ...b, name: trimmed } : b)));
+    } catch (err: unknown) {
+      await alertDialog(t("sidebar.renameBoardFailed", { error: extractErrorMessage(err) }));
+    }
+  };
+
+  /**
+   * 指定パスのフォルダを監視フォルダへ追加し、即座に選択状態・タイムライン表示へ切り替える
+   *
+   * 変更理由: D&D やダイアログで追加した直後から該当フォルダをアクティブにし、
+   * サイドバー上の「解除」等のアクションボタンをすぐに視認・操作できるようにするため。
+   *
+   * @param folderPath 追加するフォルダの絶対パス
+   * @returns 追加された監視フォルダ（空文字またはエラー時は null）
+   */
+  const addFolderByPath = async (folderPath: string): Promise<WatchedFolder | null> => {
+    const trimmed = folderPath.trim();
+    if (!trimmed) return null;
+    try {
+      const added = await backendApi.addWatchFolder(trimmed);
       const updated = await backendApi.getWatchFolders();
-      useAppStore.getState().setFolders(updated);
-    } catch (err: any) {
-      alert(t("sidebar.addFolderFailed", { error: err.message || err }));
+      const store = useAppStore.getState();
+      store.setFolders(updated);
+      store.setSelectedFolderId(added.id);
+      store.updateFilterState({ subFolderPath: null });
+      store.setCurrentView("timeline");
+      return added;
+    } catch (err: unknown) {
+      await alertDialog(t("sidebar.addFolderFailed", { error: extractErrorMessage(err) }));
+      return null;
     }
   };
 
@@ -164,7 +305,7 @@ export const Sidebar: React.FC = () => {
     import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) => {
         getCurrentWebview()
-          .onDragDropEvent((event) => {
+          .onDragDropEvent(async (event) => {
             // ムードボード表示中は MoodboardCanvas 側のドロップハンドラ（直接画像配置）へ委譲する
             if (useAppStore.getState().currentView === "board") {
               return;
@@ -173,7 +314,7 @@ export const Sidebar: React.FC = () => {
               const paths = event.payload.paths;
               if (paths && paths.length > 0) {
                 for (const p of paths) {
-                  addFolderByPath(p);
+                  await addFolderByPath(p);
                 }
               }
             }
@@ -365,26 +506,78 @@ export const Sidebar: React.FC = () => {
         await addFolderByPath(selected);
       }
     } catch (err: any) {
-      alert(t("sidebar.addFolderFailed", { error: err.message || err }));
+      await alertDialog(t("sidebar.addFolderFailed", { error: extractErrorMessage(err) }));
     }
   };
 
-  // フォルダ解除
+  /**
+   * 監視フォルダの登録を解除する
+   *
+   * 変更理由: Tauri v2 の window.confirm 不具合を回避するため confirmDialog を使用し、
+   * 解除後に展開状態や localStorage の並び順・展開記録を掃除した上で、
+   * 「すべての写真」選択中でもタイムラインから画像を即座に消すため refreshTimeline() を必ず呼ぶ。
+   *
+   * @param e クリックイベント
+   * @param id 解除対象の監視フォルダID
+   */
   const handleRemoveFolder = async (e: React.MouseEvent, id: number) => {
+    e.preventDefault();
     e.stopPropagation();
-    if (!confirm(t("sidebar.removeFolderConfirm"))) {
+    if (!(await confirmDialog(t("sidebar.removeFolderConfirm")))) {
       return;
     }
 
     try {
       await backendApi.removeWatchFolder(id);
+
+      setExpandedFolderIds((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      if (typeof localStorage !== "undefined") {
+        try {
+          const rawOrder = localStorage.getItem("imv_folder_order");
+          if (rawOrder) {
+            const parsed = JSON.parse(rawOrder);
+            if (Array.isArray(parsed)) {
+              localStorage.setItem(
+                "imv_folder_order",
+                JSON.stringify(parsed.filter((fid) => fid !== id))
+              );
+            }
+          }
+        } catch {
+          // localStorage のパース・保存失敗は無視
+        }
+        try {
+          const rawExpanded = localStorage.getItem("imv_expanded_folders");
+          if (rawExpanded) {
+            const parsed = JSON.parse(rawExpanded);
+            if (Array.isArray(parsed)) {
+              localStorage.setItem(
+                "imv_expanded_folders",
+                JSON.stringify(parsed.filter((fid) => fid !== id))
+              );
+            } else if (parsed && typeof parsed === "object") {
+              delete (parsed as Record<string, unknown>)[String(id)];
+              localStorage.setItem("imv_expanded_folders", JSON.stringify(parsed));
+            }
+          }
+        } catch {
+          // localStorage のパース・保存失敗は無視
+        }
+      }
+
       if (selectedFolderId === id) {
         setSelectedFolderId(null);
       }
       const updated = await backendApi.getWatchFolders();
       useAppStore.getState().setFolders(updated);
+      refreshTimeline();
     } catch (err: any) {
-      alert(t("sidebar.removeFolderFailed", { error: err.message || err }));
+      await alertDialog(t("sidebar.removeFolderFailed", { error: extractErrorMessage(err) }));
     }
   };
 
@@ -394,7 +587,7 @@ export const Sidebar: React.FC = () => {
     try {
       await backendApi.rescan(id);
     } catch (err: any) {
-      alert(t("sidebar.rescanFailed", { error: err.message || err }));
+      await alertDialog(t("sidebar.rescanFailed", { error: extractErrorMessage(err) }));
     }
   };
 
@@ -412,47 +605,114 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  /**
+   * ドラッグ中の DataTransfer がサイドバー内部の並び替え操作かどうかを判定する
+   * 変更理由: ウィンドウ外でのドロップ等によりドラッグステートが残留した場合でも、
+   * エクスプローラ等からの外部フォルダドロップを確実に受け入れるため。
+   * @param dt DataTransfer オブジェクト
+   * @returns 内部並び替えドラッグであれば true
+   */
+  const isInternalDrag = (dt: DataTransfer | null | undefined): boolean => {
+    const types = dt?.types;
+    if (!types) return false;
+    return (
+      types.includes("application/x-imv-folder-index") ||
+      types.includes("application/x-imv-board-index")
+    );
+  };
+
   // エクスプローラ等からのフォルダドロップ処理
   const handleExternalDrop = async (e: React.DragEvent) => {
-    if (draggedFolderIndex !== null || draggedBoardIndex !== null) return;
+    if (isInternalDrag(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     setIsExternalDragOver(false);
+    setDraggedFolderIndex(null);
+    setDragOverFolderIndex(null);
+    setDraggedBoardIndex(null);
+    setDragOverBoardIndex(null);
 
-    // ★ 重要: 非同期 await 前に Directory Entry 取得を開始しておく
-    const dirInfoPromise = extractDroppedDirectoryInfo(e.dataTransfer);
-    const files = Array.from(e.dataTransfer.files);
+    // ★ 重要: DataTransfer は最初の await 後に消去されるため、
+    // 同期フレーム内でディレクトリ用スナップショットを確保しつつ WebView2 パス解決を開始する。
+    // また同一 FileSystemDirectoryEntry への FileSystemDirectoryReader 同時競合を防ぐため、
+    // フォールバック用のディレクトリ読み取りは WebView2 パス解決失敗後に開始する。
+    const dirSnapshot = captureDroppedDirectorySnapshot(e.dataTransfer);
+    const resolvedLocalPromise = resolveDroppedLocalPaths(e.dataTransfer);
 
-    // 1. ファイルオブジェクトから直接ローカルパスが取得できる場合
-    let resolvedAny = false;
-    for (const file of files) {
-      const filePath = (file as any).path as string | undefined;
-      if (filePath) {
-        await addFolderByPath(filePath);
-        resolvedAny = true;
+    // 1. WebView2 AdditionalObjects（または File.path）による 0ms ダイレクトパス取得
+    const resolved = await resolvedLocalPromise;
+    if (resolved && resolved.length > 0) {
+      const targetFolders = new Set<string>();
+      for (const item of resolved) {
+        // ファイルがサイドバーにドロップされた場合は親フォルダを登録、フォルダならそのまま登録
+        const targetFolder = item.isDirectory
+          ? item.path
+          : getParentDirectoryPath(item.path);
+        if (targetFolder) {
+          targetFolders.add(targetFolder);
+        }
       }
-    }
-    if (resolvedAny) return;
-
-    // 2. DOM Directory Entryからフォルダ名と直下エントリ一覧を取得し、PC内の実パスを自動特定
-    try {
-      const dirInfo = await dirInfoPromise;
-      if (dirInfo) {
-        const added = await backendApi.resolveAndAddDroppedFolder(
-          dirInfo.folderName,
-          dirInfo.childNames
-        );
-        const updated = await backendApi.getWatchFolders();
-        useAppStore.getState().setFolders(updated);
-        useAppStore.getState().setSelectedFolderId(added.id);
+      if (targetFolders.size > 0) {
+        for (const folderPath of targetFolders) {
+          await addFolderByPath(folderPath);
+        }
         return;
       }
-    } catch (err: any) {
-      console.warn("フォルダ自動特定失敗:", err);
     }
 
-    // 3. 自動特定できなかった場合のフォールバック（フォルダ追加モーダルを表示）
-    setIsAddFolderModalOpen(true);
+    // 2. フォールバック（空フォルダや非Windows環境等）：DOM Directory Entry からPC内の実パスを自動特定
+    let hasValidationError = false;
+    try {
+      const dirsInfo = await extractDroppedDirectoriesInfoFromSnapshot(dirSnapshot);
+      if (dirsInfo.length > 0) {
+        let lastAddedId: number | null = null;
+        for (const dirInfo of dirsInfo) {
+          try {
+            const added = await backendApi.resolveAndAddDroppedFolder(
+              dirInfo.folderName,
+              dirInfo.childNames,
+              dirInfo.probeRelativePath
+            );
+            lastAddedId = added.id;
+          } catch (dirErr: unknown) {
+            if (isNotFoundAppError(dirErr)) {
+              console.warn(`フォルダ [${dirInfo.folderName}] の自動特定に失敗:`, dirErr);
+            } else {
+              // パス特定後の既存重複・親子関係などのエラーは無関係なフォルダ選択ダイアログを開かず通知する
+              hasValidationError = true;
+              await alertDialog(t("sidebar.addFolderFailed", { error: extractErrorMessage(dirErr) }));
+            }
+          }
+        }
+        if (lastAddedId !== null) {
+          const updated = await backendApi.getWatchFolders();
+          const store = useAppStore.getState();
+          store.setFolders(updated);
+          store.setSelectedFolderId(lastAddedId);
+          store.updateFilterState({ subFolderPath: null });
+          store.setCurrentView("timeline");
+          return;
+        }
+        if (hasValidationError) {
+          return;
+        }
+      }
+    } catch (err: unknown) {
+      if (isNotFoundAppError(err)) {
+        console.warn("フォルダ自動特定失敗:", err);
+      } else {
+        await alertDialog(t("sidebar.addFolderFailed", { error: extractErrorMessage(err) }));
+        return;
+      }
+    }
+
+    // 3. 自動特定できなかった場合のフォールバック
+    // デスクトップ Tauri 環境ではモバイル向けモーダルではなくOSのフォルダ選択ダイアログを開く
+    if (isTauriEnvironment() && !isMobileEnvironment()) {
+      await handleAddFolder();
+    } else {
+      setIsAddFolderModalOpen(true);
+    }
   };
 
   if (!isSidebarOpen) return null;
@@ -460,9 +720,10 @@ export const Sidebar: React.FC = () => {
   const sidebarContent = (
     <aside
       onDragOver={(e) => {
-        if (draggedFolderIndex !== null || draggedBoardIndex !== null) return;
+        if (isInternalDrag(e.dataTransfer)) return;
         if (e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
           setIsExternalDragOver(true);
         }
       }}
@@ -603,6 +864,11 @@ export const Sidebar: React.FC = () => {
               <div
                 draggable
                 onDragStart={(e) => {
+                  // 行内の操作ボタン・入力欄等でのポインタ移動が HTML5 ドラッグ扱いになりクリックを奪うのを防止
+                  if ((e.target as HTMLElement | null)?.closest("button, input, select, a")) {
+                    e.preventDefault();
+                    return;
+                  }
                   setDraggedFolderIndex(index);
                   e.dataTransfer.effectAllowed = "move";
                   e.dataTransfer.setData("application/x-imv-folder-index", String(index));
@@ -610,6 +876,11 @@ export const Sidebar: React.FC = () => {
                 }}
                 onDragOver={(e) => {
                   e.preventDefault();
+                  if (!isInternalDrag(e.dataTransfer) && e.dataTransfer?.types?.includes("Files")) {
+                    e.dataTransfer.dropEffect = "copy";
+                    setIsExternalDragOver(true);
+                    return;
+                  }
                   e.dataTransfer.dropEffect = "move";
                   if (dragOverFolderIndex !== index) {
                     setDragOverFolderIndex(index);
@@ -622,7 +893,7 @@ export const Sidebar: React.FC = () => {
                   }
                 }}
                 onDrop={(e) => {
-                  if (draggedFolderIndex === null && e.dataTransfer?.files?.length > 0) {
+                  if (!isInternalDrag(e.dataTransfer) && (e.dataTransfer?.files?.length > 0 || e.dataTransfer?.types?.includes("Files"))) {
                     handleExternalDrop(e);
                     return;
                   }
@@ -666,6 +937,11 @@ export const Sidebar: React.FC = () => {
                   {/* サブフォルダ展開トグルボタン */}
                   <button
                     type="button"
+                    draggable={false}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onClick={(e) => handleToggleSubfolders(e, folder.id)}
                     onMouseDown={(e) => e.stopPropagation()}
                     title={
@@ -744,6 +1020,11 @@ export const Sidebar: React.FC = () => {
 
                   {/* アクションボタン（モバイル環境または選択中は常時表示、PCホバー時も表示） */}
                   <div
+                    draggable={false}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     className={`${
                       isMobileEnvironment() || isSelectedAny ? "flex" : "hidden group-hover:flex"
                     } items-center gap-0.5 shrink-0 pointer-events-auto`}
@@ -817,11 +1098,19 @@ export const Sidebar: React.FC = () => {
         {/* 外部からのドラッグ＆ドロップ受け入れゾーン */}
         <div
           onDragOver={(e) => {
-            if (draggedFolderIndex !== null || draggedBoardIndex !== null) return;
+            if (isInternalDrag(e.dataTransfer)) return;
             e.preventDefault();
+            e.stopPropagation();
+            if (e.dataTransfer) {
+              e.dataTransfer.dropEffect = "copy";
+            }
             setIsExternalDragOver(true);
           }}
-          onDragLeave={() => setIsExternalDragOver(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setIsExternalDragOver(false);
+            }
+          }}
           onDrop={handleExternalDrop}
           onClick={handleAddFolder}
           className={`mt-3 p-3 border-2 border-dashed rounded-lg flex flex-col items-center justify-center text-center cursor-pointer transition ${
@@ -830,9 +1119,9 @@ export const Sidebar: React.FC = () => {
               : "border-border/60 text-textSecondary/60 hover:border-border hover:text-textSecondary"
           }`}
         >
-          <Upload className="w-4 h-4 mb-1" />
-          <span className="text-xs">{t("sidebar.dragDropDrop")}</span>
-          <span className="text-[10px]">{t("sidebar.dragDropOrClick")}</span>
+          <Upload className="w-4 h-4 mb-1 pointer-events-none" />
+          <span className="text-xs pointer-events-none">{t("sidebar.dragDropDrop")}</span>
+          <span className="text-[10px] pointer-events-none">{t("sidebar.dragDropOrClick")}</span>
         </div>
 
         {/* ムードボード（資料グループ）セクション */}
@@ -843,27 +1132,74 @@ export const Sidebar: React.FC = () => {
               {t("sidebar.moodboardSection")}
             </span>
             <button
-              onClick={async () => {
-                const name = prompt(t("sidebar.createBoardPrompt"));
-                if (name && name.trim()) {
-                  try {
-                    const created = await backendApi.createBoard({ name: name.trim() });
-                    const all = await backendApi.getBoards();
-                    setBoards(all);
-                    setActiveBoardId(created.id);
-                    setCurrentView("board");
-                  } catch (err: unknown) {
-                    const errMsg = err instanceof Error ? err.message : String(err);
-                    alert(t("sidebar.createBoardFailed", { error: errMsg }));
+              type="button"
+              onClick={() => {
+                setEditingBoardId(null);
+                // 変更理由: 既に入力欄が開いている状態での再クリック時は閉じずにフォーカス・全選択する
+                if (isCreatingBoard) {
+                  const input = newBoardInputRef.current;
+                  if (input) {
+                    input.focus();
+                    input.select();
+                    input.scrollIntoView?.({ block: "nearest" });
                   }
+                  return;
                 }
+                setNewBoardName(getDefaultBoardName());
+                setIsCreatingBoard(true);
               }}
               title={t("sidebar.createBoardTooltip")}
-              className="p-1 hover:bg-surfaceLight rounded text-textSecondary hover:text-accent transition"
+              className="p-1 hover:bg-surfaceLight rounded text-textSecondary hover:text-accent transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* 新規ボード名のインライン入力欄 */}
+          {isCreatingBoard && (
+            <div className="mb-1.5 px-2 py-1.5 bg-surface border border-accent/60 rounded-lg flex items-center gap-1 shadow-sm">
+              <input
+                ref={newBoardInputRef}
+                type="text"
+                autoFocus
+                value={newBoardName}
+                onChange={(e) => setNewBoardName(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleSubmitCreateBoard();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setIsCreatingBoard(false);
+                    setNewBoardName("");
+                  }
+                }}
+                placeholder={t("sidebar.newBoardPlaceholder")}
+                className="flex-1 min-w-0 bg-background/80 border border-border rounded px-2 py-0.5 text-xs text-textPrimary focus:outline-none focus:border-accent"
+              />
+              <button
+                type="button"
+                onClick={handleSubmitCreateBoard}
+                title={t("sidebar.createBoardConfirmTooltip")}
+                className="p-1 text-accent hover:bg-accent/15 rounded transition shrink-0"
+              >
+                <Check className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCreatingBoard(false);
+                  setNewBoardName("");
+                }}
+                title={t("sidebar.cancelTooltip")}
+                className="p-1 text-textSecondary hover:text-textPrimary hover:bg-surfaceLight rounded transition shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <div className="space-y-1">
             {boards.length === 0 ? (
@@ -878,11 +1214,20 @@ export const Sidebar: React.FC = () => {
                   draggedBoardIndex !== null &&
                   draggedBoardIndex !== index;
 
+                const isEditingBoard = editingBoardId === b.id;
+
                 return (
                   <div
                     key={b.id}
-                    draggable
+                    draggable={!isEditingBoard}
                     onDragStart={(e) => {
+                      if (
+                        isEditingBoard ||
+                        (e.target as HTMLElement | null)?.closest("button, input, select, a")
+                      ) {
+                        e.preventDefault();
+                        return;
+                      }
                       setDraggedBoardIndex(index);
                       e.dataTransfer.effectAllowed = "move";
                       e.dataTransfer.setData("application/x-imv-board-index", String(index));
@@ -922,7 +1267,16 @@ export const Sidebar: React.FC = () => {
                       setDraggedBoardIndex(null);
                       setDragOverBoardIndex(null);
                     }}
-                    onClick={() => handleSelectBoard(b.id)}
+                    onClick={() => {
+                      if (!isEditingBoard) {
+                        handleSelectBoard(b.id);
+                      }
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setEditingBoardId(b.id);
+                      setEditingBoardName(b.name);
+                    }}
                     className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs cursor-pointer group transition relative ${
                       isSelected
                         ? "bg-accent/20 text-accent font-medium border border-accent/40"
@@ -931,45 +1285,107 @@ export const Sidebar: React.FC = () => {
                       isDragOver ? "border-t-2 border-accent" : ""
                     }`}
                   >
-                    <div className="flex items-center gap-1.5 truncate flex-1 min-w-0 pointer-events-none">
+                    <div
+                      className={`flex items-center gap-1.5 truncate flex-1 min-w-0 ${
+                        isEditingBoard ? "pointer-events-auto" : "pointer-events-none"
+                      }`}
+                    >
                       <GripVertical className="w-3.5 h-3.5 text-textSecondary/40 group-hover:text-textSecondary/80 cursor-grab shrink-0 -ml-1" />
                       <LayoutGrid className="w-3.5 h-3.5 shrink-0 text-textSecondary group-hover:text-accent" />
-                      <span className="truncate">{b.name}</span>
-                      <span className="text-[10px] text-textSecondary/70 shrink-0">({b.itemCount})</span>
+                      {isEditingBoard ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingBoardName}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setEditingBoardName(e.target.value)}
+                          onBlur={() => handleCommitRenameBoard(b.id)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleCommitRenameBoard(b.id);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingBoardId(null);
+                            }
+                          }}
+                          placeholder={t("sidebar.renameBoardPlaceholder")}
+                          className="flex-1 min-w-0 bg-background border border-accent rounded px-1.5 py-0.5 text-xs text-textPrimary focus:outline-none"
+                        />
+                      ) : (
+                        <>
+                          <span className="truncate">{b.name}</span>
+                          <span className="text-[10px] text-textSecondary/70 shrink-0">({b.itemCount})</span>
+                        </>
+                      )}
                     </div>
 
-                    <div
-                      className="flex items-center gap-0.5 shrink-0 pointer-events-auto"
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
+                    {!isEditingBoard && (
+                      <div
+                        draggable={false}
+                        onDragStart={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        className={`${
+                          isMobileEnvironment() ? "flex" : "hidden group-hover:flex"
+                        } items-center gap-0.5 shrink-0 pointer-events-auto`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingBoardId(b.id);
+                            setEditingBoardName(b.name);
+                          }}
+                          title={t("sidebar.renameBoardTooltip")}
+                          className="p-1 hover:text-accent transition text-textSecondary cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
                       {index > 0 && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             reorderBoards(index, index - 1);
                           }}
                           title="上へ移動"
-                          className="hidden group-hover:block p-1 hover:text-accent transition text-textSecondary"
+                          className="p-1 hover:text-accent transition text-textSecondary cursor-pointer"
                         >
                           <ChevronUp className="w-3 h-3" />
                         </button>
                       )}
                       {index < boards.length - 1 && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             reorderBoards(index, index + 1);
                           }}
                           title="下へ移動"
-                          className="hidden group-hover:block p-1 hover:text-accent transition text-textSecondary"
+                          className="p-1 hover:text-accent transition text-textSecondary cursor-pointer"
                         >
                           <ChevronDown className="w-3 h-3" />
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={async (e) => {
+                          e.preventDefault();
                           e.stopPropagation();
-                          if (confirm(t("sidebar.deleteBoardConfirm", { name: b.name }))) {
+                          if (
+                            !(await confirmDialog(
+                              t("sidebar.deleteBoardConfirm", { name: b.name })
+                            ))
+                          ) {
+                            return;
+                          }
+                          try {
                             await backendApi.deleteBoard(b.id);
                             const updated = await backendApi.getBoards();
                             setBoards(updated);
@@ -977,14 +1393,21 @@ export const Sidebar: React.FC = () => {
                               setCurrentView("timeline");
                               setActiveBoardId(null);
                             }
+                          } catch (err: unknown) {
+                            await alertDialog(
+                              t("sidebar.deleteBoardFailed", {
+                                error: extractErrorMessage(err),
+                              })
+                            );
                           }
                         }}
                         title={t("sidebar.deleteBoardTooltip")}
-                        className="hidden group-hover:block p-1 hover:text-red-400 transition ml-1"
+                        className="p-1 hover:text-red-400 transition ml-1 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -993,34 +1416,28 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* サイドバー最下部: 言語切り替えトグル */}
-      <div className="p-3 border-t border-border bg-surfaceLight/20 flex items-center justify-between text-xs text-textSecondary">
-        <div className="flex items-center gap-1.5 font-medium">
+      {/* サイドバー最下部: 言語選択メニュー（ドロップダウン） */}
+      <div className="p-3 border-t border-border bg-surfaceLight/20 flex items-center justify-between gap-2 text-xs text-textSecondary">
+        <label
+          htmlFor="sidebar-locale-select"
+          className="flex items-center gap-1.5 font-medium shrink-0 cursor-pointer"
+        >
           <Globe className="w-3.5 h-3.5 text-accent" />
           <span className="text-[11px]">{t("sidebar.language")}</span>
-        </div>
-        <div className="flex items-center bg-surface border border-border/80 rounded-lg p-0.5 text-[11px]">
-          <button
-            onClick={() => setLocale("ja")}
-            className={`px-2 py-0.5 rounded transition font-medium ${
-              locale === "ja"
-                ? "bg-accent text-white shadow-xs"
-                : "text-textSecondary hover:text-textPrimary"
-            }`}
-          >
-            日本語
-          </button>
-          <button
-            onClick={() => setLocale("en")}
-            className={`px-2 py-0.5 rounded transition font-medium ${
-              locale === "en"
-                ? "bg-accent text-white shadow-xs"
-                : "text-textSecondary hover:text-textPrimary"
-            }`}
-          >
-            English
-          </button>
-        </div>
+        </label>
+        <select
+          id="sidebar-locale-select"
+          value={locale}
+          onChange={(e) => setLocale(e.target.value as Locale)}
+          aria-label={t("sidebar.language")}
+          className="flex-1 min-w-0 max-w-[148px] bg-surface border border-border/80 hover:border-accent/60 rounded-lg px-2 py-1 text-[11px] text-textPrimary font-medium focus:outline-none focus:border-accent transition cursor-pointer truncate"
+        >
+          {SUPPORTED_LOCALES.map((opt) => (
+            <option key={opt.code} value={opt.code}>
+              {opt.nativeLabel}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* デスクトップ環境用ドラッグスプリッター（ペイン幅変更リサイザー） */}
@@ -1051,7 +1468,9 @@ export const Sidebar: React.FC = () => {
       <AddFolderModal
         isOpen={isAddFolderModalOpen}
         onClose={() => setIsAddFolderModalOpen(false)}
-        onSelectPath={addFolderByPath}
+        onSelectPath={async (path) => {
+          await addFolderByPath(path);
+        }}
       />
     </>
   );

@@ -10,12 +10,17 @@ import {
   FileArchive,
   RefreshCw,
   Layers,
+  Search,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "../../store";
-import { useTranslation } from "../../locales";
+import { selectLocalizedText, useTranslation } from "../../locales";
 import { backendApi } from "../../lib/ipc";
-import type { CustomContextMenuItem } from "../../types/settings";
+import {
+  DEFAULT_IMAGE_SEARCH_ENGINES,
+  type CustomContextMenuItem,
+  type ImageSearchEngineConfig,
+} from "../../types/settings";
 import type { InstalledPluginInfo } from "../../types/generated/InstalledPluginInfo";
 
 /**
@@ -27,6 +32,7 @@ import type { InstalledPluginInfo } from "../../types/generated/InstalledPluginI
  */
 export const ContextMenuSettingsModal: React.FC = () => {
   const { locale, t } = useTranslation();
+  const L = (ja: string, en: string, zh: string) => selectLocalizedText(locale, { ja, en, zh });
   const isOpen = useAppStore((state) => state.isContextMenuSettingsOpen);
   const close = useAppStore((state) => state.closeContextMenuSettings);
   const appSettings = useAppStore((state) => state.appSettings);
@@ -36,10 +42,14 @@ export const ContextMenuSettingsModal: React.FC = () => {
   const showArchiveStacksInTimeline = useAppStore((state) => state.showArchiveStacksInTimeline);
   const setShowArchiveStacksInTimeline = useAppStore((state) => state.setShowArchiveStacksInTimeline);
 
-  const [activeTab, setActiveTab] = useState<"plugins" | "custom">("plugins");
+  const [activeTab, setActiveTab] = useState<"plugins" | "search" | "custom">("plugins");
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginInfo[]>([]);
   const [isLoadingPlugins, setIsLoadingPlugins] = useState(false);
   const [items, setItems] = useState<CustomContextMenuItem[]>([]);
+  const [searchEngines, setSearchEngines] = useState<ImageSearchEngineConfig[]>(
+    DEFAULT_IMAGE_SEARCH_ENGINES
+  );
+  const [defaultEngineId, setDefaultEngineId] = useState<string>("google_lens");
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -65,6 +75,15 @@ export const ContextMenuSettingsModal: React.FC = () => {
     if (isOpen) {
       if (appSettings) {
         setItems(appSettings.custom_context_menu_items || []);
+        setSearchEngines(
+          appSettings.image_search_engines && appSettings.image_search_engines.length > 0
+            ? appSettings.image_search_engines
+            : DEFAULT_IMAGE_SEARCH_ENGINES
+        );
+        setDefaultEngineId(appSettings.default_search_engine_id || "google_lens");
+      } else {
+        setSearchEngines(DEFAULT_IMAGE_SEARCH_ENGINES);
+        setDefaultEngineId("google_lens");
       }
       setErrorMsg(null);
       setSuccessMsg(null);
@@ -122,7 +141,16 @@ export const ContextMenuSettingsModal: React.FC = () => {
     }
   };
 
-  // プラグインの有効/無効（ON/OFF）トグル切り替え
+  /**
+   * プラグインの有効/無効（ON/OFF）トグル切り替え
+   *
+   * 変更理由: プラグインをON/OFFした直後に監視フォルダを即時再スキャンすることで、
+   * Camera RAW 等の対応ファイルがタイムラインへ即座に反映・除外されるようにする。
+   *
+   * @param plugin 対象プラグイン情報
+   * @param nextEnabled 変更後の有効化状態
+   * @return 非同期処理の完了Promise
+   */
   const handleTogglePlugin = async (plugin: InstalledPluginInfo, nextEnabled: boolean) => {
     if (!appSettings) return;
     setErrorMsg(null);
@@ -152,13 +180,17 @@ export const ContextMenuSettingsModal: React.FC = () => {
       };
       await updateAppSettings(updated);
       await fetchPlugins();
+      // プラグインON/OFF完了後に監視フォルダを再走査してからタイムラインを更新する
+      await backendApi.rescan();
       refreshTimeline();
     } catch (err) {
       console.error("プラグイン状態変更エラー:", err);
       setErrorMsg(
-        locale === "en"
-          ? "Failed to update plugin status."
-          : "プラグインの有効/無効状態の更新に失敗しました。"
+        L(
+          "プラグインの有効/無効状態の更新に失敗しました。",
+          "Failed to update plugin status.",
+          "更新插件启用/禁用状态失败。"
+        )
       );
     }
   };
@@ -173,7 +205,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
         directory: false,
         filters: [
           {
-            name: locale === "en" ? "Plugin Package (.zip, plugin.json)" : "プラグインパッケージ (.zip, plugin.json)",
+            name: L(
+              "プラグインパッケージ (.zip, plugin.json)",
+              "Plugin Package (.zip, plugin.json)",
+              "插件安装包 (.zip, plugin.json)"
+            ),
             extensions: ["zip", "json"],
           },
         ],
@@ -186,9 +222,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
       await loadAppSettings();
       refreshTimeline();
       setSuccessMsg(
-        locale === "en"
-          ? "Plugin installed and enabled successfully."
-          : "プラグインを導入し、有効化しました。"
+        L(
+          "プラグインを導入し、有効化しました。",
+          "Plugin installed and enabled successfully.",
+          "已安装并启用插件。"
+        )
       );
     } catch (err: unknown) {
       const msg =
@@ -218,9 +256,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
       await loadAppSettings();
       refreshTimeline();
       setSuccessMsg(
-        locale === "en"
-          ? "Plugin folder imported and enabled successfully."
-          : "プラグインフォルダを導入し、有効化しました。"
+        L(
+          "プラグインフォルダを導入し、有効化しました。",
+          "Plugin folder imported and enabled successfully.",
+          "已导入并启用插件文件夹。"
+        )
       );
     } catch (err: unknown) {
       const msg =
@@ -255,7 +295,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
       await backendApi.rescan();
       refreshTimeline();
       setSuccessMsg(
-        locale === "en" ? "Plugins reloaded." : "プラグインを再読み込みしました。"
+        L("プラグインを再読み込みしました。", "Plugins reloaded.", "已重新加载插件。")
       );
     } catch (err) {
       console.error("プラグイン再読み込みエラー:", err);
@@ -296,7 +336,46 @@ export const ContextMenuSettingsModal: React.FC = () => {
     );
   };
 
-  // カスタムメニュー設定の保存処理
+  // 検索エンジンの有効/無効またはフィールド更新
+  const handleUpdateSearchEngine = (
+    id: string,
+    field: keyof ImageSearchEngineConfig,
+    value: unknown
+  ) => {
+    setSearchEngines((prev) =>
+      prev.map((eng) => {
+        if (eng.id !== id) return eng;
+        return { ...eng, [field]: value };
+      })
+    );
+  };
+
+  // カスタム検索エンジンの追加
+  const handleAddSearchEngine = () => {
+    const newEngine: ImageSearchEngineConfig = {
+      id: `custom-search-${Date.now()}`,
+      name: "",
+      urlTemplate: "https://lens.google.com/uploadbyurl?url={url}",
+      pasteUrl: "https://www.google.com/?olud",
+      enabled: true,
+      builtin: false,
+    };
+    setSearchEngines((prev) => [...prev, newEngine]);
+  };
+
+  // カスタム検索エンジンの削除（プリセットは削除不可）
+  const handleDeleteSearchEngine = (id: string) => {
+    setSearchEngines((prev) => {
+      const next = prev.filter((eng) => eng.id !== id || eng.builtin);
+      if (defaultEngineId === id) {
+        const firstEnabled = next.find((e) => e.enabled) || next[0];
+        if (firstEnabled) setDefaultEngineId(firstEnabled.id);
+      }
+      return next;
+    });
+  };
+
+  // カスタムメニュー設定および検索エンジン設定の保存処理
   const handleSave = async () => {
     if (!appSettings) return;
 
@@ -306,13 +385,42 @@ export const ContextMenuSettingsModal: React.FC = () => {
     for (const it of validItems) {
       if (it.name.trim() === "" || it.appPath.trim() === "") {
         setErrorMsg(
-          locale === "en"
-            ? "Both Name and Application Path are required for each item."
-            : "すべての項目で「表示名」と「アプリパス」を入力してください。"
+          L(
+            "すべての項目で「表示名」と「アプリパス」を入力してください。",
+            "Both Name and Application Path are required for each item.",
+            "请为每个项目填写“显示名称”和“应用程序路径”。"
+          )
         );
         return;
       }
     }
+
+    const validEngines = searchEngines.filter(
+      (eng) => eng.builtin || eng.name.trim() !== "" || eng.pasteUrl.trim() !== ""
+    );
+    for (const eng of validEngines) {
+      if (eng.name.trim() === "" || eng.pasteUrl.trim() === "") {
+        setErrorMsg(
+          L(
+            "すべての検索エンジンで「表示名」と「貼り付け検索ページURL」を入力してください。",
+            "Both Display Name and Paste Search URL are required for each search engine.",
+            "请为每个搜索引擎填写“显示名称”和“粘贴搜索页面 URL”。"
+          )
+        );
+        return;
+      }
+    }
+
+    const normalizedEngines = validEngines.map((eng) => ({
+      ...eng,
+      name: eng.name.trim(),
+      urlTemplate: eng.urlTemplate?.trim() ? eng.urlTemplate.trim() : null,
+      pasteUrl: eng.pasteUrl.trim(),
+    }));
+
+    const resolvedDefaultId = normalizedEngines.some((e) => e.id === defaultEngineId)
+      ? defaultEngineId
+      : normalizedEngines.find((e) => e.enabled)?.id || "google_lens";
 
     setIsSaving(true);
     setErrorMsg(null);
@@ -320,15 +428,19 @@ export const ContextMenuSettingsModal: React.FC = () => {
       const updated = {
         ...appSettings,
         custom_context_menu_items: validItems,
+        default_search_engine_id: resolvedDefaultId,
+        image_search_engines: normalizedEngines,
       };
       await updateAppSettings(updated);
       close();
     } catch (err) {
       console.error("設定保存エラー:", err);
       setErrorMsg(
-        locale === "en"
-          ? "Failed to save settings. Please try again."
-          : "設定の保存に失敗しました。もう一度お試しください。"
+        L(
+          "設定の保存に失敗しました。もう一度お試しください。",
+          "Failed to save settings. Please try again.",
+          "保存设置失败，请重试。"
+        )
       );
     } finally {
       setIsSaving(false);
@@ -351,14 +463,18 @@ export const ContextMenuSettingsModal: React.FC = () => {
           <div>
             <h2 className="text-lg font-semibold flex items-center gap-2">
               <Puzzle className="w-5 h-5 text-accent" />
-              {locale === "en"
-                ? "Plugins & Context Menu Settings"
-                : "プラグイン・右クリックメニュー設定"}
+              {L(
+                "プラグイン・右クリックメニュー設定",
+                "Plugins & Context Menu Settings",
+                "插件与右键菜单设置"
+              )}
             </h2>
             <p className="text-xs text-textSecondary mt-0.5">
-              {locale === "en"
-                ? "Import format/action plugins or register external apps for the context menu."
-                : "外部プラグインの導入・ON/OFF切替、および右クリックメニューの外部アプリ連携を管理します。"}
+              {L(
+                "外部プラグインの導入・ON/OFF切替、および右クリックメニューの外部アプリ連携を管理します。",
+                "Import format/action plugins or register external apps for the context menu.",
+                "管理格式/操作插件的安装与启用状态，以及右键菜单中的外部应用快捷操作。"
+              )}
             </p>
           </div>
           <button
@@ -384,9 +500,27 @@ export const ContextMenuSettingsModal: React.FC = () => {
             }`}
           >
             <Puzzle className="w-3.5 h-3.5" />
-            {locale === "en" ? "Installed Plugins" : "プラグイン管理"}
-            <span className="ml-1 px-1.5 py-0.2 rounded-full bg-surfaceLight text-[10px]">
+            {L("プラグイン管理", "Installed Plugins", "已安装插件")}
+            <span className="ml-1 px-1.5 py-0.5 rounded-full bg-surfaceLight text-[10px]">
               {installedPlugins.length}
+            </span>
+          </button>
+          <button
+            onClick={() => {
+              setActiveTab("search");
+              setErrorMsg(null);
+              setSuccessMsg(null);
+            }}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+              activeTab === "search"
+                ? "border-accent text-accent"
+                : "border-transparent text-textSecondary hover:text-textPrimary"
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            {L("類似画像検索", "Similar Image Search", "相似图片搜索")}
+            <span className="ml-1 px-1.5 py-0.5 rounded-full bg-surfaceLight text-[10px]">
+              {searchEngines.filter((e) => e.enabled).length}
             </span>
           </button>
           <button
@@ -402,8 +536,8 @@ export const ContextMenuSettingsModal: React.FC = () => {
             }`}
           >
             <ExternalLink className="w-3.5 h-3.5" />
-            {locale === "en" ? "Custom App Actions" : "カスタム外部アプリ連携"}
-            <span className="ml-1 px-1.5 py-0.2 rounded-full bg-surfaceLight text-[10px]">
+            {L("カスタム外部アプリ連携", "Custom App Actions", "自定义外部应用操作")}
+            <span className="ml-1 px-1.5 py-0.5 rounded-full bg-surfaceLight text-[10px]">
               {items.length}
             </span>
           </button>
@@ -428,9 +562,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
             {isMobileEnv && (
               <div className="p-3 rounded-lg bg-surfaceLight/50 border border-border/80 flex flex-col gap-2">
                 <p className="text-[11px] text-textSecondary leading-relaxed">
-                  {locale === "en"
-                    ? "On Android 11+, custom format files (.clip, etc.) and deleting files created by other apps require 'All files access'."
-                    : "Android 11以降で独自形式ファイル（.clip 等）を検出・削除するには「すべてのファイルへのアクセス」権限が必要です。"}
+                  {L(
+                    "Android 11以降で独自形式ファイル（.clip 等）を検出・削除するには「すべてのファイルへのアクセス」権限が必要です。",
+                    "On Android 11+, custom format files (.clip, etc.) and deleting files created by other apps require 'All files access'.",
+                    "在 Android 11+ 上扫描专用格式文件（如 .clip）或删除其他应用创建的文件，需要授予“所有文件访问权限”。"
+                  )}
                 </p>
                 <div className="flex items-center justify-between gap-2">
                   <span
@@ -439,12 +575,16 @@ export const ContextMenuSettingsModal: React.FC = () => {
                     }`}
                   >
                     {hasAllFilesAccess
-                      ? locale === "en"
-                        ? "All Files Access: Granted"
-                        : "すべてのファイルへのアクセス: 許可済み"
-                      : locale === "en"
-                      ? "All Files Access: Not Granted"
-                      : "すべてのファイルへのアクセス: 未許可"}
+                      ? L(
+                          "すべてのファイルへのアクセス: 許可済み",
+                          "All Files Access: Granted",
+                          "所有文件访问权限：已授予"
+                        )
+                      : L(
+                          "すべてのファイルへのアクセス: 未許可",
+                          "All Files Access: Not Granted",
+                          "所有文件访问权限：未授予"
+                        )}
                   </span>
                   {!hasAllFilesAccess && (
                     <button
@@ -452,9 +592,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
                       onClick={handleRequestAllFilesAccess}
                       className="px-2.5 py-1 bg-accent/20 hover:bg-accent/30 text-accent border border-accent/40 rounded text-xs font-medium transition"
                     >
-                      {locale === "en"
-                        ? "Open Permission Settings..."
-                        : "権限設定を開く..."}
+                      {L(
+                        "権限設定を開く...",
+                        "Open Permission Settings...",
+                        "打开权限设置..."
+                      )}
                     </button>
                   )}
                 </div>
@@ -496,7 +638,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
                   className="px-3 py-1.5 bg-accent hover:bg-accent/90 text-white text-xs font-medium rounded-lg transition flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   <FileArchive className="w-3.5 h-3.5" />
-                  {locale === "en" ? "Import from ZIP..." : "ZIPから追加..."}
+                  {L("ZIPから追加...", "Import from ZIP...", "从 ZIP 导入...")}
                 </button>
                 <button
                   onClick={handleImportPluginFolder}
@@ -504,26 +646,26 @@ export const ContextMenuSettingsModal: React.FC = () => {
                   className="px-3 py-1.5 bg-surface hover:bg-surfaceLight border border-border text-textPrimary text-xs font-medium rounded-lg transition flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <FolderOpen className="w-3.5 h-3.5 text-accent" />
-                  {locale === "en" ? "Import from Folder..." : "フォルダから追加..."}
+                  {L("フォルダから追加...", "Import from Folder...", "从文件夹导入...")}
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={handleOpenPluginsFolder}
-                  title={
-                    locale === "en"
-                      ? "Open user plugins directory in file manager"
-                      : "ユーザーのプラグイン配置フォルダを開く"
-                  }
+                  title={L(
+                    "ユーザーのプラグイン配置フォルダを開く",
+                    "Open user plugins directory in file manager",
+                    "在文件管理器中打开用户插件目录"
+                  )}
                   className="px-2.5 py-1.5 bg-surface hover:bg-surfaceLight border border-border/80 text-textSecondary hover:text-textPrimary text-xs rounded-lg transition flex items-center gap-1"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
-                  {locale === "en" ? "Open Folder" : "プラグインフォルダを開く"}
+                  {L("プラグインフォルダを開く", "Open Folder", "打开插件文件夹")}
                 </button>
                 <button
                   onClick={handleReloadPlugins}
                   disabled={isLoadingPlugins}
-                  title={locale === "en" ? "Reload plugins" : "プラグインを再読み込み"}
+                  title={L("プラグインを再読み込み", "Reload plugins", "重新加载插件")}
                   className="p-1.5 bg-surface hover:bg-surfaceLight border border-border/80 text-textSecondary hover:text-textPrimary rounded-lg transition disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPlugins ? "animate-spin" : ""}`} />
@@ -535,14 +677,18 @@ export const ContextMenuSettingsModal: React.FC = () => {
             {installedPlugins.length === 0 ? (
               <div className="text-center py-8 text-textSecondary border border-dashed border-border/60 rounded-xl">
                 <p className="text-sm">
-                  {locale === "en"
-                    ? "No format/action plugins installed."
-                    : "導入されているプラグインはありません。"}
+                  {L(
+                    "導入されているプラグインはありません。",
+                    "No format/action plugins installed.",
+                    "尚未安装任何格式或操作插件。"
+                  )}
                 </p>
                 <p className="text-xs text-textSecondary/70 mt-1">
-                  {locale === "en"
-                    ? "Use 'Import from ZIP...' or 'Import from Folder...' to add a plugin."
-                    : "上の「ZIPから追加...」または「フォルダから追加...」からプラグインを導入できます。"}
+                  {L(
+                    "上の「ZIPから追加...」または「フォルダから追加...」からプラグインを導入できます。",
+                    "Use 'Import from ZIP...' or 'Import from Folder...' to add a plugin.",
+                    "可通过上方的“从 ZIP 导入...”或“从文件夹导入...”来添加插件。"
+                  )}
                 </p>
               </div>
             ) : (
@@ -579,11 +725,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         <div className="flex flex-wrap items-center gap-3 mt-2.5 text-[11px] text-textSecondary">
                           {plugin.extensions.length > 0 && (
                             <div className="flex items-center gap-1">
-                              <span>{locale === "en" ? "Formats:" : "対応拡張子:"}</span>
+                              <span>{L("対応拡張子:", "Formats:", "支持格式：")}</span>
                               {plugin.extensions.map((ext) => (
                                 <span
                                   key={ext}
-                                  className="px-1.5 py-0.2 bg-accent/15 text-accent rounded font-mono font-medium"
+                                  className="px-1.5 py-0.5 bg-accent/15 text-accent rounded font-mono font-medium"
                                 >
                                   .{ext}
                                 </span>
@@ -592,7 +738,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
                           )}
                           {plugin.actionNames.length > 0 && (
                             <div className="flex items-center gap-1">
-                              <span>{locale === "en" ? "Menu:" : "右クリック連携:"}</span>
+                              <span>{L("右クリック連携:", "Menu:", "右键菜单：")}</span>
                               <span className="text-textPrimary font-medium">
                                 {plugin.actionNames.join(", ")}
                               </span>
@@ -611,12 +757,8 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         />
                         <span className="text-xs font-medium">
                           {plugin.enabled
-                            ? locale === "en"
-                              ? "Enabled"
-                              : "有効"
-                            : locale === "en"
-                            ? "Disabled"
-                            : "無効"}
+                            ? L("有効", "Enabled", "已启用")
+                            : L("無効", "Disabled", "已禁用")}
                         </span>
                       </label>
                     </div>
@@ -627,20 +769,217 @@ export const ContextMenuSettingsModal: React.FC = () => {
           </div>
         )}
 
-        {/* タブ2: カスタム外部アプリ連携 */}
+        {/* タブ2: 類似画像Web検索エンジン設定 */}
+        {activeTab === "search" && (
+          <div className="p-6 overflow-y-auto flex-1 space-y-4">
+            <div className="p-3.5 rounded-lg bg-surfaceLight/40 border border-border/80 space-y-2">
+              <label className="block text-xs font-semibold text-textPrimary">
+                {L(
+                  "デフォルト検索エンジン（メイン項目クリック時に即座に起動）",
+                  "Default Search Engine (1-Click Search)",
+                  "默认搜索引擎（单击主菜单项立即搜索）"
+                )}
+              </label>
+              <select
+                value={defaultEngineId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setDefaultEngineId(nextId);
+                  handleUpdateSearchEngine(nextId, "enabled", true);
+                }}
+                className="w-full px-3 py-1.5 bg-surface border border-border rounded text-sm text-textPrimary focus:border-accent outline-none"
+              >
+                {searchEngines.map((eng) => (
+                  <option key={eng.id} value={eng.id}>
+                    {eng.name || eng.id}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-textSecondary leading-relaxed">
+                {L(
+                  "Web由来画像（sourceUrlあり）はURL指定で直接検索し、ローカル画像はクリップボードへ自動コピーしたうえで検索ページを開きます（ブラウザ上で Ctrl+V で貼り付け検索）。",
+                  "Web-dropped images with a source URL open via URL template directly; local images are automatically copied to your clipboard so you can press Ctrl+V on the opened search page.",
+                  "来自网页且带有来源 URL 的图片将直接通过 URL 模板搜索；本地图片会自动复制到剪贴板并打开搜索页（在浏览器中按 Ctrl+V 粘贴搜索）。"
+                )}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              {searchEngines.map((eng) => {
+                const isDefault = eng.id === defaultEngineId;
+                return (
+                  <div
+                    key={eng.id}
+                    className={`p-4 border rounded-lg space-y-3 transition ${
+                      eng.enabled
+                        ? "bg-surfaceLight/40 border-border/80"
+                        : "bg-surfaceLight/10 border-border/40 opacity-70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <input
+                          type="checkbox"
+                          id={`search-enabled-${eng.id}`}
+                          checked={eng.enabled}
+                          onChange={(e) =>
+                            handleUpdateSearchEngine(eng.id, "enabled", e.target.checked)
+                          }
+                          className="w-4 h-4 rounded text-accent focus:ring-accent"
+                        />
+                        <label
+                          htmlFor={`search-enabled-${eng.id}`}
+                          className="text-sm font-semibold text-textPrimary cursor-pointer"
+                        >
+                          {eng.name ||
+                            L("カスタム検索エンジン", "Custom Engine", "自定义搜索引擎")}
+                        </label>
+                        {eng.builtin && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border/60 text-textSecondary">
+                            {L("プリセット", "Preset", "预设")}
+                          </span>
+                        )}
+                        {isDefault && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-accent/20 text-accent font-semibold border border-accent/40">
+                            {L("デフォルト", "Default", "默认")}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {!isDefault && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDefaultEngineId(eng.id);
+                              handleUpdateSearchEngine(eng.id, "enabled", true);
+                            }}
+                            className="px-2 py-1 text-[11px] bg-surface hover:bg-surfaceLight border border-border rounded text-textSecondary hover:text-textPrimary transition"
+                          >
+                            {L("デフォルトに設定", "Set as Default", "设为默认")}
+                          </button>
+                        )}
+                        {!eng.builtin && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSearchEngine(eng.id)}
+                            title={L("検索エンジンを削除", "Delete engine", "删除搜索引擎")}
+                            className="p-1.5 text-textSecondary hover:text-red-400 hover:bg-surfaceLight rounded transition"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {eng.builtin ? (
+                      <div className="text-[11px] text-textSecondary font-mono space-y-0.5 break-all">
+                        <div>
+                          <span className="text-textSecondary/70">URL: </span>
+                          {eng.urlTemplate ||
+                            L(
+                              "(クリップボード貼り付け専用)",
+                              "(Clipboard Paste Only)",
+                              "（仅限剪贴板粘贴）"
+                            )}
+                        </div>
+                        <div>
+                          <span className="text-textSecondary/70">Paste: </span>
+                          {eng.pasteUrl}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 pt-1">
+                        <div>
+                          <label className="block text-xs font-medium text-textSecondary mb-1">
+                            {L("表示名", "Display Name", "显示名称")}
+                            <span className="text-red-400 ml-0.5">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={eng.name}
+                            placeholder={L("例: TinEye", "e.g. TinEye", "例如：TinEye")}
+                            onChange={(e) =>
+                              handleUpdateSearchEngine(eng.id, "name", e.target.value)
+                            }
+                            className="w-full px-3 py-1.5 bg-surface border border-border rounded text-sm focus:border-accent outline-none"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-textSecondary mb-1">
+                              {L(
+                                "URL検索テンプレート（{url} 任意）",
+                                "URL Search Template ({url} optional)",
+                                "URL 搜索模板（可选填 {url}）"
+                              )}
+                            </label>
+                            <input
+                              type="text"
+                              value={eng.urlTemplate ?? ""}
+                              placeholder="https://example.com/search?url={url}"
+                              onChange={(e) =>
+                                handleUpdateSearchEngine(eng.id, "urlTemplate", e.target.value)
+                              }
+                              className="w-full px-3 py-1.5 bg-surface border border-border rounded text-xs font-mono focus:border-accent outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-textSecondary mb-1">
+                              {L(
+                                "貼り付け検索ページURL (pasteUrl)",
+                                "Paste Search Page URL",
+                                "粘贴搜索页面 URL"
+                              )}
+                              <span className="text-red-400 ml-0.5">*</span>
+                            </label>
+                            <input
+                              type="text"
+                              value={eng.pasteUrl}
+                              placeholder="https://example.com/"
+                              onChange={(e) =>
+                                handleUpdateSearchEngine(eng.id, "pasteUrl", e.target.value)
+                              }
+                              className="w-full px-3 py-1.5 bg-surface border border-border rounded text-xs font-mono focus:border-accent outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleAddSearchEngine}
+              className="w-full py-2.5 border border-dashed border-border/80 hover:border-accent/80 hover:bg-accent/5 text-textSecondary hover:text-accent rounded-lg flex items-center justify-center gap-2 text-sm font-medium transition"
+            >
+              <Plus className="w-4 h-4" />
+              {L("＋ 検索エンジンを追加", "Add Search Engine", "＋ 添加搜索引擎")}
+            </button>
+          </div>
+        )}
+
+        {/* タブ3: カスタム外部アプリ連携 */}
         {activeTab === "custom" && (
           <div className="p-6 overflow-y-auto flex-1 space-y-4">
             {items.length === 0 ? (
               <div className="text-center py-8 text-textSecondary border border-dashed border-border/60 rounded-xl">
                 <p className="text-sm">
-                  {locale === "en"
-                    ? "No custom menu items registered."
-                    : "カスタムメニュー項目はまだ登録されていません。"}
+                  {L(
+                    "カスタムメニュー項目はまだ登録されていません。",
+                    "No custom menu items registered.",
+                    "尚未注册任何自定义菜单项。"
+                  )}
                 </p>
                 <p className="text-xs text-textSecondary/70 mt-1">
-                  {locale === "en"
-                    ? "Click the button below to add an external application."
-                    : "「+ 項目を追加」ボタンを押して外部アプリケーションを登録できます。"}
+                  {L(
+                    "「+ 項目を追加」ボタンを押して外部アプリケーションを登録できます。",
+                    "Click the button below to add an external application.",
+                    "点击下方按钮即可添加外部应用程序。"
+                  )}
                 </p>
               </div>
             ) : (
@@ -664,7 +1003,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         htmlFor={`enabled-${item.id}`}
                         className="text-xs font-medium cursor-pointer"
                       >
-                        {locale === "en" ? "Enabled" : "有効"}
+                        {L("有効", "Enabled", "已启用")}
                       </label>
                       <span className="text-xs text-textSecondary ml-2">
                         #{idx + 1}
@@ -673,7 +1012,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
 
                     <button
                       onClick={() => handleDeleteItem(item.id)}
-                      title={locale === "en" ? "Delete item" : "項目を削除"}
+                      title={L("項目を削除", "Delete item", "删除项目")}
                       className="p-1.5 text-textSecondary hover:text-red-400 hover:bg-surfaceLight rounded transition"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -683,15 +1022,17 @@ export const ContextMenuSettingsModal: React.FC = () => {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-textSecondary mb-1">
-                        {locale === "en" ? "Display Name" : "表示名"}
+                        {L("表示名", "Display Name", "显示名称")}
                         <span className="text-red-400 ml-0.5">*</span>
                       </label>
                       <input
                         type="text"
                         value={item.name}
-                        placeholder={
-                          locale === "en" ? "e.g. PaintTool SAI" : "例: ペイントで開く"
-                        }
+                        placeholder={L(
+                          "例: ペイントで開く",
+                          "e.g. PaintTool SAI",
+                          "例如：用画图打开"
+                        )}
                         onChange={(e) =>
                           handleUpdateItem(item.id, "name", e.target.value)
                         }
@@ -701,19 +1042,21 @@ export const ContextMenuSettingsModal: React.FC = () => {
 
                     <div>
                       <label className="block text-xs font-medium text-textSecondary mb-1">
-                        {locale === "en"
-                          ? "Application Path / Command"
-                          : "アプリパス / 実行コマンド"}
+                        {L(
+                          "アプリパス / 実行コマンド",
+                          "Application Path / Command",
+                          "应用路径 / 执行命令"
+                        )}
                         <span className="text-red-400 ml-0.5">*</span>
                       </label>
                       <input
                         type="text"
                         value={item.appPath}
-                        placeholder={
-                          locale === "en"
-                            ? "e.g. mspaint.exe or C:\\..."
-                            : "例: mspaint.exe または フルパス"
-                        }
+                        placeholder={L(
+                          "例: mspaint.exe または フルパス",
+                          "e.g. mspaint.exe or C:\\...",
+                          "例如：mspaint.exe 或完整路径"
+                        )}
                         onChange={(e) =>
                           handleUpdateItem(item.id, "appPath", e.target.value)
                         }
@@ -725,7 +1068,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-textSecondary mb-1">
-                        {locale === "en" ? "Arguments Template" : "引数テンプレート"}
+                        {L("引数テンプレート", "Arguments Template", "参数模板")}
                       </label>
                       <input
                         type="text"
@@ -737,26 +1080,30 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         className="w-full px-3 py-1.5 bg-surface border border-border rounded text-sm focus:border-accent outline-none font-mono text-xs"
                       />
                       <p className="text-[10px] text-textSecondary mt-0.5">
-                        {locale === "en"
-                          ? '"{path}" is replaced with the image file path'
-                          : '"{path}" が実際のファイルパスに置換されます'}
+                        {L(
+                          '"{path}" が実際のファイルパスに置換されます',
+                          '"{path}" is replaced with the image file path',
+                          '"{path}" 将被替换为实际图片文件路径'
+                        )}
                       </p>
                     </div>
 
                     <div>
                       <label className="block text-xs font-medium text-textSecondary mb-1">
-                        {locale === "en"
-                          ? "Target Extensions (comma separated)"
-                          : "対象拡張子（カンマ区切り）"}
+                        {L(
+                          "対象拡張子（カンマ区切り）",
+                          "Target Extensions (comma separated)",
+                          "目标扩展名（逗号分隔）"
+                        )}
                       </label>
                       <input
                         type="text"
                         value={(item.targetExtensions || []).join(", ")}
-                        placeholder={
-                          locale === "en"
-                            ? "e.g. png, jpg, clip (blank for all)"
-                            : "例: png, jpg, clip（空欄で全形式）"
-                        }
+                        placeholder={L(
+                          "例: png, jpg, clip（空欄で全形式）",
+                          "e.g. png, jpg, clip (blank for all)",
+                          "例如：png, jpg, clip（留空表示全部格式）"
+                        )}
                         onChange={(e) => {
                           const raw = e.target.value;
                           const exts = raw
@@ -768,9 +1115,11 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         className="w-full px-3 py-1.5 bg-surface border border-border rounded text-sm focus:border-accent outline-none"
                       />
                       <p className="text-[10px] text-textSecondary mt-0.5">
-                        {locale === "en"
-                          ? "Leave blank to match all supported formats"
-                          : "空欄の場合は全フォーマットで表示されます"}
+                        {L(
+                          "空欄の場合は全フォーマットで表示されます",
+                          "Leave blank to match all supported formats",
+                          "留空时将对所有支持的格式显示"
+                        )}
                       </p>
                     </div>
                   </div>
@@ -783,7 +1132,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
               className="w-full py-2.5 border border-dashed border-border/80 hover:border-accent/80 hover:bg-accent/5 text-textSecondary hover:text-accent rounded-lg flex items-center justify-center gap-2 text-sm font-medium transition"
             >
               <Plus className="w-4 h-4" />
-              {locale === "en" ? "Add Custom Item" : "項目を追加"}
+              {L("項目を追加", "Add Custom Item", "添加自定义项")}
             </button>
           </div>
         )}
@@ -795,7 +1144,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
               onClick={close}
               className="px-5 py-2 bg-accent hover:bg-accent/90 text-white text-sm font-medium rounded-lg transition"
             >
-              {locale === "en" ? "Done" : "閉じる"}
+              {L("閉じる", "Done", "完成")}
             </button>
           ) : (
             <>
@@ -804,7 +1153,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
                 disabled={isSaving}
                 className="px-4 py-2 text-sm text-textSecondary hover:text-textPrimary transition"
               >
-                {locale === "en" ? "Cancel" : "キャンセル"}
+                {L("キャンセル", "Cancel", "取消")}
               </button>
               <button
                 onClick={handleSave}
@@ -813,12 +1162,8 @@ export const ContextMenuSettingsModal: React.FC = () => {
               >
                 <Check className="w-4 h-4" />
                 {isSaving
-                  ? locale === "en"
-                    ? "Saving..."
-                    : "保存中..."
-                  : locale === "en"
-                  ? "Save Settings"
-                  : "設定を保存"}
+                  ? L("保存中...", "Saving...", "保存中...")
+                  : L("設定を保存", "Save Settings", "保存设置")}
               </button>
             </>
           )}

@@ -15,6 +15,7 @@ import {
   type TimelineFilter,
 } from "../types/filter";
 import { backendApi } from "../lib/ipc";
+import { isSupportedLocale, type Locale } from "../locales";
 import { isMobileEnvironment } from "../lib/thumbUrl";
 import { ContextMenuRegistry } from "../plugins/actions/registry";
 
@@ -51,8 +52,8 @@ export interface BoardItemContextMenuProps {
 
 interface AppStoreState {
   // 多言語（i18n）スライス
-  locale: "ja" | "en";
-  setLocale: (locale: "ja" | "en") => void;
+  locale: Locale;
+  setLocale: (locale: Locale) => void;
 
   // カタログスライス
   totalImages: number;
@@ -161,12 +162,28 @@ interface AppStoreState {
     scrollTop: number;
     rowIndex?: number;
     imageIndex?: number | null;
+    imageId?: number | null;
+    filePath?: string | null;
     dayLabel?: string;
     timestamp: number;
   } | null;
   jumpToBookmark: (bookmark: Bookmark) => void;
-  currentVisibleInfo: { scrollTop: number; rowIndex: number; imageIndex: number | null; dayLabel: string } | null;
-  setCurrentVisibleInfo: (info: { scrollTop: number; rowIndex: number; imageIndex: number | null; dayLabel: string }) => void;
+  currentVisibleInfo: {
+    scrollTop: number;
+    rowIndex: number;
+    imageIndex: number | null;
+    imageId?: number | null;
+    filePath?: string | null;
+    dayLabel: string;
+  } | null;
+  setCurrentVisibleInfo: (info: {
+    scrollTop: number;
+    rowIndex: number;
+    imageIndex: number | null;
+    imageId?: number | null;
+    filePath?: string | null;
+    dayLabel: string;
+  }) => void;
 
   // コンテキストメニュースライス
   contextMenu: {
@@ -179,7 +196,7 @@ interface AppStoreState {
   openContextMenu: (params: {
     x: number;
     y: number;
-    record: ImageRecord;
+    record: ImageRecord | null;
     boardItemContext?: BoardItemContextMenuProps | null;
   }) => void;
   closeContextMenu: () => void;
@@ -200,7 +217,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
   locale: (() => {
     try {
       const saved = localStorage.getItem("imv_locale");
-      return saved === "en" || saved === "ja" ? saved : "ja";
+      return isSupportedLocale(saved) ? saved : "ja";
     } catch {
       return "ja";
     }
@@ -541,6 +558,8 @@ export const useAppStore = create<AppStoreState>((set) => ({
                 scrollTop: b.scrollTop,
                 rowIndex: b.rowIndex,
                 imageIndex: b.imageIndex,
+                imageId: b.imageId ?? null,
+                filePath: b.filePath ?? null,
                 dayLabel: b.dayLabel,
                 createdAt: b.createdAt,
               });
@@ -577,6 +596,8 @@ export const useAppStore = create<AppStoreState>((set) => ({
       scrollTop: newBookmark.scrollTop,
       rowIndex: newBookmark.rowIndex,
       imageIndex: newBookmark.imageIndex,
+      imageId: newBookmark.imageId ?? null,
+      filePath: newBookmark.filePath ?? null,
       dayLabel: newBookmark.dayLabel,
       createdAt: newBookmark.createdAt,
     }).catch((err) => {
@@ -605,6 +626,8 @@ export const useAppStore = create<AppStoreState>((set) => ({
           scrollTop: bookmark.scrollTop,
           rowIndex: bookmark.rowIndex,
           imageIndex: bookmark.imageIndex,
+          imageId: bookmark.imageId ?? null,
+          filePath: bookmark.filePath ?? null,
           dayLabel: bookmark.dayLabel,
           timestamp: Date.now(),
         },

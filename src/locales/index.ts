@@ -1,9 +1,52 @@
 import { en, type TranslationSchema } from "./en";
 import { ja } from "./ja";
+import { zh } from "./zh";
 import { useAppStore } from "../store";
 
 /** サポートするロケール定義 */
-export type Locale = "ja" | "en";
+export type Locale = "ja" | "en" | "zh";
+
+/** UI表示用の言語選択肢メタデータ */
+export interface LocaleOption {
+  code: Locale;
+  label: string;
+  nativeLabel: string;
+}
+
+/** サポート言語一覧（メニュー選択式での言語追加を容易にする設定リスト） */
+export const SUPPORTED_LOCALES: readonly LocaleOption[] = [
+  { code: "ja", label: "Japanese", nativeLabel: "日本語 (Japanese)" },
+  { code: "en", label: "English", nativeLabel: "English" },
+  { code: "zh", label: "Chinese", nativeLabel: "中文 (Chinese)" },
+] as const;
+
+/**
+ * 任意の値がサポート対象のロケールコードかどうかを判定する型ガード
+ * @param value 判定対象の値
+ * @returns サポート対象ロケールであれば true
+ */
+export function isSupportedLocale(value: unknown): value is Locale {
+  return value === "ja" || value === "en" || value === "zh";
+}
+
+/**
+ * 指定ロケールに応じて日本語・英語・中国語のインラインテキストを選択するヘルパー
+ *
+ * 変更理由: メニューラベル・プラグイン設定UI等で翻訳辞書外の動的テキストを扱う際も、
+ * 日本語・英語・中国語の3言語を統一的かつ簡潔に分岐できるようにするため。
+ *
+ * @param locale ロケールコード
+ * @param texts 日本語 / 英語 / 中国語テキストのマップ（未指定言語は英語にフォールバック）
+ * @returns 選択されたテキスト
+ */
+export function selectLocalizedText(
+  locale: string,
+  texts: { ja: string; en: string; zh?: string }
+): string {
+  if (locale === "zh") return texts.zh ?? texts.en;
+  if (locale === "en") return texts.en;
+  return texts.ja;
+}
 
 /** デフォルト言語（フォールバック先） */
 export const DEFAULT_LOCALE: Locale = "en";
@@ -19,9 +62,10 @@ export type NestedKeyOf<ObjectType extends object> = {
 export type TranslationKey = NestedKeyOf<TranslationSchema>;
 
 /** 登録済み言語リソース辞書マップ */
-const resources: Record<Locale, any> = {
+const resources: Record<Locale, TranslationSchema> = {
   en,
   ja,
+  zh,
 };
 
 /**

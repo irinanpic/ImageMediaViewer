@@ -1,11 +1,21 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { listen } from "@tauri-apps/api/event";
 import {
   extractSourceUrl,
   extractUrlsFromDataTransfer,
   extractDroppedFileCandidates,
   extractWebDropImageData,
   extractDroppedDirectoryInfo,
+  extractDroppedDirectoriesInfo,
+  captureDroppedDirectorySnapshot,
+  extractDroppedDirectoriesInfoFromSnapshot,
+  findFirstProbeFileInDirectory,
+  resolveDroppedLocalPaths,
 } from "../webDropParser";
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(),
+}));
 
 describe("webDropParser", () => {
   describe("extractUrlsFromDataTransfer", () => {
@@ -336,6 +346,659 @@ describe("webDropParser", () => {
       expect(res).not.toBeNull();
       expect(res?.folderName).toBe("MyFavorites");
       expect(res?.childNames).toEqual(["img1.png", "subfolder"]);
+    });
+  });
+
+  describe("extractDroppedDirectoriesInfo", () => {
+    it("複数フォルダと通常ファイルが混在する場合、すべてのフォルダのみ抽出できること", async () => {
+      const createDirItem = (name: string, children: string[]) => {
+        let called = false;
+        return {
+          webkitGetAsEntry: () => ({
+            name,
+            isDirectory: true,
+            createReader: () => ({
+              readEntries: (success: (entries: unknown[]) => void) => {
+                if (!called) {
+                  called = true;
+                  success(children.map((c) => ({ name: c })));
+                } else {
+                  success([]);
+                }
+              },
+            }),
+          }),
+        };
+      };
+
+      const fileItem = {
+        webkitGetAsEntry: () => ({
+          name: "single.png",
+          isDirectory: false,
+        }),
+      };
+
+      const mockDataTransfer = {
+        items: [
+          fileItem,
+          createDirItem("FolderA", ["a1.jpg"]),
+          createDirItem("FolderB", ["b1.png", "b2.png"]),
+        ],
+        files: [],
+      } as unknown as DataTransfer;
+
+      const dirs = await extractDroppedDirectoriesInfo(mockDataTransfer);
+      expect(dirs).toEqual([
+        { folderName: "FolderA", childNames: ["a1.jpg"] },
+        { folderName: "FolderB", childNames: ["b1.png", "b2.png"] },
+      ]);
+    });
+
+    it("webkitGetAsEntryが無効な場合でもfiles内のディレクトリ候補からフォールバック抽出できること", async () => {
+      const mockDataTransfer = {
+        items: [{ webkitGetAsEntry: () => null }],
+        files: [
+          { name: "RefPhotos", type: "", size: 0 },
+          { name: "photo.png", type: "image/png", size: 1234 },
+          { name: "empty.jpg", type: "", size: 0 },
+        ],
+      } as unknown as DataTransfer;
+
+      const dirs = await extractDroppedDirectoriesInfo(mockDataTransfer);
+      expect(dirs).toEqual([{ folderName: "RefPhotos", childNames: [] }]);
+    });
+
+    it("直下ファイルがある場合およびサブフォルダ内ファイルのみの場合で probeRelativePath を設定できること", async () => {
+      const createReaderMock = (entries: unknown[]) => {
+        let called = false;
+        return {
+          readEntries: (success: (items: unknown[]) => void) => {
+            if (!called) {
+              called = true;
+              success(entries);
+            } else {
+              success([]);
+            }
+          },
+        };
+      };
+
+      const directCreateReaderSpy = vi.fn(() =>
+        createReaderMock([
+          { name: "sub", isFile: false, isDirectory: true },
+          { name: "first.png", isFile: true, isDirectory: false },
+          { name: "second.jpg", isFile: true, isDirectory: false },
+        ])
+      );
+
+      const nestedProbeFile = new File(["jpg"], "photo.jpg", { type: "image/jpeg" });
+      const nestedCreateReaderSpy = vi.fn(() =>
+        createReaderMock([
+          {
+            name: "sub",
+            isFile: false,
+            isDirectory: true,
+            createReader: () =>
+              createReaderMock([
+                {
+                  name: "photo.jpg",
+                  isFile: true,
+                  isDirectory: false,
+                  file: (cb: (f: File) => void) => cb(nestedProbeFile),
+                },
+              ]),
+          },
+        ])
+      );
+
+      let clearedAfterSync = false;
+      const dt = {
+        get items() {
+          return clearedAfterSync
+            ? []
+            : [
+                {
+                  webkitGetAsEntry: () => ({
+                    name: "DirectDir",
+                    isDirectory: true,
+                    createReader: directCreateReaderSpy,
+                  }),
+                },
+                {
+                  webkitGetAsEntry: () => ({
+                    name: "NestedDir",
+                    isDirectory: true,
+                    createReader: nestedCreateReaderSpy,
+                  }),
+                },
+              ];
+        },
+        get files() {
+          return [];
+        },
+      } as unknown as DataTransfer;
+
+      const snapshot = captureDroppedDirectorySnapshot(dt);
+      // 同期フレーム終了後に DataTransfer が空になっても、後から安全に抽出できること
+      clearedAfterSync = true;
+
+      const dirs = await extractDroppedDirectoriesInfoFromSnapshot(snapshot);
+      expect(dirs).toEqual([
+        {
+          folderName: "DirectDir",
+          childNames: ["sub", "first.png", "second.jpg"],
+          probeRelativePath: "first.png",
+        },
+        {
+          folderName: "NestedDir",
+          childNames: ["sub"],
+          probeRelativePath: "sub/photo.jpg",
+        },
+      ]);
+      // ルートフォルダの createReader() は各1回のみ呼ばれ再利用されること
+      expect(directCreateReaderSpy).toHaveBeenCalledTimes(1);
+      expect(nestedCreateReaderSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("findFirstProbeFileInDirectory", () => {
+    /**
+     * テスト用のモック FileSystemEntry ツリーを構築するヘルパー
+     */
+    const createMockFileEntry = (name: string, fileObj: File): FileSystemFileEntry =>
+      ({
+        name,
+        isFile: true,
+        isDirectory: false,
+        file: (success: (f: File) => void) => success(fileObj),
+      } as unknown as FileSystemFileEntry);
+
+    const createMockDirEntry = (
+      name: string,
+      children: FileSystemEntry[]
+    ): FileSystemDirectoryEntry =>
+      ({
+        name,
+        isFile: false,
+        isDirectory: true,
+        createReader: () => {
+          let readOnce = false;
+          return {
+            readEntries: (success: (entries: FileSystemEntry[]) => void) => {
+              if (!readOnce) {
+                readOnce = true;
+                success(children);
+              } else {
+                success([]);
+              }
+            },
+          };
+        },
+      } as unknown as FileSystemDirectoryEntry);
+
+    it("直下にファイルがある場合は parentLevels = 1 と relativePath を即座に返すこと", async () => {
+      const directFile = new File(["img"], "cover.png", { type: "image/png" });
+      const deepFile = new File(["deep"], "deep.png", { type: "image/png" });
+      const rootDir = createMockDirEntry("Root", [
+        createMockDirEntry("Sub", [createMockFileEntry("deep.png", deepFile)]),
+        createMockFileEntry("cover.png", directFile),
+      ]);
+
+      const result = await findFirstProbeFileInDirectory(rootDir);
+      expect(result).not.toBeNull();
+      expect(result?.file).toBe(directFile);
+      expect(result?.parentLevels).toBe(1);
+      expect(result?.relativePath).toBe("cover.png");
+    });
+
+    it("直下になく 2階層下にある場合は parentLevels = 2 と relativePath を返すこと", async () => {
+      const nestedFile = new File(["jpg"], "photo.jpg", { type: "image/jpeg" });
+      const rootDir = createMockDirEntry("Root", [
+        createMockDirEntry("EmptySub", []),
+        createMockDirEntry("sub", [createMockFileEntry("photo.jpg", nestedFile)]),
+      ]);
+
+      const result = await findFirstProbeFileInDirectory(rootDir);
+      expect(result).not.toBeNull();
+      expect(result?.file).toBe(nestedFile);
+      expect(result?.parentLevels).toBe(2);
+      expect(result?.relativePath).toBe("sub/photo.jpg");
+    });
+
+    it("maxDepth を超える階層にしかファイルがない場合は null を返すこと", async () => {
+      const tooDeepFile = new File(["deep"], "deep.jpg", { type: "image/jpeg" });
+      const rootDir = createMockDirEntry("Root", [
+        createMockDirEntry("L1", [
+          createMockDirEntry("L2", [
+            createMockDirEntry("L3", [
+              createMockDirEntry("L4", [createMockFileEntry("deep.jpg", tooDeepFile)]),
+            ]),
+          ]),
+        ]),
+      ]);
+
+      const result = await findFirstProbeFileInDirectory(rootDir, 4);
+      expect(result).toBeNull();
+    });
+  });
+
+  describe("resolveDroppedLocalPaths", () => {
+    const mockedListen = vi.mocked(listen);
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it("null またはローカル項目がない場合は null を返すこと", async () => {
+      expect(await resolveDroppedLocalPaths(null)).toBeNull();
+
+      const emptyDt = {
+        files: [],
+        items: [],
+        getData: () => "",
+      } as unknown as DataTransfer;
+      expect(await resolveDroppedLocalPaths(emptyDt)).toBeNull();
+    });
+
+    it("Web URL（http/https）を含むドロップ時は Web画像処理に委譲するため null を返すこと", async () => {
+      const postMessageMock = vi.fn();
+      vi.stubGlobal("window", {
+        chrome: {
+          webview: {
+            postMessageWithAdditionalObjects: postMessageMock,
+          },
+        },
+      });
+
+      const webFile = new File(["web"], "photo.jpg", { type: "image/jpeg" });
+      const dt = {
+        files: [webFile],
+        items: [
+          {
+            kind: "file",
+            getAsFile: () => webFile,
+            webkitGetAsEntry: () => ({ name: "photo.jpg", isFile: true, isDirectory: false }),
+          },
+        ],
+        getData: (format: string) => {
+          if (format === "text/html") {
+            return '<img src="https://cdn.example.com/photo.jpg" />';
+          }
+          if (format === "text/uri-list") {
+            return "https://cdn.example.com/photo.jpg\r\n";
+          }
+          return "";
+        },
+      } as unknown as DataTransfer;
+
+      const res = await resolveDroppedLocalPaths(dt);
+      expect(res).toBeNull();
+      expect(postMessageMock).not.toHaveBeenCalled();
+      expect(mockedListen).not.toHaveBeenCalled();
+    });
+
+    it("第1段階: File.path が存在する場合は webkitGetAsEntry の isDirectory と合わせて即座に返すこと", async () => {
+      const fileWithPath = Object.assign(new File(["a"], "art.clip", { type: "" }), {
+        path: "D:\\Works\\art.clip",
+      });
+      const dirWithPath = Object.assign(new File([], "Refs", { type: "" }), {
+        path: "D:\\Refs",
+      });
+
+      const dt = {
+        files: [fileWithPath, dirWithPath],
+        items: [
+          {
+            kind: "file",
+            getAsFile: () => fileWithPath,
+            webkitGetAsEntry: () => ({ name: "art.clip", isFile: true, isDirectory: false }),
+          },
+          {
+            kind: "file",
+            getAsFile: () => dirWithPath,
+            webkitGetAsEntry: () => ({ name: "Refs", isFile: false, isDirectory: true }),
+          },
+        ],
+        getData: () => "",
+      } as unknown as DataTransfer;
+
+      const res = await resolveDroppedLocalPaths(dt);
+      expect(res).toEqual([
+        { path: "D:\\Works\\art.clip", isDirectory: false },
+        { path: "D:\\Refs", isDirectory: true },
+      ]);
+      expect(mockedListen).not.toHaveBeenCalled();
+    });
+
+    it("WebView2 ブリッジが存在しない環境では null を返すこと", async () => {
+      vi.stubGlobal("window", {});
+      const localFile = new File(["data"], "sketch.png", { type: "image/png" });
+      const dt = {
+        files: [localFile],
+        items: [
+          {
+            kind: "file",
+            getAsFile: () => localFile,
+            webkitGetAsEntry: () => ({ name: "sketch.png", isFile: true, isDirectory: false }),
+          },
+        ],
+        getData: () => "",
+      } as unknown as DataTransfer;
+
+      expect(await resolveDroppedLocalPaths(dt)).toBeNull();
+    });
+
+    it("postMessageWithAdditionalObjects 経由でファイル・直下フォルダ・2階層下フォルダの構築と応答処理ができること", async () => {
+      const clipFile = new File(["clip"], "illust.clip", { type: "" });
+      const folder1Raw = new File([], "DirectFolder", { type: "" });
+      const folder1Probe = new File(["p1"], "img1.png", { type: "image/png" });
+      const folder2Raw = new File([], "NestedFolder", { type: "" });
+      const folder2Probe = new File(["p2"], "img2.webp", { type: "image/webp" });
+
+      const makeDirEntry = (name: string, children: FileSystemEntry[]) =>
+        ({
+          name,
+          isFile: false,
+          isDirectory: true,
+          createReader: () => {
+            let called = false;
+            return {
+              readEntries: (cb: (entries: FileSystemEntry[]) => void) => {
+                if (!called) {
+                  called = true;
+                  cb(children);
+                } else {
+                  cb([]);
+                }
+              },
+            };
+          },
+        } as unknown as FileSystemDirectoryEntry);
+
+      const makeFileEntry = (name: string, file: File) =>
+        ({
+          name,
+          isFile: true,
+          isDirectory: false,
+          file: (cb: (f: File) => void) => cb(file),
+        } as unknown as FileSystemFileEntry);
+
+      const unlistenSpy = vi.fn();
+      let capturedCallback: ((event: { payload: unknown }) => void) | undefined;
+      mockedListen.mockImplementation(async (eventName, cb) => {
+        expect(eventName).toBe("imv://drop-paths-resolved");
+        capturedCallback = cb as (event: { payload: unknown }) => void;
+        return unlistenSpy;
+      });
+
+      const webviewObj = {
+        postMessageWithAdditionalObjects: vi.fn(function (
+          this: unknown,
+          rawMessage: string,
+          objects: unknown[]
+        ) {
+          // wry v0.57 互換のため第1引数は JSON 文字列で送信され、this が webviewObj に束縛されていること
+          expect(this).toBe(webviewObj);
+          expect(typeof rawMessage).toBe("string");
+          const message = JSON.parse(rawMessage) as {
+            kind: string;
+            requestId: string;
+            entries: unknown[];
+          };
+          expect(message.kind).toBe("imv_resolve_drop_paths");
+          expect(typeof message.requestId).toBe("string");
+          expect(objects).toHaveLength(5);
+
+          // 別 requestId のノイズイベントは無視されること
+          capturedCallback?.({
+            payload: {
+              requestId: "unrelated-request-id",
+              resolvedItems: [{ itemIndex: 0, path: "Z:\\wrong.png", isDirectory: false }],
+            },
+          });
+          expect(unlistenSpy).not.toHaveBeenCalled();
+
+          // 正規の requestId で応答を返す
+          capturedCallback?.({
+            payload: {
+              requestId: message.requestId,
+              resolvedItems: [
+                { itemIndex: 0, path: "D:\\Works\\illust.clip", isDirectory: false },
+                { itemIndex: 1, path: "D:\\Photos\\DirectFolder", isDirectory: true },
+                { itemIndex: 2, path: "E:\\Archive\\NestedFolder", isDirectory: true },
+              ],
+            },
+          });
+        }),
+      };
+
+      vi.stubGlobal("window", {
+        chrome: {
+          webview: webviewObj,
+        },
+      });
+
+      // DataTransfer が最初の await 後に消去されても同期確保したスナップショットで完結できるか検証
+      let clearedAfterSync = false;
+      const dt = {
+        get files() {
+          return clearedAfterSync ? [] : [clipFile, folder1Raw, folder2Raw];
+        },
+        get items() {
+          return clearedAfterSync
+            ? []
+            : [
+                {
+                  kind: "file",
+                  getAsFile: () => clipFile,
+                  webkitGetAsEntry: () => ({
+                    name: "illust.clip",
+                    isFile: true,
+                    isDirectory: false,
+                  }),
+                },
+                {
+                  kind: "file",
+                  getAsFile: () => folder1Raw,
+                  webkitGetAsEntry: () =>
+                    makeDirEntry("DirectFolder", [makeFileEntry("img1.png", folder1Probe)]),
+                },
+                {
+                  kind: "file",
+                  getAsFile: () => folder2Raw,
+                  webkitGetAsEntry: () =>
+                    makeDirEntry("NestedFolder", [
+                      makeDirEntry("Sub", [makeFileEntry("img2.webp", folder2Probe)]),
+                    ]),
+                },
+              ];
+        },
+        getData: () => "",
+      } as unknown as DataTransfer;
+
+      const promise = resolveDroppedLocalPaths(dt);
+      // 関数呼び出し直後（最初の await で中断した時点）に DataTransfer を空にする
+      clearedAfterSync = true;
+
+      const result = await promise;
+      expect(result).toEqual([
+        { path: "D:\\Works\\illust.clip", isDirectory: false },
+        { path: "D:\\Photos\\DirectFolder", isDirectory: true },
+        { path: "E:\\Archive\\NestedFolder", isDirectory: true },
+      ]);
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+      const [sentRawMessage, sentObjects] = webviewObj.postMessageWithAdditionalObjects.mock.calls[0];
+      expect(typeof sentRawMessage).toBe("string");
+      const sentMessage = JSON.parse(sentRawMessage) as {
+        kind: string;
+        requestId: string;
+        entries: unknown[];
+      };
+      expect(sentObjects).toEqual([clipFile, folder1Raw, folder1Probe, folder2Raw, folder2Probe]);
+      expect(sentMessage.entries).toEqual([
+        { itemIndex: 0, isDirectory: false, objectIndex: 0, parentLevels: 0 },
+        { itemIndex: 1, isDirectory: true, objectIndex: 1, parentLevels: 0 },
+        { itemIndex: 1, isDirectory: true, objectIndex: 2, parentLevels: 1 },
+        { itemIndex: 2, isDirectory: true, objectIndex: 3, parentLevels: 0 },
+        { itemIndex: 2, isDirectory: true, objectIndex: 4, parentLevels: 2 },
+      ]);
+    });
+
+    it("parentLevels > 0 のプローブ File を含む送信で例外が発生した場合、parentLevels === 0 のみに絞って再試行し解決できること", async () => {
+      const folderRaw = new File([], "RefFolder", { type: "" });
+      const folderProbe = new File(["probe"], "probe.png", { type: "image/png" });
+      const directFile = new File(["clip"], "direct.clip", { type: "" });
+
+      const makeDirEntry = (name: string, children: FileSystemEntry[]) =>
+        ({
+          name,
+          isFile: false,
+          isDirectory: true,
+          createReader: () => {
+            let called = false;
+            return {
+              readEntries: (cb: (entries: FileSystemEntry[]) => void) => {
+                if (!called) {
+                  called = true;
+                  cb(children);
+                } else {
+                  cb([]);
+                }
+              },
+            };
+          },
+        } as unknown as FileSystemDirectoryEntry);
+
+      const makeFileEntry = (name: string, file: File) =>
+        ({
+          name,
+          isFile: true,
+          isDirectory: false,
+          file: (cb: (f: File) => void) => cb(file),
+        } as unknown as FileSystemFileEntry);
+
+      const unlistenSpy = vi.fn();
+      let capturedCallback: ((event: { payload: unknown }) => void) | undefined;
+      mockedListen.mockImplementation(async (_eventName, cb) => {
+        capturedCallback = cb as (event: { payload: unknown }) => void;
+        return unlistenSpy;
+      });
+
+      let callCount = 0;
+      const webviewObj = {
+        postMessageWithAdditionalObjects: vi.fn((rawMessage: string, objects: unknown[]) => {
+          callCount += 1;
+          const parsed = JSON.parse(rawMessage) as {
+            kind: string;
+            requestId: string;
+            entries: Array<{
+              itemIndex: number;
+              isDirectory: boolean;
+              objectIndex: number;
+              parentLevels: number;
+            }>;
+          };
+          if (callCount === 1) {
+            // 仮想プローブ File を含む初回送信では例外を投げる
+            expect(objects).toEqual([folderRaw, folderProbe, directFile]);
+            throw new Error("Virtual File cannot be converted to ICoreWebView2File");
+          }
+
+          // 再試行では parentLevels === 0 のみに絞られ objectIndex も振り直されること
+          expect(objects).toEqual([folderRaw, directFile]);
+          expect(parsed.entries).toEqual([
+            { itemIndex: 0, isDirectory: true, objectIndex: 0, parentLevels: 0 },
+            { itemIndex: 1, isDirectory: false, objectIndex: 1, parentLevels: 0 },
+          ]);
+
+          capturedCallback?.({
+            payload: {
+              requestId: parsed.requestId,
+              resolvedItems: [
+                { itemIndex: 1, path: "D:\\Works\\direct.clip", isDirectory: false },
+              ],
+            },
+          });
+        }),
+      };
+
+      vi.stubGlobal("window", {
+        chrome: {
+          webview: webviewObj,
+        },
+      });
+
+      const dt = {
+        files: [folderRaw, directFile],
+        items: [
+          {
+            kind: "file",
+            getAsFile: () => folderRaw,
+            webkitGetAsEntry: () =>
+              makeDirEntry("RefFolder", [makeFileEntry("probe.png", folderProbe)]),
+          },
+          {
+            kind: "file",
+            getAsFile: () => directFile,
+            webkitGetAsEntry: () => ({
+              name: "direct.clip",
+              isFile: true,
+              isDirectory: false,
+            }),
+          },
+        ],
+        getData: () => "",
+      } as unknown as DataTransfer;
+
+      const result = await resolveDroppedLocalPaths(dt);
+      expect(webviewObj.postMessageWithAdditionalObjects).toHaveBeenCalledTimes(2);
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
+      expect(result).toEqual([{ path: "D:\\Works\\direct.clip", isDirectory: false }]);
+    });
+
+    it("600ms 以内にバックエンドからの応答がない場合はタイムアウトして unlisten() し null を返すこと", async () => {
+      vi.useFakeTimers();
+
+      const unlistenSpy = vi.fn();
+      mockedListen.mockResolvedValue(unlistenSpy);
+
+      const postMessageMock = vi.fn();
+      vi.stubGlobal("window", {
+        chrome: {
+          webview: {
+            postMessageWithAdditionalObjects: postMessageMock,
+          },
+        },
+      });
+
+      const localFile = new File(["data"], "sample.png", { type: "image/png" });
+      const dt = {
+        files: [localFile],
+        items: [
+          {
+            kind: "file",
+            getAsFile: () => localFile,
+            webkitGetAsEntry: () => ({ name: "sample.png", isFile: true, isDirectory: false }),
+          },
+        ],
+        getData: () => "",
+      } as unknown as DataTransfer;
+
+      const promise = resolveDroppedLocalPaths(dt);
+
+      // listen 解決後のタイマー登録を進めるためマイクロタスクを消化して 600ms 進める
+      await vi.advanceTimersByTimeAsync(600);
+
+      const res = await promise;
+      expect(res).toBeNull();
+      expect(postMessageMock).toHaveBeenCalledTimes(1);
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

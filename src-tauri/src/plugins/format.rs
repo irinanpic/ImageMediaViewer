@@ -7,7 +7,7 @@ use crate::pipeline::exif::ExtractedMetadata;
 use super::manifest::{InstalledPluginInfo, PluginActionDefinition, PluginManifest};
 use super::runtime::{
     discover_plugins, get_plugin_search_dirs, ArchiveEntryMeta, ArchivePlugin,
-    BuiltinZipArchivePlugin, DynamicFormatPlugin, ExternalCliArchivePlugin,
+    BuiltinRawFormatPlugin, BuiltinZipArchivePlugin, DynamicFormatPlugin, ExternalCliArchivePlugin,
 };
 
 /// 画像フォーマット拡張プラグインインターフェース
@@ -370,6 +370,26 @@ impl FormatPluginRegistry {
             });
         }
 
+        // 内蔵 Camera RAW フォーマット対応プラグインが外部プラグインで上書きされていない場合は一覧に含める
+        if !list.iter().any(|p| p.id == "format.raw") {
+            let builtin_raw = BuiltinRawFormatPlugin::new();
+            let enabled = is_plugin_enabled_by_patterns(builtin_raw.id(), enabled_plugins);
+            list.push(InstalledPluginInfo {
+                id: builtin_raw.id().to_string(),
+                name: builtin_raw.name().to_string(),
+                version: Some("1.0.0".to_string()),
+                description: Some(
+                    "一眼カメラ等のRAW画像 (.arw, .cr2, .cr3, .nef, .raf, .orf, .rw2, .pef, .dng) から高解像度プレビューとEXIF情報を高速抽出します。"
+                        .to_string(),
+                ),
+                extensions: builtin_raw.supported_extensions().to_vec(),
+                action_names: Vec::new(),
+                enabled,
+                path: "(built-in)".to_string(),
+                is_user_installed: false,
+            });
+        }
+
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -408,6 +428,24 @@ impl FormatPluginRegistry {
             new_archive_plugins.insert(
                 builtin_zip.id().to_string(),
                 builtin_zip as Arc<dyn ArchivePlugin>,
+            );
+        }
+
+        // 2. 内蔵 Camera RAW フォーマットプラグインの登録（有効化されている場合）
+        if is_plugin_enabled_by_patterns("format.raw", enabled_plugins) {
+            let builtin_raw = Arc::new(BuiltinRawFormatPlugin::new());
+            for ext in builtin_raw.supported_extensions() {
+                let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !clean_ext.is_empty() {
+                    new_extension_map.insert(
+                        clean_ext,
+                        Arc::clone(&builtin_raw) as Arc<dyn ImageFormatPlugin>,
+                    );
+                }
+            }
+            new_plugins.insert(
+                builtin_raw.id().to_string(),
+                builtin_raw as Arc<dyn ImageFormatPlugin>,
             );
         }
 
@@ -560,11 +598,14 @@ mod tests {
         assert!(res1.added_extensions.is_empty());
         assert!(registry.get_by_extension("myfmt").is_none());
 
-        // 2. 有効化してリロード（新規拡張子が検出され、アクションに plugin_id が付与されること）
+        // 2. 有効化してリロード（ビルトイン2種 + 動的プラグインがロードされ、新規拡張子が検出されること）
         let res2 = registry.reload(&["format.myformat".to_string(), "*".to_string()], temp_dir.path());
-        assert!(res2.loaded_count >= 1);
+        assert!(res2.loaded_count >= 3);
         assert!(res2.added_extensions.contains(&"myf".to_string()));
         assert!(res2.added_extensions.contains(&"myfmt".to_string()));
+        assert!(res2.added_extensions.contains(&"arw".to_string()));
+        assert!(registry.is_plugin_enabled("archive.zip"));
+        assert!(registry.is_plugin_enabled("format.raw"));
         assert!(registry.is_plugin_enabled("format.myformat"));
         assert!(registry.get_by_extension("myfmt").is_some());
         assert!(registry.get_by_extension("myf").is_some());
@@ -575,18 +616,67 @@ mod tests {
         let res3 = registry.reload(&["format.myformat".to_string(), "*".to_string()], temp_dir.path());
         assert!(res3.added_extensions.is_empty());
 
-        // 4. 個別無効化 "!format.myformat" を指定すると無効化されること
+        // 4. 個別無効化 "!format.myformat" を指定すると無効化されること（ビルトイン2種は維持）
         let _res4 = registry.reload(&["*".to_string(), "!format.myformat".to_string()], temp_dir.path());
         assert!(!registry.is_plugin_enabled("format.myformat"));
+        assert!(registry.is_plugin_enabled("archive.zip"));
+        assert!(registry.is_plugin_enabled("format.raw"));
         assert!(registry.get_by_extension("myfmt").is_none());
         assert!(registry.find_action("action.open_my_format").is_none());
 
-        // 5. list_installed_plugins で全プラグインと有効/無効状態が取得できること
+        // 5. list_installed_plugins でビルトイン2種を含む全プラグインと有効/無効状態が取得できること
         let installed = registry.list_installed_plugins(&["*".to_string(), "!format.myformat".to_string()], temp_dir.path());
         let my_info = installed.iter().find(|p| p.id == "format.myformat").expect("myformatが一覧に含まれること");
         assert!(!my_info.enabled);
         assert!(my_info.is_user_installed);
         assert_eq!(my_info.extensions, vec!["myfmt".to_string(), "myf".to_string()]);
+
+        let raw_info = installed.iter().find(|p| p.id == "format.raw").expect("format.rawが一覧に含まれること");
+        assert!(raw_info.enabled);
+        assert!(!raw_info.is_user_installed);
+        assert_eq!(raw_info.path, "(built-in)");
+
+        let zip_info = installed.iter().find(|p| p.id == "archive.zip").expect("archive.zipが一覧に含まれること");
+        assert!(zip_info.enabled);
+        assert!(!zip_info.is_user_installed);
+        assert_eq!(zip_info.path, "(built-in)");
+    }
+
+    #[test]
+    fn test_builtin_raw_format_plugin_extension_resolution() {
+        let temp_dir = tempdir().unwrap();
+        let registry = FormatPluginRegistry::new(&["format.*".to_string()], temp_dir.path());
+
+        assert!(registry.is_plugin_enabled("format.raw"));
+        assert!(!registry.is_plugin_enabled("archive.zip"));
+
+        let expected_exts = ["arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "dng"];
+        for ext in expected_exts {
+            let plugin = registry
+                .get_by_extension(ext)
+                .unwrap_or_else(|| panic!("{} 拡張子が format.raw に解決されること", ext));
+            assert_eq!(plugin.id(), "format.raw");
+
+            // ドット付き・大文字でも同様に解決されること
+            let upper_dotted = format!(".{}", ext.to_ascii_uppercase());
+            assert_eq!(
+                registry.get_by_extension(&upper_dotted).map(|p| p.id().to_string()),
+                Some("format.raw".to_string())
+            );
+        }
+
+        // "!format.raw" で個別無効化すると全9拡張子が解除され、list_installed_plugins でも無効表示になること
+        registry.reload(&["*".to_string(), "!format.raw".to_string()], temp_dir.path());
+        assert!(!registry.is_plugin_enabled("format.raw"));
+        for ext in expected_exts {
+            assert!(registry.get_by_extension(ext).is_none());
+        }
+        let installed = registry.list_installed_plugins(
+            &["*".to_string(), "!format.raw".to_string()],
+            temp_dir.path(),
+        );
+        let raw_info = installed.iter().find(|p| p.id == "format.raw").unwrap();
+        assert!(!raw_info.enabled);
     }
 
     #[test]

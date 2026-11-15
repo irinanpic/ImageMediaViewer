@@ -189,11 +189,12 @@ src/
   * タイムラインのビューアモーダルとムードボードのキャンバス右下で全く同一のコンポーネントを利用し、UI/UX の一貫性を担保。
   * 選択中画像の詳細をキーボードショートカット `I` またはアクションバーの「詳細情報」ボタンで即座に展開・格納。
 * **画像メタデータ・圧縮率解析アルゴリズム (`imageMetadata.ts`)**:
-  * **フォーマット正規化**: 拡張子および MIME タイプに基づき、大文字フォーマット名（JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF, HEIC等）を統一。
+  * **フォーマット正規化**: 拡張子および MIME タイプに基づき、大文字フォーマット名（JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF等）および Camera RAW 9形式のメーカー別ラベル（`arw` → `RAW (Sony ARW)`, `cr2` → `RAW (Canon CR2)`, `cr3` → `RAW (Canon CR3)`, `nef` → `RAW (Nikon NEF)`, `raf` → `RAW (Fujifilm RAF)`, `orf` → `RAW (OM / Olympus ORF)`, `rw2` → `RAW (Panasonic RW2)`, `pef` → `RAW (Pentax PEF)`, `dng` → `RAW (Adobe DNG)`）へ統一。
   * **可逆 / 非可逆判定**:
     * PNG, BMP, GIF, TIFF: 可逆圧縮（Lossless）
     * JPEG: 非可逆圧縮（Lossy）
-    * WebP: 拡張子・mime・メタデータから判定（デフォルトは WebP Lossy）
+    * WebP / AVIF: 拡張子・mime・メタデータから判定
+    * Camera RAW 9形式: `metadata.compressionRaw`（`ja`: `"カメラRAW (センサー記録データ)"` / `en`: `"Camera RAW (Sensor Data)"`、翻訳関数省略時は `"カメラRAW (センサー記録データ)"`）を返却
   * **生RGB比と圧縮率計算**:
     * 画像の非圧縮24bit RGB生データサイズを算出: $\text{RawSize} = \text{width} \times \text{height} \times 3 \text{ bytes}$
     * 削減率（Compression Ratio）: $\text{Reduction} = \frac{\text{RawSize} - \text{file\_size}}{\text{RawSize}} \times 100\%$
@@ -896,7 +897,7 @@ flowchart TD
   * `boardItemContext` が存在する場合は、コンテキストメニュー上部に「ムードボード操作」セクション（最前面へ移動、最背面へ移動、左右反転、上下反転、位置ロック切替、ボードから外す）を統合表示。
   * 右クリックメニューから「ゴミ箱へ移動」が実行された場合も `timelineRefreshTick` の変化を検知してボードアイテム一覧を即座に再同期。
 * **プラグイン管理 & 外部アプリ連携設定モーダル (`ContextMenuSettingsModal.tsx`)**:
-  * **「プラグイン管理」タブ**: 導入済みプラグイン一覧の表示、個別の有効/無効（ON/OFF）トグル、「ZIPから追加」「フォルダから追加」によるワンクリック導入、プラグインフォルダを開くボタン、即時再読込ボタンを提供。
+  * **「プラグイン管理」タブ**: 導入済み・ビルトインプラグイン（`format.raw`, `archive.zip` 等）一覧の表示、個別の有効/無効（ON/OFF）トグル、「ZIPから追加」「フォルダから追加」によるワンクリック導入、プラグインフォルダを開くボタン、即時再読込ボタンを提供。`handleTogglePlugin` で有効/無効を切り替えた際は、`updateAppSettings` と一覧再取得（`fetchPlugins`）の完了直後に `await backendApi.rescan()` を呼び出してから `refreshTimeline()` を実行し、監視フォルダの再スキャンとタイムライン更新を即座に反映。
   * **「カスタム外部アプリ連携」タブ**: 任意の外部ペイントソフトやツールの実行ファイルパス、引数テンプレート（`{path}` 置換）、対象拡張子リスト（カンマ区切り）を GUI から追加・編集・削除可能。
 * **環境非依存・モバイル互換原則（最重要設計）**:
   * **初期設定の環境独立性**: `AppSettings` の `custom_context_menu_items` 初期値は空配列 `[]` とし、特定OS依存パスや特定プラグインIDを本体コードにハードコードしない。
@@ -1102,7 +1103,165 @@ flowchart TD
 * **状態の永続化**:
   * ユーザーが調整したサイドバー幅は Zustand ストアおよび `localStorage`（キー: `imv_sidebar_width`）に自動保存され、アプリ再起動後も忠実に復元される。
 
+---
 
+## 17. Camera RAW ビルトインプラグイン設計 (`format.raw` / `raw_extractor.rs`)
 
+### 17.1 Pure Rust ビルトインプラグイン構成とキャッシュ設計 (`runtime.rs`, `format.rs`)
+* **設計意図**:
+  * ベイヤーRAWのフル現像は 500ms〜3秒/枚 を要し、大量写真フォルダで深刻なCPU負荷と色味乖離（カメラプロファイル非適用）を招く。また `LibRaw` 等の C/C++ 依存は Android クロスコンパイルの障害となる。
+  * そのため、カメラ自身が生成・埋め込み済みの高解像度プレビューJPEGを Pure Rust で高速抽出し、`ImageFormatPlugin` トレイトを実装するビルトインプラグイン `BuiltinRawFormatPlugin`（ID: `format.raw`、名称: `Camera RAW フォーマット対応プラグイン`）として `FormatPluginRegistry`（`list_installed_plugins` および `reload`）へ登録する構成を採用。
+  * 外部クレートを一切追加せず、`kamadak-exif` / `imagesize` / `image` の既存依存のみで完結。`is_plugin_enabled_by_patterns` により、ワイルドカード（`*`, `format.*`）での既定有効化と `!format.raw` による個別無効化（RAW+JPEG同時記録ユーザーの非表示ニーズ）を両立。
+* **対象拡張子と容量ガード**:
+  * `RAW_EXTENSIONS = ["arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "dng"]`
+  * `MAX_RAW_FILE_SIZE = 128 * 1024 * 1024`（128MB）。0バイトまたは上限超過ファイルはエラー返却してメモリスパイクを抑止。
+* **8エントリ短期リングキャッシュ (`PLUGIN_PREVIEW_CACHE_CAP = 8`)**:
+  * キー `(PathBuf, file_size, mtime_secs)` で直近抽出結果を保持し、走査時の `extract_metadata` 直後に走る `generate_thumbnail` やビューア表示時の `extract_original_preview` での二重ファイル解析を回避。
+
+### 17.2 2段階ハイブリッド埋め込みプレビューJPEG抽出・SOF3除外 (`raw_extractor.rs`)
+
+```mermaid
+flowchart TD
+    Start["extract_raw_preview_and_exif(path)"] --> SizeCheck{"サイズ検証\n0超〜128MB以下"}
+    SizeCheck -->|範囲外| ErrOut["エラー返却"]
+    SizeCheck -->|OK| Stage1{"Stage 1: 固有コンテナ判定"}
+    Stage1 -->|"Fujifilm .raf\nFUJIFILMCCD-RAW "| RafSeek["offset 84..88 / len 88..92\nBE u32 でダイレクト Seek+Read"]
+    Stage1 -->|"Canon .cr3\nftypcrx (ISO BMFF)"| Cr3Box["PRVW / THMB 等ボックス探索"]
+    RafSeek -->|成功| ExifMerge
+    Cr3Box -->|成功| ExifMerge
+    Cr3Box -->|未検出・失敗| Stage2
+    Stage1 -->|TIFFベース等その他| Stage2
+
+    Stage2["Stage 2: 高速JPEGマーカースキャン\nFF D8 FF + C0/C2/DB/E0/E1/EE/FE"] --> ScanSeg["セグメント長走査\n(FF 00 / RSTn 考慮して FF D9 特定)"]
+    ScanSeg --> CheckSOF{"フレーム種別判定"}
+    CheckSOF -->|"SOF3 (FF C3)\nLossless JPEG生データ"| Skip["厳密に除外"]
+    CheckSOF -->|"SOF0 (FF C0) / SOF2 (FF C2)\nデコード検証済JPEG"| MaxPick["画素面積 width*height 最大\n(同面積はバイト長最大) を選出"]
+
+    MaxPick --> ExifMerge["EXIF統合 (kamadak-exif)\n親RAW優先 + 抽出JPEGフォールバック"]
+    ExifMerge --> OrientSwap{"Orientation 5..=8 ?"}
+    OrientSwap -->|Yes| SwapWH["width / height をスワップ"]
+    OrientSwap -->|No| KeepWH["width / height 維持"]
+    SwapWH --> TagSync
+    KeepWH --> TagSync
+    TagSync["非破壊 Orientation タグ整合\nAPP1書換 or 最小APP1挿入 (再エンコードなし)"] --> Result["RawExtractionResult 返却"]
+```
+
+* **Lossless JPEG (`SOF3`) の厳密除外**:
+  * `.cr2` や一部の `.dng` 内部にはセンサー生データが Lossless JPEG (`FF D8 FF C3`) として格納されているため、マーカースキャン時に `SOF3 (FF C3)` を含むストリームを除外し、`SOF0`（Baseline）および `SOF2`（Progressive）かつ `imagesize` / `image` で寸法検証可能な有効JPEGのみから最大面積のプレビューを選択。
+
+### 17.3 EXIF統合・Orientation整合・二重回転防止
+* **撮影日時の統一正規化**:
+  * 親RAWファイルから優先的に EXIF を読み取り、欠損項目は抽出プレビューJPEG側から補完。撮影日時（`DateTimeOriginal` → `DateTimeDigitized` → `DateTime`）は `pipeline/exif.rs` と同一の Wall-clock UTC 秒へ変換。
+* **非破壊回転制御（ピクセル再エンコード禁止）**:
+  * 抽出 `jpeg_bytes` のデコード・再エンコードによるピクセル回転を行わないことで、原寸配信（`original://` / `/raw/:id`）のレイテンシを極小化。
+  * 代わりに抽出 `jpeg_bytes` 内の EXIF Orientation タグ値を親RAWの `orientation`（`1..=8`, 既定 `1`）と一致させる（既存 APP1 EXIF に Orientation タグがあれば値書換、無ければ `FF D8` 直後へ最小構成 APP1 EXIF セグメントを挿入）。
+  * これにより、WebView / ブラウザ側の原寸表示では EXIF Orientation に従って正立表示され、同時にサムネイルパイプライン（`image::load_from_memory` は EXIF を解釈せず生ピクセルを返し、`resize_and_encode_webp` / `apply_orientation` で DB の `orientation` に基づき 1 回だけ回転）でも二重回転せず正しく表示される。
+
+### 17.4 フロントエンドメタデータ表示・設定画面即時再スキャン
+* **メタデータ表示 (`src/utils/imageMetadata.ts`, `src/locales/en.ts`, `src/locales/ja.ts`)**:
+  * `getImageFormatName` で RAW 9種の拡張子を可読名（`RAW (Sony ARW)` 等）へ変換し、`getCompressionType` で `metadata.compressionRaw`（日本語: `"カメラRAW (センサー記録データ)"` / 英語: `"Camera RAW (Sensor Data)"`）を返却。
+* **プラグインON/OFF時の即時再スキャン (`src/components/ContextMenu/ContextMenuSettingsModal.tsx`)**:
+  * `handleTogglePlugin` 内で設定保存（`updateAppSettings`）および導入済みプラグイン再取得（`fetchPlugins`）完了後に `await backendApi.rescan();` を実行してから `refreshTimeline();` を呼び出すことで、プラグイン有効化時の即時取り込みと無効化時の即時除外を確実に同期。
+
+---
+
+## 18. WebView2 ネイティブ連携によるフォルダ＆ローカルファイル D&D パス解決設計 (`webview_drop.rs`)
+
+### 18.1 背景と設計課題（`"dragDropEnabled": false` との両立）
+* **HTML5 DataTransfer との両立要件**:
+  * Chrome や Firefox 等の外部ブラウザからムードボード（`MoodboardCanvas.tsx`）へ画像を直接ドラッグ＆ドロップした際、HTML5 `DataTransfer`（`text/html`, `text/uri-list` 等）から画像URLおよびソースURLを取得するため、`src-tauri/tauri.conf.json` では `"dragDropEnabled": false` を維持する必要がある。
+* **従来の制約と課題**:
+  * `"dragDropEnabled": false` 環境では Tauri 標準の `onDragDropEvent` が発火せず、HTML5 の `File` オブジェクトにも `.path` が付与されない。
+  * そのため従来はサイドバーへのフォルダ D&D でディスク走査による逆引き推定を行っており、別ドライブ・深い階層での取りこぼしや走査遅延のリスクがあった。またムードボードへのローカル画像／`.clip` D&D でパスが解決できず `web_clips` 複製や無視が発生する課題があった。
+
+### 18.2 2段ハイブリッドパス解決アーキテクチャ (`postMessageWithAdditionalObjects` ＋ プローブファイル逆算)
+* **WebView2 ネイティブ拡張の活用**:
+  * `src-tauri/src/lib.rs` の `.setup` にてメインウィンドウ取得時に `crate::webview_drop::register_webview2_drop_handler(&w)` を呼び出し、Windows 環境では `webview_window.with_webview` から `controller().CoreWebView2()` を取得して `add_WebMessageReceived` リスナーを登録する（非 Windows 環境は no-op）。
+  * フロントエンドが `window.chrome.webview.postMessageWithAdditionalObjects(JSON.stringify({ kind: "imv_resolve_drop_paths", requestId, entries }), additionalObjects)` のように JSON 文字列としてドロップされた `File` 群を送信すると（`this` 束縛を維持するためメソッド形式で呼び出し）、Rust 側が `ICoreWebView2WebMessageReceivedEventArgs2::AdditionalObjects()` → `ICoreWebView2File::Path()` により完全なローカル絶対パスを 0ms で取得し、Tauri イベント `"imv://drop-paths-resolved"` でフロントエンドへ返却する。
+  * なお、`FileSystemFileEntry.file()` 由来のプローブ用仮想 `File`（`parentLevels > 0`）を同梱した送信が WebView2 側で例外を投げ拒否された場合は、`DataTransfer.files` 由来の直接 `File`（`parentLevels === 0`）のみに `objectIndex` を再マッピングして再試行するフォールバックを備える（直接対象も無ければ即終了し、§18.4 の安全網へ移行する）。
+* **プローブファイル逆算によるフォルダ解決保証**:
+  * WebView2 ランタイムのバージョンによってはフォルダの `File` オブジェクト自体を `ICoreWebView2File` にキャストできない（または空パスになる）場合がある。
+  * そのため、フォルダ D&D 時はフォルダ本体（`parentLevels: 0`）に加えて、フォルダ配下の最初の実ファイル 1 件をプローブファイル（`parentLevels: relativeDepth`）として `additionalObjects` に同梱する。
+  * 純粋関数 `resolve_drop_items_from_raw_paths` は各 `item_index` について以下の2段階で確定する：
+    1. **(a) 直接解決優先 (`parentLevels == 0`)**: `raw_paths[object_index]` が非空であり、かつ `!is_directory || Path::new(&p).is_dir()` を満たす場合はそのまま採用する。
+    2. **(b) プローブ逆算フォールバック (`parentLevels > 0`)**: (a) で未確定の項目について、プローブファイルのパスから `parent_levels` 回 `.parent()` を辿って親ディレクトリパスを算出する。
+  * 同一 `item_index` および同一パスの重複を排除し、`item_index` 昇順で返却する。
+
+```mermaid
+flowchart TD
+    Drop["OS エクスプローラからドロップ (DataTransfer)"] --> PostMsg["JS: window.chrome.webview.postMessageWithAdditionalObjects\n(JSON文字列: imv_resolve_drop_paths + File配列 / 仮想File拒否時は直接Fileのみ再試行)"]
+    PostMsg --> MsgRecv["Rust: CoreWebView2::add_WebMessageReceived\n(WebMessageReceivedEventHandler)"]
+    MsgRecv --> CheckKind{"TryGetWebMessageAsString /\nWebMessageAsJson 判定"}
+    CheckKind -->|"Tauri標準IPC等 無関係メッセージ"| Ignore["即 Ok(()) で早期リターン"]
+    CheckKind -->|"imv_resolve_drop_paths"| ExtractObjs["args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()\n-> AdditionalObjects() -> ICoreWebView2File::Path()\n(webview2_com::take_pwstr で CoTaskMemFree 解放)"]
+    ExtractObjs --> ResolveFn["resolve_drop_items_from_raw_paths\n(a) parentLevels==0 かつ is_dir確認\n(b) parentLevels>0 から .parent() 逆算"]
+    ResolveFn --> EmitEv["app_handle.emit('imv://drop-paths-resolved', response)"]
+```
+
+### 18.3 メッセージ仕様とネイティブ COM ハンドラ詳細
+* **依存関係 (`src-tauri/Cargo.toml`)**:
+  * `[target.'cfg(target_os = "windows")'.dependencies]` に `webview2-com = "0.39"` および `windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }` を追加（`Cargo.lock` の解決済みバージョンと整合）。
+* **Tauri 標準 IPC との共存・メモリ安全性**:
+  * `wry` v0.57 の既存 `WebMessageReceived` ハンドラ（`TryGetWebMessageAsString` 呼び出し）でオブジェクト送信時に `E_INVALIDARG` となるのを回避するため、フロントエンドは `JSON.stringify(...)` による JSON 文字列形式で `postMessageWithAdditionalObjects` を送信する。
+  * Rust 側の `extract_web_message_text` はまず `TryGetWebMessageAsString` でメッセージ文字列を取得し、万一失敗または空文字列となった場合（オブジェクト受信等）も `WebMessageAsJson` ＋二重クォート JSON 文字列アンラップ（`unwrap_json_string_if_quoted`）へフォールバックしてデシリアライズできる両対応設計とする。
+  * COM から受け取った `PWSTR` はすべて `webview2_com::take_pwstr` 経由で `String` へ変換し、`CoTaskMemFree` によるメモリ解放を保証する。
+* **ペイロード型（すべて `#[serde(rename_all = "camelCase")]`）**:
+  * 要求: `NativeDropResolveRequest { kind, request_id, entries: Vec<DropObjectMeta> }`、`DropObjectMeta { item_index, is_directory, object_index, parent_levels }`
+  * 応答: `NativeDropResolveResponse { request_id, resolved_items: Vec<ResolvedDropItem> }`、`ResolvedDropItem { item_index, path, is_directory }`
+
+### 18.4 フォールバック逆引き探索の高速化・エクスプローラー連携 (`commands.rs`)
+* **適用範囲**: 空フォルダや WebView2 仮想 `File` 制約（`FileSystemFileEntry.file()` で取得した `File` が OS パスを持たないケース）または非 Windows 環境でのフォールバック安全網（`resolve_and_add_dropped_folder` / `find_matching_folder_path` / `find_matching_folder_in_roots`）。
+* **Stage 0（Windows エクスプローラー開中フォルダ・選択項目の O(1) 照合）**:
+  * `query_open_explorer_paths`（Windows 専用、`CREATE_NO_WINDOW` 付き隠し PowerShell 経由で `(New-Object -ComObject Shell.Application).Windows()` を問い合わせ、UTF-8 出力から `Folder.Self.Path` と `SelectedItems()` の実在ディレクトリを抽出）を追加。
+  * `find_matching_folder_in_roots` 先頭の Stage 0 で、以下を O(1) で照合・収集する：
+    1. `explorer_selected` の `file_name()` 一致（競合時に最優先となる `+50` バイアス付き）。
+    2. `explorer_roots` の各 `root` について、(a) `root.join(folder_name)`、(b) `root` 自身の `file_name()` 一致、(c) `root.parent().join(folder_name)`、(d) `root` 直下1階層サブディレクトリ `sub.join(folder_name)`。
+  * `probe_relative_path` 一致、`child_names` 全一致、または唯一候補（`len() == 1`）のいずれかを満たした場合は後続の `WalkDir` を回さず即確定する。
+* **`probe_relative_path` による厳密照合とパストラバーサル防止**:
+  * `resolve_and_add_dropped_folder` および `score_candidate_dir` に `probe_relative_path: Option<&str>` を追加。
+  * `sanitize_relative_probe_path` で `..` や絶対パス・ドライブ指定を含む不正パスを拒否した上で `path.join(rel).is_file()` を検査し、一致しない候補は `None`（別フォルダ除外）、一致した候補にはボーナススコア `+500` を加算する。
+* **Stage 1〜2 の走査最適化と除外ルール**:
+  * `priority_roots` の先頭に `explorer_roots`（およびその1階層上の親）を配置し、続けて監視フォルダ（自身と1階層上の親）・ユーザー標準フォルダ・OneDrive サブフォルダを追加（`C:\Users` 等の全祖先や `home_dir()` は除外し、挿入順を保ったまま重複除去）。
+  * `is_excluded_search_dir_name` により `.` 始まり（隠しディレクトリ）・`$` 始まり・`node_modules` / `target` 等のビルド／システムディレクトリを除外。ただし `WalkDir` の `filter_entry` では `e.depth() == 0`（`explorer_roots` や `watched_folders` 等の探索起点自身）が `target` / `build` 等を含むパスであってもスキップされないよう保護する。
+  * `score_candidate_dir` で `!child_names.is_empty()` かつ `matched == 0` 時に `None` を返却し、`child_names.is_empty()` 時は `full_child_match_threshold = 10`（プローブ無し時）で即早期リターンする。全ドライブ `WalkDir`（深さ6）は廃止（ドライブ直下 O(1) チェックのみ維持）し、第2段階 `WalkDir` 最大深さは `3` に制限する。
+* **診断トレーシング**:
+  * `webview_drop::handle_web_message` にて `request_id`、`entries` 数、`raw_paths` 総数/有効数、`resolved_items` 数を `tracing::info!` 出力し、`resolve_and_add_dropped_folder` / `find_matching_folder_path` にて探索開始・ルート内訳・特定成功/失敗を `tracing::info!` / `tracing::warn!` 出力する。
+
+---
+
+## 19. サイドバー操作信頼性・カタログ同期・ネイティブ確認ダイアログ設計
+
+### 19.1 Tauri ネイティブ確認・警告ダイアログ設計 (`src/utils/dialog.ts`, `capabilities/default.json`)
+* **採用理由（`window.confirm` 問題への対処）**:
+  * `tauri-plugin-dialog-2.8.1` の初期化スクリプト（`init-iife.js`）は WebView の `window.confirm` を `async function`（Rust プラグイン側に存在しない `plugin:dialog|confirm` コマンドを invoke する実装）で上書きするため、従来の同期 `confirm()` / `window.confirm()` を用いる監視フォルダ解除・ムードボード削除・タグ削除・プラグイン削除確認等が正常に動作しなかった。
+* **ダイアログユーティリティ仕様 (`src/utils/dialog.ts`)**:
+  * `isTauriEnvironment()` により Tauri 環境とブラウザ／テスト環境を判定し、共通の非同期ダイアログ関数 `confirmDialog(messageText, title?)` および `alertDialog(messageText, title?)` を提供する（既定タイトル `DEFAULT_DIALOG_TITLE`）。
+  * **Tauri 環境**: `@tauri-apps/plugin-dialog` の `confirm()` / `message()`（内部的にはともに `plugin:dialog|message` を呼び出す）を使用する。例外発生時は `console.error` を記録して安全に `false` / 完了を返し、壊れた `window.confirm` / `window.alert` は呼び出さない。
+  * **非 Tauri 環境（ブラウザ / Vitest）**: `Boolean(window.confirm(messageText))` / `window.alert(messageText)` にフォールバックする（`window` 未定義時は `false` / no-op）。
+  * `Sidebar.tsx`、`TagEditModal.tsx`、`plugins/actions/registry.ts`、`MoodboardCanvas.tsx` の全 `confirm()` / `alert()` を `confirmDialog` / `alertDialog` へ統一する。
+* **Capability 権限構成 (`src-tauri/capabilities/default.json`)**:
+  * `tauri-plugin-dialog-2.8.1/permissions` では `confirm()` / `ask()` / `message()` のすべてが実体として `message` コマンドを要求し、`allow-ask` / `allow-confirm` は `allow-message` への非推奨エイリアスとなっているため、`dialog:default` / `dialog:allow-open` に加えて `"dialog:allow-message"` を明示的に付与する。
+
+### 19.2 監視フォルダ追加・解除時のカタログ同期およびロック安全性 (`commands.rs`)
+* **課題**:
+  * 従来の `remove_watch_folder` は `state.db.writer()` の `std::sync::MutexGuard` を保持したまま内部で再び `self.db.writer()` を取得する `state.bump_catalog_version()` を呼び出しており自己デッドロックの危険があった（同種のロックネストは `update_tag` / `delete_tag` にも存在）。また、`remove_watch_folder` は `"catalog-changed"` やサムネイル進捗リセットを発行しておらず、「すべての写真」表示時に UI が即時同期されなかった。
+* **解決設計**:
+  * `remove_watch_folder(app, state, id)`（内部処理 `remove_watch_folder_and_sync_state`）は、まず明示的なスコープ内で `crate::db::repo::remove_watched_folder(&conn, id)?` を完了し **DB 書き込みロックを解放した後**に、以下の順序で状態と UI を同期する：
+    1. `let ver = state.bump_catalog_version();`（カタログバージョン更新＆サマリ／サムネメタキャッシュ破棄）
+    2. `state.init_thumb_progress();` ＋ `state.emit_thumb_progress_throttled();`（サムネイル進捗カウンタの再計算と通知）
+    3. `let _ = app.emit("catalog-changed", serde_json::json!({ "version": ver }));`（`"すべての写真"` 表示を含む全ビューへ即時再取得を通知）
+  * `update_tag` / `delete_tag` についても同様に DB 書き込みロックをスコープ解放してから `state.bump_catalog_version()` を呼ぶように統一し、自己デッドロックを排除する。
+  * `add_watch_folder` も監視フォルダ DB 登録完了・ロック解放直後（バックグラウンド `scan_folder` 起動前）に `bump_catalog_version()` および `"catalog-changed"` イベントを発行し、空フォルダ追加時でも UI サマリ・フォルダ一覧が即座に同期するよう改善する。
+  * 監視フォルダ操作（`add_watch_folder`, `remove_watch_folder`）およびムードボード操作（`create_board`, `update_board`, `delete_board`）に対し、`tracing::info!` / `tracing::warn!` による監査・障害切り分けログを追加する。
+
+### 19.3 サイドバー UI 操作性・イベント競合保護・ムードボード新規作成改善 (`Sidebar.tsx`)
+* **`draggable` 行内の操作ボタン保護**:
+  * 並び替え可能な監視フォルダ行・ムードボード行内のボタン（解除・更新・編集・削除等）をクリックした際、1px のマウス移動で HTML5 Drag が開始し `click` イベントが失われるのを防ぐため、行の `onDragStart` 冒頭で `(e.target as HTMLElement | null)?.closest("button, input, select, a")` を判定してドラッグを抑止し、アクションボタンコンテナおよびツリー展開ボタンへ `draggable={false}` と `onDragStart` 抑止を付与する（ボード行のアクションボタン表示は `isMobileEnvironment()` に応じてタッチ操作可能にする）。
+* **フォルダ追加・解除時の状態同期**:
+  * `handleRemoveFolder` は `confirmDialog` による確認後、状態および `localStorage`（`imv_expanded_folders`, `imv_folder_order`）をクリーンアップし、「すべての写真」表示時も含めて無条件に `refreshTimeline()` を実行する。
+  * `addFolderByPath`（D&D 追加を含む）は `Promise<WatchedFolder | null>` を返し（非 Tauri・エラー時は安全に `null` を返却）、追加成功時は `setSelectedFolderId(added.id)`、`updateFilterState({ subFolderPath: null })`、`setCurrentView("timeline")` で即座に選択状態＆タイムライン表示へ切り替えて管理操作をすぐに行えるようにする。
+* **ムードボードインライン新規作成 UX 改善**:
+  * 「＋」ボタン押下時はデフォルト名（`${t("sidebar.newBoardDefaultName") || "新規ボード"} ${boards.length + 1}`）を初期セットして `newBoardInputRef` で入力欄をフォーカス・全選択・表示領域内へスクロールし、既に作成モード中であれば閉じずに再フォーカスする。
+  * 空欄確定時もデフォルト名で作成を継続し（明示キャンセルは `×` ボタン / `Escape` キーのみ）、二重送信防止フラグ（`isSubmittingBoardRef`）および新規作成・名称編集 `<input>` の `onKeyDown` での `e.stopPropagation()`＋IME 変換中ガードによりグローバルショートカットとの競合を防止する。
 
 

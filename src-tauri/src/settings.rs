@@ -31,10 +31,98 @@ fn default_true() -> bool {
     true
 }
 
+/// 類似画像Web検索エンジンの設定構造体
+///
+/// 変更理由: ユーザーがGoogle LensやYandex、SauceNAO等の検索エンジンを用途に応じて
+/// その場で切り替えたり、カスタム検索エンジンを追加・管理できるようにするため。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../src/types/generated/")]
+pub struct ImageSearchEngineConfig {
+    /// 一意な識別子 (例: "google_lens", "yandex", "custom-17100000")
+    pub id: String,
+    /// 表示名 (例: "Google Lens", "Yandex Images", "SauceNAO")
+    pub name: String,
+    /// Web由来画像 (sourceUrlあり) 用のURL検索テンプレート。
+    /// "{url}" が encodeURIComponent(sourceUrl) に置換される。未対応時は空文字または null。
+    #[serde(default)]
+    pub url_template: Option<String>,
+    /// ローカル画像 (sourceUrlなし) 用の検索画面URL（ブラウザで開いて Ctrl+V で貼り付けるページ）。
+    pub paste_url: String,
+    /// 右クリックメニューの切り替え候補に表示するかどうか
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 組み込みプリセットかどうか（プリセットは削除不可・ON/OFFのみ可能）
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// デフォルトの検索エンジンIDを返す
+pub fn default_search_engine_id() -> String {
+    "google_lens".to_string()
+}
+
+/// 標準プリセット検索エンジン一覧を返す
+///
+/// 変更理由: 写真・汎用資料（Google Lens）、構図・アングル（Yandex, Bing）、
+/// 二次元イラスト（SauceNAO, ascii2d）、デザイン（Pinterest）を初期プリセットとして提供するため。
+pub fn default_image_search_engines() -> Vec<ImageSearchEngineConfig> {
+    vec![
+        ImageSearchEngineConfig {
+            id: "google_lens".to_string(),
+            name: "Google Lens".to_string(),
+            url_template: Some("https://lens.google.com/uploadbyurl?url={url}".to_string()),
+            paste_url: "https://www.google.com/?olud".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        ImageSearchEngineConfig {
+            id: "yandex".to_string(),
+            name: "Yandex Images".to_string(),
+            url_template: Some("https://yandex.com/images/search?rpt=imageview&url={url}".to_string()),
+            paste_url: "https://yandex.com/images/".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        ImageSearchEngineConfig {
+            id: "bing".to_string(),
+            name: "Bing Visual Search".to_string(),
+            url_template: Some("https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{url}".to_string()),
+            paste_url: "https://www.bing.com/visualsearch".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        ImageSearchEngineConfig {
+            id: "saucenao".to_string(),
+            name: "SauceNAO".to_string(),
+            url_template: Some("https://saucenao.com/search.php?url={url}".to_string()),
+            paste_url: "https://saucenao.com/".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        ImageSearchEngineConfig {
+            id: "ascii2d".to_string(),
+            name: "ascii2d (二次元画像検索)".to_string(),
+            url_template: Some("https://ascii2d.net/search/url/{url}".to_string()),
+            paste_url: "https://ascii2d.net/".to_string(),
+            enabled: false,
+            builtin: true,
+        },
+        ImageSearchEngineConfig {
+            id: "pinterest".to_string(),
+            name: "Pinterest".to_string(),
+            url_template: None,
+            paste_url: "https://www.pinterest.com/".to_string(),
+            enabled: false,
+            builtin: true,
+        },
+    ]
+}
+
 /// アプリケーション全体の設定データ構造
 ///
-/// 変更理由: タスクトレイ常駐設定、言語、有効化プラグイン一覧、カスタムメニュー項目を専用の構造体で一元管理し、
-/// ロジックとデータを明確に分離するため。
+/// 変更理由: タスクトレイ常駐設定、言語、有効化プラグイン一覧、カスタムメニュー項目、
+/// および類似画像検索エンジン設定を専用の構造体で一元管理し、ロジックとデータを明確に分離するため。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "../src/types/generated/")]
@@ -54,6 +142,12 @@ pub struct AppSettings {
     /// タイムライン一覧にアーカイブを複数画像スタック（積み重なりカード）として表示するか
     #[serde(default = "default_true")]
     pub show_archive_stacks_in_timeline: bool,
+    /// デフォルトで使用する類似画像検索エンジンのID
+    #[serde(default = "default_search_engine_id")]
+    pub default_search_engine_id: String,
+    /// 類似画像Web検索エンジンの設定リスト
+    #[serde(default = "default_image_search_engines")]
+    pub image_search_engines: Vec<ImageSearchEngineConfig>,
 }
 
 /// デフォルトで有効化される安全なプラグイン一覧
@@ -70,6 +164,7 @@ pub fn default_enabled_plugins() -> Vec<String> {
         "action.copy_image".to_string(),
         "action.copy_path".to_string(),
         "action.edit_tags".to_string(),
+        "action.search_similar_web".to_string(),
         "action.trash_file".to_string(),
     ]
 }
@@ -82,6 +177,8 @@ impl Default for AppSettings {
             enabled_plugins: default_enabled_plugins(),
             custom_context_menu_items: Vec::new(), // 環境非依存の空配列
             show_archive_stacks_in_timeline: true, // デフォルト ON
+            default_search_engine_id: default_search_engine_id(),
+            image_search_engines: default_image_search_engines(),
         }
     }
 }
@@ -117,6 +214,12 @@ pub fn load_settings(data_dir: &Path) -> AppSettings {
                 if !has_archive_pattern {
                     s.enabled_plugins.push("archive.*".to_string());
                 }
+            }
+            if s.image_search_engines.is_empty() {
+                s.image_search_engines = default_image_search_engines();
+            }
+            if s.default_search_engine_id.trim().is_empty() {
+                s.default_search_engine_id = default_search_engine_id();
             }
             return s;
         }
@@ -191,6 +294,8 @@ mod tests {
                 enabled: true,
             }],
             show_archive_stacks_in_timeline: true,
+            default_search_engine_id: "yandex".to_string(),
+            image_search_engines: default_image_search_engines(),
         };
         save_settings(dir_path, &modified).expect("設定の保存に失敗");
 
@@ -199,6 +304,7 @@ mod tests {
         assert_eq!(loaded, modified);
         assert!(!loaded.stay_in_tray);
         assert_eq!(loaded.locale, "en");
+        assert_eq!(loaded.default_search_engine_id, "yandex");
         assert_eq!(loaded.custom_context_menu_items.len(), 1);
         assert_eq!(loaded.custom_context_menu_items[0].name, "Test Action");
     }
@@ -213,6 +319,8 @@ mod tests {
         std::fs::write(&settings_path, r#"{"stay_in_tray": true, "locale": "ja", "enabled_plugins": []}"#).unwrap();
         let loaded = load_settings(dir_path);
         assert!(loaded.enabled_plugins.contains(&"format.*".to_string()));
+        assert_eq!(loaded.default_search_engine_id, "google_lens");
+        assert_eq!(loaded.image_search_engines.len(), 6);
 
         // 2. enabled_plugins が古いアクションのみでフォーマット指定を含まない設定ファイル
         std::fs::write(&settings_path, r#"{"stay_in_tray": true, "locale": "ja", "enabled_plugins": ["action.open_default"]}"#).unwrap();
@@ -229,6 +337,7 @@ mod tests {
     #[test]
     fn export_bindings_settings() {
         CustomContextMenuItem::export().expect("Failed to export CustomContextMenuItem bindings");
+        ImageSearchEngineConfig::export().expect("Failed to export ImageSearchEngineConfig bindings");
         AppSettings::export().expect("Failed to export AppSettings bindings");
     }
 }

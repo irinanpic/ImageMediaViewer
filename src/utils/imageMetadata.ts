@@ -39,11 +39,35 @@ export function formatBytes(bytes: number): string {
 }
 
 /**
+ * カメラRAW拡張子と表示用フォーマット名の対応マップ
+ *
+ * 変更理由: ビルトインプラグイン（format.raw）が対応する主要カメラメーカー9種の
+ * RAW拡張子を識別しやすい表記へ統一し、圧縮方式判定とも単一ソースで共有するため。
+ */
+const RAW_FORMAT_NAMES: Record<string, string> = {
+  arw: "RAW (Sony ARW)",
+  cr2: "RAW (Canon CR2)",
+  cr3: "RAW (Canon CR3)",
+  nef: "RAW (Nikon NEF)",
+  raf: "RAW (Fujifilm RAF)",
+  orf: "RAW (OM / Olympus ORF)",
+  rw2: "RAW (Panasonic RW2)",
+  pef: "RAW (Pentax PEF)",
+  dng: "RAW (Adobe DNG)",
+};
+
+/** カメラRAWフォーマット名判定用セット */
+const RAW_FORMAT_NAME_SET = new Set<string>(Object.values(RAW_FORMAT_NAMES));
+
+/**
  * ファイルパスやフォーマット文字列から正規化されたフォーマット名を算出
+ *
+ * 変更理由: 主要カメラメーカー9種のRAW拡張子（arw, cr2, cr3, nef, raf, orf, rw2, pef, dng）を
+ * 詳細情報パネル向けの可読なフォーマット表示名（"RAW (Sony ARW)" 等）へ正規化するため。
  *
  * @param format DB上のフォーマット値（拡張子）
  * @param filePath ファイルパス
- * @returns フォーマット大文字表記
+ * @return フォーマット表示名（例: "JPEG", "RAW (Sony ARW)" 等）
  */
 export function getImageFormatName(format?: string | null, filePath?: string): string {
   let ext = (format || "").toLowerCase().trim();
@@ -74,6 +98,9 @@ export function getImageFormatName(format?: string | null, filePath?: string): s
     case "avif":
       return "AVIF";
     default:
+      if (ext && Object.prototype.hasOwnProperty.call(RAW_FORMAT_NAMES, ext)) {
+        return RAW_FORMAT_NAMES[ext];
+      }
       return ext ? ext.toUpperCase() : "UNKNOWN";
   }
 }
@@ -84,14 +111,18 @@ export type TranslationFunction = (key: string, params?: Record<string, string |
 /**
  * フォーマットに応じた可逆／非可逆圧縮の種別を取得
  *
- * 変更理由: 多言語対応。英語設定時には英語表記（Lossless, Lossy等）を返し、
- * 日本語設定時には従来の日本語併記（可逆圧縮 (Lossless)等）を返す。
+ * 変更理由: 多言語対応およびカメラRAW 9形式への対応。英語設定時には英語表記（Lossless, Lossy等）、
+ * 日本語設定時には従来の日本語併記を返し、RAWフォーマット群には専用のセンサー記録データ表記を返す。
  *
  * @param formatName 正規化されたフォーマット名
- * @param t 翻訳関数（省略時はデフォルト英語/バイリンガル表記）
- * @returns 圧縮種別テキスト
+ * @param t 翻訳関数（省略時は日本語／バイリンガル表記をフォールバック）
+ * @return 圧縮種別テキスト
  */
 export function getCompressionType(formatName: string, t?: TranslationFunction): string {
+  if (RAW_FORMAT_NAME_SET.has(formatName)) {
+    return t ? t("metadata.compressionRaw") : "カメラRAW (センサー記録データ)";
+  }
+
   switch (formatName) {
     case "JPEG":
       return t ? t("metadata.compressionLossy") : "非可逆圧縮 (Lossy)";
