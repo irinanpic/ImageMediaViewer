@@ -604,6 +604,24 @@ pub struct UpdateBoardItemPayload {
     pub flip_v: Option<bool>,
 }
 
+/// ムードボード等で設定された正規化クロップ領域（0.0〜1.0）
+///
+/// 変更理由: ムードボードで非破壊クリッピングされた画像を類似画像検索やクリップボードコピー時に
+/// オンザフライで切り抜いて送信・貼り付け可能にするため、フロントエンドと共有する型を定義する。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../src/types/generated/")]
+pub struct NormalizedCropRect {
+    /// 正規化 X 座標（左端, 0.0〜1.0）
+    pub x: f64,
+    /// 正規化 Y 座標（上端, 0.0〜1.0）
+    pub y: f64,
+    /// 正規化幅（0.0〜1.0）
+    pub w: f64,
+    /// 正規化高さ（0.0〜1.0）
+    pub h: f64,
+}
+
 /// ムードボード上のテキストメモ（付箋）情報
 ///
 /// 変更理由: ムードボード上で画像だけでなくテキストによるメモ・注釈を自由配置できるようにするため
@@ -783,6 +801,7 @@ mod tests {
         FolderTreeNode::export().expect("Failed to export FolderTreeNode bindings");
         TimelineFilter::export().expect("Failed to export TimelineFilter bindings");
         GetImagesPayload::export().expect("Failed to export GetImagesPayload bindings");
+        NormalizedCropRect::export().expect("Failed to export NormalizedCropRect bindings");
     }
 }
 

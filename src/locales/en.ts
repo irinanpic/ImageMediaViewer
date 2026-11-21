@@ -441,6 +441,8 @@ export const en = {
     migrationCompleted: "Completed migration v{version} (user_version = {version})",
   },
   contextMenu: {
+    selectImage: "Select Image",
+    deselectImage: "Deselect Image",
     bookmarkImage: "Bookmark This Image",
     bookmarkAddedToast: "Saved bookmark \"{title}\"",
     timelineHeader: "Timeline Actions",

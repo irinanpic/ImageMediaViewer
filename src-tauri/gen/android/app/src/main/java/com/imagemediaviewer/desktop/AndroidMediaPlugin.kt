@@ -1,6 +1,9 @@
 package com.imagemediaviewer.desktop
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -35,6 +38,27 @@ class OpenFolderArgs {
 @InvokeArg
 class TrashFileArgs {
   var path: String = ""
+}
+
+/**
+ * copyImage コマンド用引数
+ *
+ * 変更理由: Android クリップボードへの画像 URI コピーに必要なファイルパスを受け取るため。
+ */
+@InvokeArg
+class CopyImageArgs {
+  var path: String = ""
+}
+
+/**
+ * shareImageForSearch コマンド用引数
+ *
+ * 変更理由: 類似画像検索用の共有インテント起動に必要な画像パスおよび対象エンジンIDを受け取るため。
+ */
+@InvokeArg
+class ShareImageForSearchArgs {
+  var path: String = ""
+  var engineId: String? = null
 }
 
 /**
@@ -334,6 +358,149 @@ class AndroidMediaPlugin(private val activity: Activity) : Plugin(activity) {
     } catch (e: Exception) {
       Log.e("AndroidMediaPlugin", "requestAllFilesAccess failed: ${e.message}", e)
       invoke.reject("権限設定画面の起動に失敗しました: ${e.message}")
+    }
+  }
+
+  /**
+   * パス検証および FileProvider 経由の content:// URI 解決を行う共通ヘルパー
+   *
+   * 変更理由: copyImage と shareImageForSearch でファイル存在確認および URI 生成ロジックを共通化（DRY）するため。
+   *
+   * @param path 対象ファイルパス
+   * @param invoke 検証失敗時に reject を行う Tauri Invoke ハンドラ
+   * @return 検証成功時は (File, Uri) のペア、検証失敗時は null（既に invoke.reject 済み）
+   */
+  private fun resolveContentUri(path: String, invoke: Invoke): Pair<File, Uri>? {
+    if (path.isBlank()) {
+      invoke.reject("ファイルパスが空です")
+      return null
+    }
+
+    val file = File(path)
+    if (!file.exists()) {
+      invoke.reject("指定されたファイルが存在しません: $path")
+      return null
+    }
+
+    val contentUri: Uri = FileProvider.getUriForFile(
+      activity,
+      "${activity.packageName}.fileprovider",
+      file
+    )
+    return Pair(file, contentUri)
+  }
+
+  /**
+   * 画像ファイルを FileProvider 経由の content:// URI としてシステムクリップボードへコピーする
+   *
+   * 変更理由: Android 環境において画像を他アプリへ貼り付け可能にするため、
+   * FileProvider が発行する安全な content:// URI を ClipboardManager へセットする。
+   *
+   * @param invoke Tauri Invoke ハンドラ（CopyImageArgs を含む）
+   * @return なし（結果は invoke.resolve / invoke.reject で通知）
+   * @throws SecurityException FileProvider URI 生成やクリップボード操作で権限エラーが発生した場合（catch して reject）
+   */
+  @Command
+  fun copyImage(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(CopyImageArgs::class.java)
+      val (_, contentUri) = resolveContentUri(args.path, invoke) ?: return
+
+      val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+      if (clipboard == null) {
+        invoke.reject("クリップボードサービスを取得できませんでした")
+        return
+      }
+
+      val clip = ClipData.newUri(activity.contentResolver, "Image", contentUri)
+      clipboard.setPrimaryClip(clip)
+      invoke.resolve()
+    } catch (e: Exception) {
+      Log.e("AndroidMediaPlugin", "copyImage failed: ${e.message}", e)
+      invoke.reject("クリップボードへの画像コピーに失敗しました: ${e.message}")
+    }
+  }
+
+  /**
+   * 類似画像検索用に画像ファイルを Google Lens または対応アプリへ共有インテントで送信する
+   *
+   * 変更理由: 直接アップロードによるURL取得ができない場合や未対応エンジン選択時に、
+   * Android の Google Lens アプリまたは OS 標準の共有シートへ FileProvider URI 経由で画像を安全に引き渡すため。
+   * また、`com.google.ar.lens` 単体アプリが未導入の端末環境において Google アプリ内蔵 Lens
+   * （`com.google.android.googlequicksearchbox`）へ段階的にフォールバックし、
+   * 各候補で `resolveActivity` により `ACTION_SEND` + 対象 MIME を受理可能か事前確認した上で起動するため。
+   *
+   * @param invoke Tauri Invoke ハンドラ（ShareImageForSearchArgs を含む）
+   * @return なし（結果は invoke.resolve / invoke.reject で通知）
+   * @throws Exception Activity 起動や FileProvider URI 生成に失敗した場合（catch して reject）
+   */
+  @Command
+  fun shareImageForSearch(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ShareImageForSearchArgs::class.java)
+      val (file, contentUri) = resolveContentUri(args.path, invoke) ?: return
+
+      // 拡張子から MIME タイプを判定（未知の拡張子時は汎用 "image/*" にフォールバック）
+      val extension = file.extension.lowercase()
+      val detectedMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "image/*"
+
+      val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = detectedMime
+        putExtra(Intent.EXTRA_STREAM, contentUri)
+        clipData = ClipData.newRawUri("Image", contentUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+
+      // Google Lens 指定またはエンジン未指定時は単体 Lens -> Google アプリ内蔵 Lens の順で起動を試行
+      val shouldTryGoogleLens = args.engineId.isNullOrBlank() || args.engineId == "google_lens"
+      var targetLaunched = false
+
+      if (shouldTryGoogleLens) {
+        val candidatePackages = listOf(
+          "com.google.ar.lens",
+          "com.google.android.googlequicksearchbox"
+        )
+        for (pkg in candidatePackages) {
+          try {
+            sendIntent.setPackage(pkg)
+            // ACTION_SEND + detectedMime を実際に受理できるアクティビティが存在するか事前確認する
+            if (sendIntent.resolveActivity(activity.packageManager) != null) {
+              activity.startActivity(sendIntent)
+              Log.i("AndroidMediaPlugin", "shareImageForSearch launched package=$pkg")
+              targetLaunched = true
+              break
+            } else {
+              Log.i(
+                "AndroidMediaPlugin",
+                "shareImageForSearch activity unresolved for package=$pkg (mime=$detectedMime)"
+              )
+            }
+          } catch (e: Exception) {
+            Log.w("AndroidMediaPlugin", "shareImageForSearch unavailable or failed for package=$pkg: ${e.message}")
+          } finally {
+            if (!targetLaunched) {
+              // 次候補や OS Chooser フォールバック時にパッケージ制限が残らないよう必ず初期化する
+              sendIntent.setPackage(null)
+            }
+          }
+        }
+      }
+
+      if (!targetLaunched) {
+        sendIntent.setPackage(null)
+        val chooser = Intent.createChooser(sendIntent, "類似画像を検索するアプリを選択").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        activity.startActivity(chooser)
+        Log.i("AndroidMediaPlugin", "shareImageForSearch launched chooser for engine=${args.engineId}")
+      }
+
+      invoke.resolve()
+    } catch (e: Exception) {
+      Log.e("AndroidMediaPlugin", "shareImageForSearch failed: ${e.message}", e)
+      invoke.reject("類似画像検索アプリの起動に失敗しました: ${e.message}")
     }
   }
 }

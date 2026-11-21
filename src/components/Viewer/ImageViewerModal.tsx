@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { usePagedImages } from "../../hooks/usePagedImages";
+import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { backendApi } from "../../lib/ipc";
 import { getOriginalImageUrl, getThumbnailUrl } from "../../lib/thumbUrl";
 import { useTranslation } from "../../locales";
@@ -21,8 +22,16 @@ import { copyImageWithToast } from "../../plugins/actions/registry";
 import { getFileName } from "../../utils/path";
 import { useViewerGestures } from "./useViewerGestures";
 
+/**
+ * 単一画像のフルスクリーン拡大表示・回転・反転・情報表示モーダル
+ *
+ * 変更理由: モバイル環境（isCompact）での狭小幅ツールバーのはみ出し防止および
+ * タッチスワイプとの左右ナビゲーションクリック領域の誤操作防止に対応するため。
+ */
 export const ImageViewerModal: React.FC = () => {
   const { t } = useTranslation();
+  // フック呼び出し順序を不変に保つため、早期 return より前でレスポンシブ判定を取得
+  const { isCompact } = useResponsiveLayout();
   const isViewerOpen = useAppStore((state) => state.isViewerOpen);
   const activeImageId = useAppStore((state) => state.activeImageId);
   const activeImageIndex = useAppStore((state) => state.activeImageIndex);
@@ -325,20 +334,30 @@ export const ImageViewerModal: React.FC = () => {
     <div className="fixed inset-0 z-50 bg-black/95 flex flex-col select-none">
       {/* 上部ツールバー */}
       <div
-        className="flex items-center justify-between px-4 py-3 bg-gradient-to-b from-black/80 to-transparent z-10 text-white"
+        className="flex items-center justify-between gap-2 px-4 py-3 bg-gradient-to-b from-black/80 to-transparent z-10 text-white"
         style={{
           paddingTop: "calc(0.75rem + var(--sat))",
           paddingLeft: "calc(1rem + var(--sal))",
           paddingRight: "calc(1rem + var(--sar))",
         }}
       >
-        <div className="flex items-center gap-2 text-sm text-textSecondary">
-          <span>{activeImageIndex !== null ? `${activeImageIndex + 1} / ${totalImages}` : ""}</span>
+        <div className="flex items-center gap-2 text-sm text-textSecondary min-w-0 flex-1 overflow-hidden">
+          <span className="shrink-0 whitespace-nowrap">
+            {activeImageIndex !== null ? `${activeImageIndex + 1} / ${totalImages}` : ""}
+          </span>
           {/* 変更理由: WindowsのバックスラッシュだけでなくUnix/macOS/Android等のスラッシュ区切りパスにも対応 */}
-          {detail && <span className="text-textPrimary font-medium truncate max-w-xs">{getFileName(detail.filePath)}</span>}
+          {detail && (
+            <span
+              className={`text-textPrimary font-medium truncate min-w-0 ${
+                isCompact ? "" : "max-w-xs"
+              }`}
+            >
+              {getFileName(detail.filePath)}
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className={`flex items-center shrink-0 ${isCompact ? "gap-1" : "gap-3"}`}>
           <button
             onClick={() => rotateClockwise()}
             title={t("viewer.rotateRightTooltip")}
@@ -346,27 +365,31 @@ export const ImageViewerModal: React.FC = () => {
           >
             <RotateCw className="w-5 h-5" />
           </button>
-          <button
-            onClick={() => toggleFlipH()}
-            title={t("viewer.flipHTooltip")}
-            className="p-2 hover:bg-white/10 rounded-full transition text-xs font-bold"
-          >
-            ↔
-          </button>
-          <button
-            onClick={() => toggleFlipV()}
-            title={t("viewer.flipVTooltip")}
-            className="p-2 hover:bg-white/10 rounded-full transition text-xs font-bold"
-          >
-            ↕
-          </button>
-          <button
-            onClick={() => (transform.zoom > 1.05 ? resetTransform() : setZoom(get100PercentZoom()))}
-            title={transform.zoom > 1.05 ? t("viewer.fitScreenTooltip") : t("viewer.originalPixelTooltip")}
-            className="p-2 hover:bg-white/10 rounded-full transition"
-          >
-            {transform.zoom > 1.05 ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
-          </button>
+          {!isCompact && (
+            <>
+              <button
+                onClick={() => toggleFlipH()}
+                title={t("viewer.flipHTooltip")}
+                className="p-2 hover:bg-white/10 rounded-full transition text-xs font-bold"
+              >
+                ↔
+              </button>
+              <button
+                onClick={() => toggleFlipV()}
+                title={t("viewer.flipVTooltip")}
+                className="p-2 hover:bg-white/10 rounded-full transition text-xs font-bold"
+              >
+                ↕
+              </button>
+              <button
+                onClick={() => (transform.zoom > 1.05 ? resetTransform() : setZoom(get100PercentZoom()))}
+                title={transform.zoom > 1.05 ? t("viewer.fitScreenTooltip") : t("viewer.originalPixelTooltip")}
+                className="p-2 hover:bg-white/10 rounded-full transition"
+              >
+                {transform.zoom > 1.05 ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
+              </button>
+            </>
+          )}
           <button
             onClick={() => setShowInfo(!showInfo)}
             title={t("viewer.infoTooltip")}
@@ -437,8 +460,8 @@ export const ImageViewerModal: React.FC = () => {
           />
         )}
 
-        {/* 左端ナビゲーションホバー＆クリック連動領域（拡大表示中はパン操作を妨げないよう非活性化） */}
-        {activeImageIndex !== null && activeImageIndex > 0 && transform.zoom <= 1.05 && (
+        {/* 左端ナビゲーションホバー＆クリック連動領域（拡大表示中およびモバイル時は誤操作防止のため非表示） */}
+        {!isCompact && activeImageIndex !== null && activeImageIndex > 0 && transform.zoom <= 1.05 && (
           <div
             onClick={() => {
               if (transform.zoom <= 1.05) {
@@ -461,8 +484,8 @@ export const ImageViewerModal: React.FC = () => {
           </div>
         )}
 
-        {/* 右端ナビゲーションホバー＆クリック連動領域（拡大表示中はパン操作を妨げないよう非活性化） */}
-        {activeImageIndex !== null && activeImageIndex < totalImages - 1 && transform.zoom <= 1.05 && (
+        {/* 右端ナビゲーションホバー＆クリック連動領域（拡大表示中およびモバイル時は誤操作防止のため非表示） */}
+        {!isCompact && activeImageIndex !== null && activeImageIndex < totalImages - 1 && transform.zoom <= 1.05 && (
           <div
             onClick={() => {
               if (transform.zoom <= 1.05) {
@@ -493,12 +516,12 @@ export const ImageViewerModal: React.FC = () => {
             right: "calc(1rem + var(--sar))",
             bottom: "calc(1rem + var(--sab))",
           }}
-          className="absolute z-20"
+          className="absolute z-20 max-w-[calc(100vw-2rem-var(--sal)-var(--sar))]"
         >
           <ImageDetailPanel
             detail={detail}
             onClose={() => setShowInfo(false)}
-            className="w-80 sm:w-96 max-w-[90vw] max-h-[85vh] overflow-y-auto"
+            className="w-80 sm:w-96 max-w-full max-h-[75dvh] sm:max-h-[85vh] overflow-y-auto"
           />
         </div>
       )}

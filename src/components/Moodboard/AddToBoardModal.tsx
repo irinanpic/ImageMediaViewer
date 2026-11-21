@@ -75,10 +75,16 @@ export const AddToBoardModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
-      <div className="bg-surface border border-border/80 rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150"
+      onClick={closeAddToBoardModal}
+    >
+      <div
+        className="bg-surface border border-border/80 rounded-xl shadow-2xl w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* ヘッダー */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border/50">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border/50 shrink-0">
           <div className="flex items-center gap-2">
             <LayoutGrid className="w-5 h-5 text-accent" />
             <h3 className="font-semibold text-textPrimary text-sm">
@@ -94,7 +100,7 @@ export const AddToBoardModal: React.FC = () => {
         </div>
 
         {/* コンテンツ */}
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto flex-1">
           <p className="text-xs text-textSecondary">
             {t("addToBoardModal.instruction", { count: addToBoardTargetImageIds.length })}
           </p>

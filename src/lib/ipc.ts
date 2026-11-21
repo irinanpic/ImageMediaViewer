@@ -16,6 +16,7 @@ import type {
   BoardNote,
   CreateBoardNotePayload,
   CreateBoardPayload,
+  NormalizedCropRect,
   UpdateBoardItemPayload,
   UpdateBoardNotePayload,
   UpdateBoardPayload,
@@ -42,6 +43,26 @@ export interface ResolveDroppedFilesResult {
   items: BoardItem[];
   unresolvedIndices?: number[];
   unresolved_indices?: number[];
+}
+
+/**
+ * 類似画像検索アップロード処理の結果型
+ *
+ * 変更理由: バックエンド経由の直接画像アップロードで取得した検索結果URL、
+ * 一時HTML自動送信フォームによるブラウザ起動状態、Android ネイティブ共有インテントの起動有無、
+ * および実行方式・診断情報をフロントエンドへ返すため。
+ */
+export interface SimilarSearchUploadResult {
+  /** 直接開くことが可能な検索結果ページのURL（未対応エンジンや失敗時は null） */
+  resultUrl: string | null;
+  /** Android ネイティブ共有インテントが起動済みであるかどうか */
+  sharedNatively: boolean;
+  /** 一時HTML自動送信フォームによりバックエンドから既定ブラウザを起動済みかどうか */
+  openedViaForm?: boolean;
+  /** 実行された検索方式の識別子（"browser_form" | "direct_upload" | "android_share" | "fallback"） */
+  method?: "browser_form" | "direct_upload" | "android_share" | "fallback" | string;
+  /** フォールバック時または失敗時の診断情報 */
+  diagnostic?: string | null;
 }
 
 /**
@@ -349,6 +370,30 @@ export const backendApi = {
     callIpc<void>("open_source_url", { url }),
 
   /**
+   * 類似画像検索用に画像ファイルを最適化して対象検索エンジンへアップロード（またはAndroid共有インテント起動）する
+   *
+   * 変更理由: ローカル画像でも手動での画像貼り付けなしに検索結果ページを直接開き、
+   * 未対応エンジンや通信失敗時は Android ネイティブ共有またはブラウザ貼り付けへ安全にフォールバックさせるため。
+   * また、一時HTML自動送信フォーム生成時のエンジン表示名・ロケール指定、および
+   * ムードボード上の非破壊クリッピング・反転状態に応じたオンザフライ切り抜き検索に対応するため。
+   *
+   * @param params 対象画像ID、検索エンジンID、フォールバック用貼り付けURL、表示名、ロケール、および任意のクロップ・反転変換
+   * @return 検索結果URL・自動送信フォーム起動状態・ネイティブ共有実行状態・診断情報を含む結果オブジェクト
+   * @throws {AppError} バックエンドでの画像読込や変換時にエラーが発生した場合
+   */
+  uploadImageForSimilarSearch: (params: {
+    id: number;
+    engineId: string;
+    pasteUrl?: string;
+    engineName?: string;
+    locale?: string;
+    crop?: NormalizedCropRect | null;
+    flipH?: boolean;
+    flipV?: boolean;
+  }): Promise<SimilarSearchUploadResult> =>
+    callIpc<SimilarSearchUploadResult>("upload_image_for_similar_search", params),
+
+  /**
    * ドロップされたフォルダ名・直下エントリ一覧・プローブ相対パスからPC内のローカルパスを特定し監視フォルダとして追加
    *
    * 変更理由: 同名フォルダの厳密識別およびエクスプローラーで開いているフォルダとの照合精度を
@@ -614,19 +659,42 @@ export const backendApi = {
 
   /**
    * 指定した画像本体（RGBAピクセルデータ）をOSのシステムクリップボードへコピー
-   * @param params 画像ID（数値）または { id, imageId, filePath }
+   *
+   * 変更理由: ムードボード上の非破壊クリッピング・反転状態に応じたオンザフライ切り抜きコピーに対応しつつ、
+   * 未指定時は余分なキーを含めない既存ペイロード形式を維持するため。
+   *
+   * @param params 画像ID（数値）または { id, imageId, filePath, crop, flipH, flipV }
    */
   copyImageToClipboard: (
-    params: number | { id?: number; imageId?: number; filePath?: string }
+    params:
+      | number
+      | {
+          id?: number;
+          imageId?: number;
+          filePath?: string;
+          crop?: NormalizedCropRect | null;
+          flipH?: boolean;
+          flipV?: boolean;
+        }
   ): Promise<void> => {
     if (typeof params === "number") {
       return callIpc<void>("copy_image_to_clipboard", { id: params, imageId: params });
     }
-    return callIpc<void>("copy_image_to_clipboard", {
+    const payload: Record<string, unknown> = {
       id: params.id ?? params.imageId,
       imageId: params.imageId ?? params.id,
       filePath: params.filePath,
-    });
+    };
+    if (params.crop !== undefined) {
+      payload.crop = params.crop;
+    }
+    if (params.flipH !== undefined) {
+      payload.flipH = params.flipH;
+    }
+    if (params.flipV !== undefined) {
+      payload.flipV = params.flipV;
+    }
+    return callIpc<void>("copy_image_to_clipboard", payload);
   },
 
   /**

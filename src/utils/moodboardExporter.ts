@@ -1,5 +1,6 @@
 import { getOriginalImageUrl, getThumbnailUrl } from "../lib/thumbUrl";
 import type { Board, BoardItem, BoardNote } from "../types/board";
+import { getEffectiveItemRect, getRotatedEffectiveBounds } from "./boardCrop";
 
 /**
  * ムードボードを1枚のPNG画像としてエクスポートするためのオプションインターフェース
@@ -104,37 +105,14 @@ export function calculateMoodboardExportLayout(
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
 
-  // 1. 各 BoardItem のクリッピング後有効矩形の4頂点を回転させてAABBを更新
+  // 1. 各 BoardItem のクリッピング後有効矩形をクロップ中心まわりに回転させたAABBで更新
+  // 変更理由: キャンバスUIと同じくクロップ領域中心を回転軸とすることで出力余白・見切れを完全に一致させるため
   for (const item of items) {
-    const w = item.width * item.scale;
-    const h = item.height * item.scale;
-    const cx = item.x + w / 2;
-    const cy = item.y + h / 2;
-
-    const cropX = Number.isFinite(item.cropX) ? item.cropX : 0;
-    const cropY = Number.isFinite(item.cropY) ? item.cropY : 0;
-    const cropW = Number.isFinite(item.cropW) && item.cropW > 0 ? item.cropW : 1;
-    const cropH = Number.isFinite(item.cropH) && item.cropH > 0 ? item.cropH : 1;
-
-    const left = item.x + cropX * w;
-    const right = item.x + (cropX + cropW) * w;
-    const top = item.y + cropY * h;
-    const bottom = item.y + (cropY + cropH) * h;
-
-    const corners = [
-      { x: left, y: top },
-      { x: right, y: top },
-      { x: right, y: bottom },
-      { x: left, y: bottom },
-    ];
-
-    for (const c of corners) {
-      const rotated = rotatePointAroundCenter(c.x, c.y, cx, cy, item.rotation || 0);
-      if (rotated.x < minX) minX = rotated.x;
-      if (rotated.y < minY) minY = rotated.y;
-      if (rotated.x > maxX) maxX = rotated.x;
-      if (rotated.y > maxY) maxY = rotated.y;
-    }
+    const bounds = getRotatedEffectiveBounds(item);
+    if (bounds.minX < minX) minX = bounds.minX;
+    if (bounds.minY < minY) minY = bounds.minY;
+    if (bounds.maxX > maxX) maxX = bounds.maxX;
+    if (bounds.maxY > maxY) maxY = bounds.maxY;
   }
 
   // 2. 各 BoardNote の4頂点を回転させてAABBを更新
@@ -350,9 +328,10 @@ export async function renderMoodboardToPngBytes(
   for (const entry of entries) {
     if (entry.kind === "item") {
       const item = entry.data;
-      const displayW = item.width * item.scale;
-      const displayH = item.height * item.scale;
-      if (displayW <= 0 || displayH <= 0) continue;
+      const eff = getEffectiveItemRect(item);
+      if (eff.fullWidth <= 0 || eff.fullHeight <= 0 || eff.width <= 0 || eff.height <= 0) {
+        continue;
+      }
 
       let img: HTMLImageElement;
       try {
@@ -362,34 +341,29 @@ export async function renderMoodboardToPngBytes(
         continue;
       }
 
-      const cropX = Number.isFinite(item.cropX) ? item.cropX : 0;
-      const cropY = Number.isFinite(item.cropY) ? item.cropY : 0;
-      const cropW = Number.isFinite(item.cropW) && item.cropW > 0 ? item.cropW : 1;
-      const cropH = Number.isFinite(item.cropH) && item.cropH > 0 ? item.cropH : 1;
-
+      // 変更理由: クロップ領域中心（eff.centerX, eff.centerY）を回転軸とし、
+      // 切り抜き後に可視領域そのものをその場で反転するキャンバスUIの見た目と完全一致させるため
       ctx.save();
-      ctx.translate(item.x + displayW / 2, item.y + displayH / 2);
+      ctx.translate(eff.centerX, eff.centerY);
       ctx.rotate(((item.rotation || 0) * Math.PI) / 180);
 
-      // 非破壊クリッピング領域の適用
+      const halfW = eff.width / 2;
+      const halfH = eff.height / 2;
+
+      // 非破壊クリッピング領域の適用（クロップ中心基準のタイト枠）
       ctx.beginPath();
-      ctx.rect(
-        -displayW / 2 + cropX * displayW,
-        -displayH / 2 + cropY * displayH,
-        cropW * displayW,
-        cropH * displayH
-      );
+      ctx.rect(-halfW, -halfH, eff.width, eff.height);
       ctx.clip();
 
-      // 反転と不透明度の適用
+      // 反転（可視領域をその場で反転）と不透明度の適用
       ctx.scale(item.flipH ? -1 : 1, item.flipV ? -1 : 1);
       ctx.globalAlpha = Number.isFinite(item.opacity) ? item.opacity : 1;
 
-      // object-cover 相当の中央トリミング描画
-      const natW = img.naturalWidth || img.width || displayW;
-      const natH = img.naturalHeight || img.height || displayH;
+      // object-cover 相当の中央トリミング描画（フル画像サイズ基準）
+      const natW = img.naturalWidth || img.width || eff.fullWidth;
+      const natH = img.naturalHeight || img.height || eff.fullHeight;
       const imgAspect = natW / Math.max(1, natH);
-      const boxAspect = displayW / Math.max(1, displayH);
+      const boxAspect = eff.fullWidth / Math.max(1, eff.fullHeight);
 
       let sx = 0;
       let sy = 0;
@@ -410,10 +384,10 @@ export async function renderMoodboardToPngBytes(
         sy,
         sw,
         sh,
-        -displayW / 2,
-        -displayH / 2,
-        displayW,
-        displayH
+        -halfW - eff.crop.x * eff.fullWidth,
+        -halfH - eff.crop.y * eff.fullHeight,
+        eff.fullWidth,
+        eff.fullHeight
       );
       ctx.restore();
     } else {

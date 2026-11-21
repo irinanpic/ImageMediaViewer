@@ -46,10 +46,10 @@ export const StatusBar: React.FC = () => {
         paddingRight: "calc(0.75rem + var(--sar))",
       }}
     >
-      <div className="flex items-center gap-3">
+      <div className={`flex items-center ${isCompact ? "gap-2" : "gap-3"} min-w-0 flex-1 overflow-hidden`}>
         <button
           onClick={toggleSidebar}
-          className="p-1 hover:text-textPrimary transition"
+          className="p-1 hover:text-textPrimary transition shrink-0"
           title={isSidebarOpen ? t("statusBar.sidebarClose") : t("statusBar.sidebarOpen")}
         >
           {isSidebarOpen ? (
@@ -59,13 +59,13 @@ export const StatusBar: React.FC = () => {
           )}
         </button>
 
-        <span>{t("statusBar.totalImages", { count: totalImages.toLocaleString() })}</span>
+        <span className="truncate">{t("statusBar.totalImages", { count: totalImages.toLocaleString() })}</span>
 
         {/* 走査中ステータス */}
         {isScanning && (
-          <div className="flex items-center gap-1.5 text-accent animate-pulse">
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            <span>
+          <div className="flex items-center gap-1.5 text-accent animate-pulse min-w-0">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span className="truncate">
               {scanProgress.phase === "walking"
                 ? t("statusBar.scanningWalking")
                 : t("statusBar.scanningProcessed", {
@@ -78,49 +78,57 @@ export const StatusBar: React.FC = () => {
 
         {/* サムネイル生成ステータス */}
         {isGeneratingThumbs ? (
-          <div className="flex items-center gap-1.5 text-emerald-400 font-medium">
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            <span>
-              {t("statusBar.generatingThumbs", {
-                done: doneCount.toLocaleString(),
-                total: totalCount.toLocaleString(),
-                failed:
-                  failedCount > 0
-                    ? t("statusBar.generatingFailedSuffix", { count: failedCount })
-                    : "",
-                percent: Math.round((processedCount / totalCount) * 100),
-              })}
+          <div className="flex items-center gap-1.5 text-emerald-400 font-medium min-w-0">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span className="truncate">
+              {isCompact
+                ? `${Math.round((processedCount / totalCount) * 100)}%`
+                : t("statusBar.generatingThumbs", {
+                    done: doneCount.toLocaleString(),
+                    total: totalCount.toLocaleString(),
+                    failed:
+                      failedCount > 0
+                        ? t("statusBar.generatingFailedSuffix", { count: failedCount })
+                        : "",
+                    percent: Math.round((processedCount / totalCount) * 100),
+                  })}
             </span>
           </div>
         ) : isAllThumbsProcessed && !isScanning ? (
           failedCount > 0 ? (
             <button
               onClick={openLogModal}
-              className="flex items-center gap-1.5 text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-0.5 rounded transition text-[11px]"
+              className="flex items-center gap-1.5 text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-0.5 rounded transition text-[11px] min-w-0 max-w-full"
               title={t("statusBar.thumbsCompletedWithFailedTooltip")}
             >
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>
-                {t("statusBar.thumbsCompletedWithFailed", {
-                  done: doneCount.toLocaleString(),
-                  failed: failedCount,
-                })}
+              <span className="truncate">
+                {isCompact
+                  ? `${doneCount.toLocaleString()} (${failedCount})`
+                  : t("statusBar.thumbsCompletedWithFailed", {
+                      done: doneCount.toLocaleString(),
+                      failed: failedCount,
+                    })}
               </span>
             </button>
           ) : (
-            <div className="flex items-center gap-1 text-emerald-500/80 text-[11px]">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{t("statusBar.thumbsCompletedAll", { done: doneCount.toLocaleString() })}</span>
+            <div className="flex items-center gap-1 text-emerald-500/80 text-[11px] min-w-0">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                {isCompact
+                  ? t("common.done")
+                  : t("statusBar.thumbsCompletedAll", { done: doneCount.toLocaleString() })}
+              </span>
             </div>
           )
         ) : null}
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         {/* ログ・診断確認ボタン */}
         <button
           onClick={openLogModal}
-          className="flex items-center gap-1 py-1 px-2 rounded hover:bg-surfaceLight transition text-textSecondary hover:text-textPrimary text-[11px]"
+          className="flex items-center gap-1 py-1 px-2 rounded hover:bg-surfaceLight transition text-textSecondary hover:text-textPrimary text-[11px] shrink-0"
           title={t("statusBar.logsTooltip")}
         >
           <FileText className="w-3.5 h-3.5" />
@@ -133,7 +141,7 @@ export const StatusBar: React.FC = () => {
         </button>
 
         {isCompact ? (
-          <div className="flex items-center gap-0.5 bg-surfaceLight/60 px-1.5 py-0.5 rounded-md border border-border/40">
+          <div className="flex items-center gap-0.5 bg-surfaceLight/60 px-1.5 py-0.5 rounded-md border border-border/40 shrink-0">
             <button
               onClick={() => setCellSize(Math.max(64, cellSize - 24))}
               className="p-1 hover:text-textPrimary text-textSecondary transition active:scale-90"
@@ -156,7 +164,7 @@ export const StatusBar: React.FC = () => {
 
             {/* サムネイルサイズスライダー（大画面デスクトップ表示時に表示） */}
             <div
-              className="flex items-center gap-1.5 py-0.5 px-2 rounded hover:bg-surfaceLight/50 transition cursor-pointer"
+              className="flex items-center gap-1.5 py-0.5 px-2 rounded hover:bg-surfaceLight/50 transition cursor-pointer shrink-0"
               onWheel={(e) => {
                 e.preventDefault();
                 e.stopPropagation();

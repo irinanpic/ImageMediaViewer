@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Minus, Plus, Tag, Trash2, X } from "lucide-react";
 import { backendApi } from "../../lib/ipc";
+import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { useTranslation } from "../../locales";
 import { useAppStore } from "../../store";
 import type { ImageTagAssignment } from "../../types/filter";
@@ -29,6 +30,7 @@ const TAG_COLOR_PALETTE = [
  */
 export const TagEditModal: React.FC = () => {
   const { t } = useTranslation();
+  const { isCompact } = useResponsiveLayout();
   const isOpen = useAppStore((state) => state.isTagEditModalOpen);
   const targetImageIds = useAppStore((state) => state.tagEditTargetImageIds);
   const closeTagEditModal = useAppStore((state) => state.closeTagEditModal);
@@ -178,7 +180,7 @@ export const TagEditModal: React.FC = () => {
       onClick={closeTagEditModal}
     >
       <div
-        className="bg-surface border border-border rounded-xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[82vh]"
+        className="bg-surface border border-border rounded-xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[85dvh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* ヘッダー */}
@@ -330,7 +332,9 @@ export const TagEditModal: React.FC = () => {
                     type="button"
                     onClick={(e) => handleDeleteTag(e, item)}
                     title={t("tagModal.deleteTagTooltip")}
-                    className="opacity-0 group-hover:opacity-100 p-1 text-textSecondary hover:text-red-400 rounded transition cursor-pointer shrink-0"
+                    className={`${
+                      isCompact ? "opacity-70" : "opacity-0 group-hover:opacity-100"
+                    } p-1 text-textSecondary hover:text-red-400 rounded transition cursor-pointer shrink-0`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

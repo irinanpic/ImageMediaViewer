@@ -1,7 +1,7 @@
 [package]
 name = "image-media-viewer"
 default-run = "image-media-viewer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight cross-platform image catalog viewer"
 authors = ["ImageMediaViewer Team"]
 edition = "2021"
@@ -71,15 +71,18 @@ arboard = "3"
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 libloading = "0.8"
 
-# Windows WebView2 ネイティブ D&D パス解決専用依存関係
-# 選定理由: dragDropEnabled: false 環境下で postMessageWithAdditionalObjects 経由の
-# ICoreWebView2File::Path() からローカル絶対パスを直接取得し、COM メモリ解放 (CoTaskMemFree) を
-# 安全に行うため（Cargo.lock で解決済みの既存バージョンに整合）
+# Windows WebView2 ネイティブ D&D パス解決および既定ブラウザ解決専用依存関係
+# 選定理由:
+# 1) dragDropEnabled: false 環境下で postMessageWithAdditionalObjects 経由の
+#    ICoreWebView2File::Path() からローカル絶対パスを直接取得し、COM メモリ解放 (CoTaskMemFree) を安全に行うため
+# 2) Win32_UI_Shell: .html の関連付けがエディタになっている環境でも AssocQueryStringW("https") で
+#    既定ブラウザを特定し、一時HTML自動POSTフォームを確実に既定ブラウザで起動するため
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]

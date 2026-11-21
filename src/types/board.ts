@@ -1,4 +1,11 @@
 /**
+ * ムードボードのクリッピング・反転変換型を共通ユーティリティから再エクスポート
+ *
+ * 変更理由: ボード幾何計算・IPC・アクション間で同一の変換型契約を共有するため。
+ */
+export type { NormalizedCropRect, ImageTransformParams } from "../utils/boardCrop";
+
+/**
  * ムードボード（グループ）情報
  */
 export interface Board {

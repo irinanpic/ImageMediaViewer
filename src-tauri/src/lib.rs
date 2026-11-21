@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod scanner;
 pub mod server;
 pub mod settings;
+pub mod similar_search;
 pub mod state;
 pub mod android_native;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -80,6 +81,8 @@ pub fn run() {
 
     std::fs::create_dir_all(&app_data_dir).ok();
     std::fs::create_dir_all(&app_cache_dir).ok();
+    #[cfg(not(target_os = "android"))]
+    crate::similar_search::cleanup_expired_search_forms(&app_cache_dir);
 
     // 旧データディレクトリ（com.imagemediaviewer.app）からの自動移行
     if !app_data_dir.join("catalog.db").exists() {
@@ -368,6 +371,7 @@ pub fn run() {
             commands::install_plugin,
             commands::copy_image_to_clipboard,
             commands::copy_png_bytes_to_clipboard,
+            commands::upload_image_for_similar_search,
             commands::save_board_export_png,
             commands::open_board_export_in_app,
             commands::get_subfolder_tree,

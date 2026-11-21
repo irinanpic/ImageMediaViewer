@@ -1,10 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   builtInActionPlugins,
+  copyImageWithToast,
   createCustomActionPlugin,
   createDynamicPluginAction,
   ContextMenuRegistry,
   executeSimilarImageSearch,
+  isLikelyDirectImageUrl,
   isPluginIdEnabled,
   resolveSearchEngines,
 } from "../registry";
@@ -330,37 +332,97 @@ describe("ContextMenuRegistry & Plugins", () => {
     expect(isPluginIdEnabled("archive.zip", ["archive.*", "!archive.zip"])).toBe(false);
   });
 
-  it("action.search_similar_web が sourceUrl の有無に応じて URL テンプレート検索とクリップボード貼り付け検索を自動分岐すること", async () => {
+  it("action.search_similar_web が sourceUrl の有無およびバックエンドアップロード結果に応じて正しく分岐すること", async () => {
+    const callOrder: string[] = [];
     const copySpy = vi
       .spyOn(backendApi, "copyImageToClipboard")
-      .mockResolvedValue(undefined as never);
+      .mockImplementation(async () => {
+        callOrder.push("copyImageToClipboard");
+      });
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockImplementation(async () => {
+        callOrder.push("uploadImageForSimilarSearch");
+        return {
+          resultUrl: "https://lens.google.com/search?p=uploaded123",
+          sharedNatively: false,
+        };
+      });
     const openUrlSpy = vi
       .spyOn(backendApi, "openSourceUrl")
-      .mockResolvedValue(undefined as never);
+      .mockImplementation(async () => {
+        callOrder.push("openSourceUrl");
+      });
 
     try {
       const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
 
-      // 1. sourceUrl が http(s) で存在する場合: クリップボードにコピーしつつ urlTemplate で直接検索を開く
+      // 1. sourceUrl が http(s) で存在する場合: クリップボードにコピーしつつ urlTemplate で直接検索を開き、アップロードは呼ばない
       const webDetail: ImageDetail = {
         ...dummyJpgDetail,
         sourceUrl: "https://example.com/illust/123.jpg",
       };
       await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja");
       expect(copySpy).toHaveBeenCalledWith(1);
+      expect(uploadSpy).not.toHaveBeenCalled();
       expect(openUrlSpy).toHaveBeenCalledWith(
         `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(
           "https://example.com/illust/123.jpg"
         )}`
       );
 
+      callOrder.length = 0;
+      copySpy.mockClear();
+      uploadSpy.mockClear();
       openUrlSpy.mockClear();
 
-      // 2. ローカルファイル（sourceUrl なし）の場合: クリップボードへコピーして pasteUrl を開く
+      // 2. ローカル画像で uploadImageForSimilarSearch が resultUrl を返した場合:
+      //    copyImageToClipboard 呼び出し後にその resultUrl が openSourceUrl で開かれること
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+      expect(copySpy).toHaveBeenCalledWith(1);
+      expect(uploadSpy).toHaveBeenCalledWith({
+        id: 1,
+        engineId: "google_lens",
+        pasteUrl: googleLens.pasteUrl,
+        engineName: googleLens.name,
+        locale: "ja",
+      });
+      expect(openUrlSpy).toHaveBeenCalledWith("https://lens.google.com/search?p=uploaded123");
+      expect(callOrder).toEqual([
+        "copyImageToClipboard",
+        "uploadImageForSimilarSearch",
+        "openSourceUrl",
+      ]);
+
+      openUrlSpy.mockClear();
+      uploadSpy.mockClear();
+
+      // 3. uploadImageForSimilarSearch が { resultUrl: null, sharedNatively: true } を返した場合:
+      //    Android ネイティブ共有インテントが起動済みのため openSourceUrl は呼ばれないこと
+      uploadSpy.mockResolvedValueOnce({ resultUrl: null, sharedNatively: true });
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+      expect(openUrlSpy).not.toHaveBeenCalled();
+
+      openUrlSpy.mockClear();
+      uploadSpy.mockClear();
+
+      // 4. uploadImageForSimilarSearch が { resultUrl: null, sharedNatively: false } を返した場合:
+      //    フォールバックとして pasteUrl が openSourceUrl で開かれること
+      uploadSpy.mockResolvedValueOnce({ resultUrl: null, sharedNatively: false });
       await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
       expect(openUrlSpy).toHaveBeenCalledWith("https://www.google.com/?olud");
 
-      // 3. resolveSearchEngines が有効エンジンとデフォルトエンジンを正しく解決すること
+      openUrlSpy.mockClear();
+      uploadSpy.mockClear();
+
+      // 5. uploadImageForSimilarSearch が例外を投げた場合:
+      //    フォールバックとして pasteUrl が openSourceUrl で開かれること
+      uploadSpy.mockRejectedValueOnce(new Error("network error"));
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+      expect(openUrlSpy).toHaveBeenCalledWith("https://www.google.com/?olud");
+
+      // 6. resolveSearchEngines が有効エンジンとデフォルトエンジンを正しく解決すること
       const resolved = resolveSearchEngines({
         stay_in_tray: true,
         locale: "ja",
@@ -373,7 +435,621 @@ describe("ContextMenuRegistry & Plugins", () => {
       expect(resolved.enabledEngines.length).toBe(4);
     } finally {
       copySpy.mockRestore();
+      uploadSpy.mockRestore();
       openUrlSpy.mockRestore();
+    }
+  });
+
+  it("Android User-Agent（モバイル環境）でも action.copy_image および action.search_similar_web が利用可能で、コピー処理が実行されること", async () => {
+    vi.stubGlobal("navigator", {
+      userAgent:
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    });
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({ resultUrl: null, sharedNatively: true });
+
+    try {
+      const actions = ContextMenuRegistry.getAvailableActions(
+        dummyRecord,
+        {
+          stay_in_tray: false,
+          locale: "ja",
+          enabled_plugins: ["*"],
+          custom_context_menu_items: [],
+        },
+        dummyJpgDetail
+      );
+
+      const ids = actions.map((a) => a.id);
+      expect(ids).toContain("action.copy_image");
+      expect(ids).toContain("action.search_similar_web");
+
+      // Android環境でも copyImageWithToast がスキップされずバックエンドコピーを実行すること
+      await copyImageWithToast({ imageId: 1, filePath: dummyJpgDetail.filePath, rev: 1 });
+      expect(copySpy).toHaveBeenCalledWith({
+        imageId: 1,
+        filePath: dummyJpgDetail.filePath,
+        rev: 1,
+      });
+
+      // Android環境でも executeSimilarImageSearch がバックエンドコピーを最優先実行すること
+      copySpy.mockClear();
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+      expect(copySpy).toHaveBeenCalledWith(1);
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("copyImageWithToast でバックエンドコピー失敗時、ClipboardItem の Promise<Blob> 渡しおよび同期 Blob フォールバックが機能すること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockRejectedValue(new Error("clipboard unavailable"));
+
+    const mockBlob = new Blob(["png-bytes"], { type: "image/png" });
+    const writeSpy = vi.fn().mockResolvedValue(undefined);
+    const createdPayloads: unknown[] = [];
+
+    class MockImage {
+      crossOrigin = "";
+      naturalWidth = 100;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    const mockDocument = {
+      getElementById: () => null,
+      createElement: (tag: string) => {
+        if (tag === "canvas") {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage: vi.fn() }),
+            toBlob: (cb: (b: Blob | null) => void) => cb(mockBlob),
+          };
+        }
+        return {
+          id: "",
+          className: "",
+          textContent: "",
+          style: { opacity: "1" },
+          remove: vi.fn(),
+        };
+      },
+      body: { appendChild: vi.fn() },
+    };
+
+    try {
+      // 1. Promise<Blob> を直接受け入れる環境
+      class PromiseCapableClipboardItem {
+        constructor(data: Record<string, unknown>) {
+          createdPayloads.push(data["image/png"]);
+        }
+      }
+      vi.stubGlobal("document", mockDocument);
+      vi.stubGlobal("Image", MockImage);
+      vi.stubGlobal("ClipboardItem", PromiseCapableClipboardItem);
+      vi.stubGlobal("navigator", {
+        userAgent: "Linux x86_64",
+        clipboard: { write: writeSpy },
+      });
+
+      await copyImageWithToast({ imageId: 1, rev: 1 });
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(typeof (createdPayloads[0] as Promise<unknown>).then).toBe("function");
+
+      // 2. ClipboardItem が Promise<Blob> 未対応で同期 Blob のみ受け入れる環境
+      createdPayloads.length = 0;
+      writeSpy.mockClear();
+      class SyncOnlyClipboardItem {
+        constructor(data: Record<string, unknown>) {
+          const val = data["image/png"] as { then?: unknown };
+          if (val && typeof val.then === "function") {
+            throw new TypeError("Promise is not supported in ClipboardItem");
+          }
+          createdPayloads.push(val);
+        }
+      }
+      vi.stubGlobal("ClipboardItem", SyncOnlyClipboardItem);
+
+      await copyImageWithToast({ imageId: 1, rev: 1 });
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(createdPayloads[0]).toBe(mockBlob);
+    } finally {
+      copySpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("isLikelyDirectImageUrl が公開画像直リンク・既知CDN・記事ページURL・Hotlink制限ドメイン・非HTTPスキームを正しく判定すること", () => {
+    // 公開されている直接取得可能な画像URLは true
+    expect(isLikelyDirectImageUrl("https://example.com/illust/123.jpg")).toBe(true);
+    expect(isLikelyDirectImageUrl("https://cdn.example.com/assets/photo.PNG?w=800")).toBe(true);
+    expect(isLikelyDirectImageUrl("http://example.com/img/sample.webp")).toBe(true);
+    expect(isLikelyDirectImageUrl("https://example.com/anim/loop.gif")).toBe(true);
+    expect(isLikelyDirectImageUrl("https://example.com/photo.avif")).toBe(true);
+    expect(isLikelyDirectImageUrl("https://example.com/photo.jfif")).toBe(true);
+
+    // 既知の画像CDN（pbs.twimg.com/media/...?format=...）は拡張子なしでも true
+    expect(
+      isLikelyDirectImageUrl("https://pbs.twimg.com/media/F1xYzAb?format=jpg&name=orig")
+    ).toBe(true);
+    expect(
+      isLikelyDirectImageUrl("https://pbs.twimg.com/media/F1xYzAb?format=webp&name=large")
+    ).toBe(true);
+    expect(
+      isLikelyDirectImageUrl("https://pbs.twimg.com/media/F1xYzAb?format=mp4")
+    ).toBe(false);
+
+    // Web記事ページURLは画像直リンクではないため false
+    expect(isLikelyDirectImageUrl("https://www.pixiv.net/artworks/12345")).toBe(false);
+    expect(isLikelyDirectImageUrl("https://x.com/user/status/12345")).toBe(false);
+    expect(isLikelyDirectImageUrl("https://www.pinterest.com/pin/123")).toBe(false);
+
+    // Hotlink制限ドメインおよびローカルホストは直接取得不可のため false
+    expect(
+      isLikelyDirectImageUrl("https://i.pximg.net/img-original/img/2024/01/01/00/00/00/123_p0.jpg")
+    ).toBe(false);
+    expect(isLikelyDirectImageUrl("https://pximg.net/sample.png")).toBe(false);
+    expect(isLikelyDirectImageUrl("http://localhost:3000/image.jpg")).toBe(false);
+    expect(isLikelyDirectImageUrl("http://127.0.0.1:8080/image.png")).toBe(false);
+    expect(isLikelyDirectImageUrl("http://[::1]:8080/image.webp")).toBe(false);
+    expect(isLikelyDirectImageUrl("http://0.0.0.0:8080/image.jpg")).toBe(false);
+
+    // 非 HTTP(S) スキームや不正URLは false
+    expect(isLikelyDirectImageUrl("file:///C:/test/image.jpg")).toBe(false);
+    expect(isLikelyDirectImageUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(false);
+    expect(isLikelyDirectImageUrl("ftp://example.com/image.jpg")).toBe(false);
+    expect(isLikelyDirectImageUrl("not-a-valid-url")).toBe(false);
+    expect(isLikelyDirectImageUrl("   ")).toBe(false);
+  });
+
+  it("記事ページURLをsourceUrlに持つ画像がurlTemplateではなくuploadImageForSimilarSearchへルーティングされること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: "https://saucenao.com/search.php?id=999",
+        sharedNatively: false,
+        openedViaForm: false,
+        method: "direct_upload",
+        diagnostic: null,
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      const pixivPageDetail: ImageDetail = {
+        ...dummyJpgDetail,
+        sourceUrl: "https://www.pixiv.net/artworks/12345",
+      };
+
+      await executeSimilarImageSearch(1, 1, pixivPageDetail, googleLens, "ja");
+
+      // urlTemplate へ記事ページURLをそのまま渡さず、バックエンド自動アップロードへ流すこと
+      expect(uploadSpy).toHaveBeenCalledWith({
+        id: 1,
+        engineId: "google_lens",
+        pasteUrl: googleLens.pasteUrl,
+        engineName: googleLens.name,
+        locale: "ja",
+      });
+      expect(openUrlSpy).toHaveBeenCalledTimes(1);
+      expect(openUrlSpy).toHaveBeenCalledWith("https://saucenao.com/search.php?id=999");
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+    }
+  });
+
+  it("openedViaFormがtrueの返却時にopenSourceUrlを呼ばず正常完了すること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: null,
+        sharedNatively: false,
+        openedViaForm: true,
+        method: "browser_form",
+        diagnostic: null,
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, googleLens, "ja");
+
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+      expect(openUrlSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("類似画像検索のIPC例外発生時にconsole.error、フォールバック・コピー失敗時にconsole.warnが出力されること", async () => {
+    const copyError = new Error("clipboard busy");
+    const uploadError = new Error("ipc timeout");
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockRejectedValue(copyError);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockRejectedValueOnce(uploadError)
+      .mockResolvedValueOnce({
+        resultUrl: null,
+        sharedNatively: false,
+        openedViaForm: false,
+        method: "fallback",
+        diagnostic: "server returned 403",
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const bing = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "bing")!;
+
+      // 1回目: copyImageToClipboard 失敗 (warn) + uploadImageForSimilarSearch 例外 (error) + pasteUrl フォールバック (warn)
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, bing, "en");
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[SimilarSearch] uploadImageForSimilarSearch failed:",
+        {
+          engineId: "bing",
+          error: uploadError,
+        }
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[SimilarSearch] copyImageToClipboard failed, trying browser canvas fallback:",
+        copyError
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[SimilarSearch] Falling back to pasteUrl:",
+        {
+          engineId: "bing",
+          method: undefined,
+          diagnostic: undefined,
+        }
+      );
+      expect(openUrlSpy).toHaveBeenCalledWith(bing.pasteUrl);
+
+      warnSpy.mockClear();
+      openUrlSpy.mockClear();
+
+      // 2回目: バックエンドが fallback と diagnostic を返却した場合に診断情報が warn に含まれること
+      copySpy.mockResolvedValueOnce(undefined as never);
+      await executeSimilarImageSearch(1, 1, dummyJpgDetail, bing, "ja");
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        "[SimilarSearch] Falling back to pasteUrl:",
+        {
+          engineId: "bing",
+          method: "fallback",
+          diagnostic: "server returned 403",
+        }
+      );
+      expect(openUrlSpy).toHaveBeenCalledWith(bing.pasteUrl);
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("クロップ済み画像で公開直リンク sourceUrl が存在する場合、urlTemplate をバイパスして copyImageToClipboard と uploadImageForSimilarSearch に変換パラメータが渡されること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: "https://lens.google.com/search?p=cropped123",
+        sharedNatively: false,
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      const webDetail: ImageDetail = {
+        ...dummyJpgDetail,
+        sourceUrl: "https://example.com/illust/123.jpg",
+      };
+      const crop = { x: 0.1, y: 0.2, w: 0.5, h: 0.4 };
+
+      await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja", {
+        crop,
+        flipH: true,
+        flipV: false,
+      });
+
+      expect(copySpy).toHaveBeenCalledWith({
+        id: 1,
+        crop,
+        flipH: true,
+        flipV: false,
+      });
+      expect(uploadSpy).toHaveBeenCalledWith({
+        id: 1,
+        engineId: "google_lens",
+        pasteUrl: googleLens.pasteUrl,
+        engineName: googleLens.name,
+        locale: "ja",
+        crop,
+        flipH: true,
+        flipV: false,
+      });
+      // urlTemplate (uploadbyurl) は呼ばれず、アップロード結果URLのみ開かれること
+      expect(openUrlSpy).toHaveBeenCalledTimes(1);
+      expect(openUrlSpy).toHaveBeenCalledWith("https://lens.google.com/search?p=cropped123");
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+    }
+  });
+
+  it("反転のみ（クロップなし）の場合も公開直リンク sourceUrl の urlTemplate をバイパスしてオンザフライアップロードへ進むこと", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: null,
+        sharedNatively: false,
+        openedViaForm: true,
+        method: "browser_form",
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      const webDetail: ImageDetail = {
+        ...dummyJpgDetail,
+        sourceUrl: "https://example.com/illust/flipped.png",
+      };
+
+      await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja", {
+        crop: { x: 0, y: 0, w: 1, h: 1 },
+        flipH: true,
+        flipV: false,
+      });
+
+      expect(copySpy).toHaveBeenCalledWith({
+        id: 1,
+        crop: undefined,
+        flipH: true,
+        flipV: false,
+      });
+      expect(uploadSpy).toHaveBeenCalledWith({
+        id: 1,
+        engineId: "google_lens",
+        pasteUrl: googleLens.pasteUrl,
+        engineName: googleLens.name,
+        locale: "ja",
+        crop: undefined,
+        flipH: true,
+        flipV: false,
+      });
+      expect(openUrlSpy).not.toHaveBeenCalled();
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+    }
+  });
+
+  it("copyImageWithToast がクロップ＋反転付き呼び出しおよびブラウザ Canvas フォールバック描画を正しく処理すること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+
+    const mockBlob = new Blob(["png-cropped"], { type: "image/png" });
+    const writeSpy = vi.fn().mockResolvedValue(undefined);
+    const saveSpy = vi.fn();
+    const translateSpy = vi.fn();
+    const scaleSpy = vi.fn();
+    const drawImageSpy = vi.fn();
+    const restoreSpy = vi.fn();
+    const canvasRef = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        save: saveSpy,
+        translate: translateSpy,
+        scale: scaleSpy,
+        drawImage: drawImageSpy,
+        restore: restoreSpy,
+      }),
+      toBlob: (cb: (b: Blob | null) => void) => cb(mockBlob),
+    };
+
+    class MockImage {
+      crossOrigin = "";
+      naturalWidth = 200;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    const mockDocument = {
+      getElementById: () => null,
+      createElement: (tag: string) => {
+        if (tag === "canvas") {
+          return canvasRef;
+        }
+        return {
+          id: "",
+          className: "",
+          textContent: "",
+          style: { opacity: "1" },
+          remove: vi.fn(),
+        };
+      },
+      body: { appendChild: vi.fn() },
+    };
+
+    class MockClipboardItem {
+      data: Record<string, unknown>;
+      constructor(data: Record<string, unknown>) {
+        this.data = data;
+      }
+    }
+
+    try {
+      const crop = { x: 0.1, y: 0.2, w: 0.5, h: 0.4 };
+
+      // 1. バックエンド成功時は変換パラメータ付きで copyImageToClipboard が呼ばれること
+      await copyImageWithToast({
+        imageId: 1,
+        filePath: dummyJpgDetail.filePath,
+        rev: 1,
+        crop,
+        flipH: true,
+        flipV: true,
+      });
+      expect(copySpy).toHaveBeenCalledWith({
+        imageId: 1,
+        filePath: dummyJpgDetail.filePath,
+        crop,
+        flipH: true,
+        flipV: true,
+      });
+
+      // 2. バックエンド失敗時のブラウザ Canvas フォールバックでクロップ＋水平反転描画が行われること
+      copySpy.mockRejectedValueOnce(new Error("native clipboard error"));
+      vi.stubGlobal("document", mockDocument);
+      vi.stubGlobal("Image", MockImage);
+      vi.stubGlobal("ClipboardItem", MockClipboardItem);
+      vi.stubGlobal("navigator", {
+        userAgent: "Linux x86_64",
+        clipboard: { write: writeSpy },
+      });
+
+      await copyImageWithToast({
+        imageId: 1,
+        rev: 1,
+        crop,
+        flipH: true,
+        flipV: false,
+      });
+
+      // 200x100 の画像に対して (0.1, 0.2, 0.5, 0.4) -> sx=20, sy=20, sw=100, sh=40
+      expect(canvasRef.width).toBe(100);
+      expect(canvasRef.height).toBe(40);
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(translateSpy).toHaveBeenCalledWith(100, 0);
+      expect(scaleSpy).toHaveBeenCalledWith(-1, 1);
+      expect(drawImageSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        20,
+        20,
+        100,
+        40,
+        0,
+        0,
+        100,
+        40
+      );
+      expect(restoreSpy).toHaveBeenCalledTimes(1);
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      copySpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("組み込みアクション action.copy_image および action.search_similar_web が ActionContext.transform を引き継ぐこと", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: null,
+        sharedNatively: false,
+        openedViaForm: true,
+      });
+
+    try {
+      const crop = { x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+      const transform = { crop, flipH: false, flipV: true };
+      const copyAction = builtInActionPlugins.find((p) => p.id === "action.copy_image")!;
+      const searchAction = builtInActionPlugins.find((p) => p.id === "action.search_similar_web")!;
+
+      await copyAction.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+        transform,
+      });
+      expect(copySpy).toHaveBeenCalledWith({
+        imageId: 1,
+        filePath: dummyJpgDetail.filePath,
+        crop,
+        flipH: false,
+        flipV: true,
+      });
+
+      copySpy.mockClear();
+      await searchAction.execute({
+        record: dummyRecord,
+        detail: { ...dummyJpgDetail, sourceUrl: "https://example.com/origin.png" },
+        transform,
+      });
+      expect(copySpy).toHaveBeenCalledWith({
+        id: 1,
+        crop,
+        flipH: false,
+        flipV: true,
+      });
+      expect(uploadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 1,
+          crop,
+          flipH: false,
+          flipV: true,
+        })
+      );
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
     }
   });
 });

@@ -4,7 +4,7 @@ import type { ScanProgress } from "../types/generated/ScanProgress";
 import type { ThumbProgress } from "../types/generated/ThumbProgress";
 import type { TimelineSort } from "../types/generated/TimelineSort";
 import type { WatchedFolder } from "../types/generated/WatchedFolder";
-import type { Board } from "../types/board";
+import type { Board, NormalizedCropRect } from "../types/board";
 import type { Bookmark } from "../types/bookmark";
 import type { ImageRecord } from "../types/generated/ImageRecord";
 import type { AppSettings } from "../types/settings";
@@ -37,16 +37,42 @@ const DEFAULT_TRANSFORM: ViewerTransformState = {
   panY: 0,
 };
 
+/**
+ * ムードボード上の配置アイテムに対するコンテキストメニュー連携コンテキスト
+ *
+ * 変更理由: 右クリックメニューからボード固有の配置操作（クリッピング編集・リセット含む）および
+ * 現在のクロップ・反転状態に応じたコピー・類似画像検索を実行可能にするため。
+ */
 export interface BoardItemContextMenuProps {
+  /** ボードアイテムID */
   boardItemId: number;
+  /** 位置・編集ロック状態 */
   isLocked: boolean;
+  /** 適用中の正規化クロップ矩形（未設定・全体時は null または undefined） */
+  crop?: NormalizedCropRect | null;
+  /** 水平反転状態 */
+  flipH?: boolean;
+  /** 垂直反転状態 */
+  flipV?: boolean;
+  /** 単一画像ビューア起動コールバック */
   onViewImage?: () => void;
+  /** 最前面へ移動コールバック */
   onBringToFront: () => void;
+  /** 最背面へ移動コールバック */
   onSendToBack: () => void;
+  /** 左右反転トグルコールバック */
   onToggleFlipH: () => void;
+  /** 上下反転トグルコールバック */
   onToggleFlipV: () => void;
+  /** 位置ロック切替コールバック */
   onToggleLock: () => void;
+  /** ボードから除外コールバック */
   onRemoveFromBoard: () => void;
+  /** クリッピング編集開始コールバック */
+  onStartCrop?: () => void;
+  /** クリッピングリセットコールバック */
+  onResetCrop?: () => void;
+  /** 画像の元WebページURL（取得済みの場合） */
   sourceUrl?: string | null;
 }
 

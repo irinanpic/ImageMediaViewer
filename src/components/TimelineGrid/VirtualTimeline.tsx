@@ -18,6 +18,7 @@ import {
 import { TimelineScrubber } from "./TimelineScrubber";
 import { backendApi } from "../../lib/ipc";
 import { isMobileEnvironment } from "../../lib/thumbUrl";
+import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { copyImageWithToast } from "../../plugins/actions/registry";
 import { isTimelineFilterActive } from "../../types/filter";
 import { useTranslation } from "../../locales";
@@ -30,6 +31,7 @@ import { useTranslation } from "../../locales";
  */
 export const VirtualTimeline: React.FC = () => {
   const { t } = useTranslation();
+  const { isCompact } = useResponsiveLayout();
   const containerRef = useRef<HTMLDivElement>(null);
   const { rows, columns } = useTimelineLayout(containerRef);
   const isScrollingFast = useScrollVelocity(containerRef);
@@ -630,20 +632,26 @@ export const VirtualTimeline: React.FC = () => {
     <div className="flex-1 relative h-full overflow-hidden flex flex-col">
       {/* 画面上部の複数選択アクションバー（選択中のみ表示） */}
       {selectedImageIds.length > 0 && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2.5 bg-surface/95 backdrop-blur-md px-4 py-2 rounded-xl border border-accent/60 shadow-2xl animate-in fade-in slide-in-from-top-3">
-          <div className="flex items-center gap-2">
-            <CheckSquare className="w-4 h-4 text-accent" />
+        <div
+          className={`absolute top-3 left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100vw-1rem)] flex items-center bg-surface/95 backdrop-blur-md rounded-xl border border-accent/60 shadow-2xl animate-in fade-in slide-in-from-top-3 ${
+            isCompact ? "flex-wrap justify-center gap-1.5 px-2.5 py-1.5" : "gap-2.5 px-4 py-2"
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <CheckSquare className="w-4 h-4 text-accent shrink-0" />
             <span className="font-semibold text-xs text-textPrimary whitespace-nowrap">
               {selectedImageIds.length} 枚選択中
             </span>
           </div>
 
-          <div className="h-4 w-px bg-border/50" />
+          {!isCompact && <div className="h-4 w-px bg-border/50" />}
 
           {/* タグ一括追加・編集ボタン */}
           <button
             onClick={() => openTagEditModal(selectedImageIds)}
-            className="flex items-center gap-1.5 bg-surfaceLight hover:bg-accent/20 text-textPrimary hover:text-accent border border-border px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer active:scale-95 whitespace-nowrap"
+            className={`flex items-center gap-1.5 bg-surfaceLight hover:bg-accent/20 text-textPrimary hover:text-accent border border-border rounded-lg text-xs font-medium transition cursor-pointer active:scale-95 whitespace-nowrap ${
+              isCompact ? "px-2 py-1" : "px-3 py-1.5"
+            }`}
             title={t("timeline.batchEditTagsTooltip")}
           >
             <Tag className="w-3.5 h-3.5 text-accent" />
@@ -653,19 +661,23 @@ export const VirtualTimeline: React.FC = () => {
           {/* ムードボード登録ボタン */}
           <button
             onClick={() => openAddToBoardModal(selectedImageIds)}
-            className="flex items-center gap-1.5 bg-accent hover:bg-accent/90 text-white px-3.5 py-1.5 rounded-lg text-xs font-medium shadow-md shadow-accent/25 transition cursor-pointer active:scale-95 whitespace-nowrap"
+            className={`flex items-center gap-1.5 bg-accent hover:bg-accent/90 text-white rounded-lg text-xs font-medium shadow-md shadow-accent/25 transition cursor-pointer active:scale-95 whitespace-nowrap ${
+              isCompact ? "px-2.5 py-1" : "px-3.5 py-1.5"
+            }`}
             title="選択したすべての画像をムードボードに一括登録"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             ムードボードに登録
           </button>
 
-          <div className="h-4 w-px bg-border/50" />
+          {!isCompact && <div className="h-4 w-px bg-border/50" />}
 
           {/* 選択解除ボタン */}
           <button
             onClick={clearSelectedImageIds}
-            className="flex items-center gap-1 text-xs text-textSecondary hover:text-textPrimary px-2 py-1 rounded hover:bg-surfaceLight/50 transition cursor-pointer whitespace-nowrap"
+            className={`flex items-center gap-1 text-xs text-textSecondary hover:text-textPrimary rounded hover:bg-surfaceLight/50 transition cursor-pointer whitespace-nowrap ${
+              isCompact ? "px-1.5 py-1" : "px-2 py-1"
+            }`}
             title="選択を解除 (Esc)"
           >
             <X className="w-3.5 h-3.5" />

@@ -8,11 +8,18 @@ import {
   type ImageSearchEngineConfig,
 } from "../../types/settings";
 import type { PluginActionDefinition } from "../../types/generated/PluginActionDefinition";
-import { backendApi } from "../../lib/ipc";
+import { backendApi, type SimilarSearchUploadResult } from "../../lib/ipc";
 import { getOriginalImageUrl, getThumbnailUrl, isMobileEnvironment } from "../../lib/thumbUrl";
 import { selectLocalizedText } from "../../locales";
 import { useAppStore } from "../../store";
 import { confirmDialog } from "../../utils/dialog";
+import {
+  hasEffectiveImageTransform,
+  isCropActive,
+  normalizeCropRect,
+  type ImageTransformParams,
+  type NormalizedCropRect,
+} from "../../utils/boardCrop";
 
 /**
  * 指定されたプラグインIDまたはアクションIDが有効化パターンリストに合致するか判定する
@@ -73,14 +80,20 @@ export function showCopyToast(message: string, durationMs = 2000): void {
 /**
  * ブラウザ標準の Canvas + navigator.clipboard.write を用いて画像をクリップボードにコピーするフォールバック処理
  *
- * 変更理由: モバイル環境やバックエンドの arboard コピーが失敗した環境でもクリップボードへ画像をコピー可能にするため。
+ * 変更理由: バックエンドコピーが失敗した環境でもクリップボードへ画像をコピー可能にするため。
+ * 画像読み込みと PNG エンコードの非同期処理中に User Activation（ユーザー操作権限）が消失するのを防ぐため、
+ * ClipboardItem へ Promise<Blob> を直接渡す方式を優先し、未対応環境・テストモック向けには同期 Blob へフォールバックする。
+ * また、ムードボード上のクロップ・反転状態が指定された場合は可視領域の切り抜きと反転を適用してエンコードする。
  *
  * @param recordId 画像ID
  * @param recordRev リビジョン
+ * @param transform 任意のクロップ・反転パラメータ
+ * @return コピーに成功した場合は true、失敗または非対応環境の場合は false
  */
 async function copyImageViaBrowserCanvasFallback(
   recordId: number,
-  recordRev: number
+  recordRev: number,
+  transform?: ImageTransformParams
 ): Promise<boolean> {
   if (
     typeof document === "undefined" ||
@@ -93,6 +106,11 @@ async function copyImageViaBrowserCanvasFallback(
     return false;
   }
 
+  const effectiveCrop =
+    transform?.crop && isCropActive(transform.crop) ? transform.crop : undefined;
+  const flipH = Boolean(transform?.flipH);
+  const flipV = Boolean(transform?.flipV);
+
   const loadImg = (url: string): Promise<HTMLImageElement> =>
     new Promise((resolve, reject) => {
       const img = new Image();
@@ -102,34 +120,85 @@ async function copyImageViaBrowserCanvasFallback(
       img.src = url;
     });
 
-  let img: HTMLImageElement;
-  try {
-    img = await loadImg(getOriginalImageUrl(recordId, recordRev));
-  } catch {
+  const createPngBlobPromise = async (): Promise<Blob> => {
+    let img: HTMLImageElement;
     try {
+      img = await loadImg(getOriginalImageUrl(recordId, recordRev));
+    } catch {
       img = await loadImg(getThumbnailUrl(recordId, recordRev));
+    }
+
+    const natW = img.naturalWidth || img.width || 512;
+    const natH = img.naturalHeight || img.height || 512;
+    const canvas = document.createElement("canvas");
+    const norm = effectiveCrop
+      ? normalizeCropRect({
+          cropX: effectiveCrop.x,
+          cropY: effectiveCrop.y,
+          cropW: effectiveCrop.w,
+          cropH: effectiveCrop.h,
+        })
+      : undefined;
+    const sx = norm
+      ? Math.min(Math.max(0, Math.round(norm.x * natW)), Math.max(0, natW - 1))
+      : 0;
+    const sy = norm
+      ? Math.min(Math.max(0, Math.round(norm.y * natH)), Math.max(0, natH - 1))
+      : 0;
+    const sw = norm
+      ? Math.min(Math.max(1, Math.round(norm.w * natW)), Math.max(1, natW - sx))
+      : natW;
+    const sh = norm
+      ? Math.min(Math.max(1, Math.round(norm.h * natH)), Math.max(1, natH - sy))
+      : natH;
+
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas 2D context is unavailable");
+    }
+
+    if (!norm && !flipH && !flipV) {
+      ctx.drawImage(img, 0, 0);
+    } else {
+      if (flipH || flipV) {
+        ctx.save();
+        ctx.translate(flipH ? canvas.width : 0, flipV ? canvas.height : 0);
+        ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+      }
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+      if (flipH || flipV) {
+        ctx.restore();
+      }
+    }
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/png")
+    );
+    if (!blob) {
+      throw new Error("Failed to encode canvas image as PNG Blob");
+    }
+    return blob;
+  };
+
+  const blobPromise = createPngBlobPromise();
+  // Promise 未対応フォールバック分岐や同期エラー時に未処理 Rejection となるのを抑止する
+  blobPromise.catch(() => {});
+
+  try {
+    // 非同期完了待ちによる User Activation 消失を防ぐため、ClipboardItem へ Promise<Blob> を直接渡す
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+    return true;
+  } catch {
+    // ClipboardItem が Promise<Blob> 未対応の環境やテストモック向け同期 Blob フォールバック
+    try {
+      const blob = await blobPromise;
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      return true;
     } catch {
       return false;
     }
-  }
-
-  const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth || img.width || 512;
-  canvas.height = img.naturalHeight || img.height || 512;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return false;
-  ctx.drawImage(img, 0, 0);
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), "image/png")
-  );
-  if (!blob) return false;
-
-  try {
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -162,33 +231,190 @@ export function resolveSearchEngines(appSettings?: AppSettings | null): {
 }
 
 /**
+ * 検索エンジンから直接フェッチ可能な画像直リンクの拡張子リスト（小文字・ドット付き）
+ *
+ * 変更理由: 記事ページURL（Pixiv作品ページ・Xポスト等）を直接画像URLと誤認せず、
+ * 拡張子ベースで純粋な公開画像直リンクを識別するデータ定義をロジックから分離するため。
+ */
+const DIRECT_IMAGE_EXTENSIONS: readonly string[] = [
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".bmp",
+  ".avif",
+  ".jfif",
+];
+
+/**
+ * 外部検索エンジンが直接取得できないホスト名一覧（ローカルアドレスおよび Hotlink 制限ドメイン）
+ *
+ * 変更理由: 外部クローラが到達できないローカルホストや Referer 必須で拒否されるドメインを除外し、
+ * ローカル実体画像の自動アップロードルートへ安全に流すため。
+ */
+const NON_FETCHABLE_IMAGE_HOSTS: readonly string[] = [
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "0.0.0.0",
+  "pximg.net",
+];
+
+/**
+ * クエリパラメータ等で画像形式を識別する既知の画像CDNパターン定義
+ */
+interface KnownImageCdnPattern {
+  /** 対象ホスト名（サブドメインを含むサフィックス一致） */
+  hostSuffix: string;
+  /** 対象パスの先頭プレフィックス */
+  pathPrefix: string;
+  /** 画像フォーマットを指定するクエリパラメータ名 */
+  formatQueryKey: string;
+  /** 画像として扱うフォーマット値一覧（小文字・ドットなし） */
+  allowedFormats: readonly string[];
+}
+
+/**
+ * 拡張子を持たないパスでも画像直リンクとして扱える既知CDNパターンテーブル
+ */
+const KNOWN_IMAGE_CDN_PATTERNS: readonly KnownImageCdnPattern[] = [
+  {
+    hostSuffix: "pbs.twimg.com",
+    pathPrefix: "/media/",
+    formatQueryKey: "format",
+    allowedFormats: ["jpg", "jpeg", "png", "webp", "gif"],
+  },
+];
+
+/**
+ * 指定されたURLが検索エンジンから直接取得可能な画像直リンクであるか判定する
+ *
+ * 変更理由: WebページURL（Pixiv作品ページ、Xポスト、Pinterestピン等）や Hotlink 制限ドメイン
+ * （i.pximg.net 等）・ローカルアドレスを `urlTemplate` へ渡すと検索エンジン側で画像取得に失敗するため、
+ * 公開画像直リンクのみを `urlTemplate` ルートへ通し、それ以外はローカル実体画像の自動アップロードルートへ誘導するため。
+ *
+ * @param rawUrl 判定対象のソースURL文字列
+ * @return 検索エンジンが直接取得可能な画像URLとみなせる場合は true、それ以外は false
+ */
+export function isLikelyDirectImageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  // IPv6 ホストは URL.hostname で "[::1]" 形式になるため角括弧を外して正規化する
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!normalizedHost) {
+    return false;
+  }
+
+  const isNonFetchableHost = NON_FETCHABLE_IMAGE_HOSTS.some(
+    (blocked) => normalizedHost === blocked || normalizedHost.endsWith(`.${blocked}`)
+  );
+  if (isNonFetchableHost) {
+    return false;
+  }
+
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (DIRECT_IMAGE_EXTENSIONS.some((ext) => lowerPath.endsWith(ext))) {
+    return true;
+  }
+
+  return KNOWN_IMAGE_CDN_PATTERNS.some((pattern) => {
+    const matchesHost =
+      normalizedHost === pattern.hostSuffix ||
+      normalizedHost.endsWith(`.${pattern.hostSuffix}`);
+    if (!matchesHost || !lowerPath.startsWith(pattern.pathPrefix.toLowerCase())) {
+      return false;
+    }
+    const formatValue = parsed.searchParams.get(pattern.formatQueryKey)?.toLowerCase();
+    return Boolean(formatValue && pattern.allowedFormats.includes(formatValue));
+  });
+}
+
+/**
+ * 変換パラメータから実際に適用が必要な有効なクロップ・反転情報のみを正規化抽出する
+ *
+ * 変更理由: クリップボードコピーと類似画像Web検索で共通の有効変換判定ロジックを重複なく扱うため。
+ *
+ * @param transform 入力変換パラメータ（クロップ・水平反転・垂直反転）
+ * @return 有効な変換が存在する場合は正規化済みパラメータ、無変換の場合は undefined
+ */
+function resolveEffectiveTransform(
+  transform?: ImageTransformParams | null
+): ImageTransformParams | undefined {
+  if (!hasEffectiveImageTransform(transform)) {
+    return undefined;
+  }
+  const effectiveCrop =
+    transform?.crop && isCropActive(transform.crop) ? transform.crop : undefined;
+  return {
+    crop: effectiveCrop,
+    flipH: Boolean(transform?.flipH),
+    flipV: Boolean(transform?.flipV),
+  };
+}
+
+/**
  * 指定された検索エンジンで類似画像Web検索を実行するヘルパー関数
  *
- * 変更理由: 仕様書§2.1および§2.4に基づき、プライバシーを守りつつWeb由来画像（sourceUrlあり）は
- * URLテンプレートで直接検索し、ローカル画像はクリップボードへ自動コピーしたうえで貼り付け検索ページを開く2段階ルーティングを実現するため。
+ * 変更理由: 全プラットフォームでネイティブのシステムクリップボードコピーを優先実行した上で、
+ * Web由来画像（sourceUrlあり）のうち検索エンジンから直接取得可能な公開画像URLのみを urlTemplate で検索し、
+ * 記事ページURL（Pixiv/X等）・Hotlink制限ドメイン・ローカル画像はバックエンド経由の
+ * 一時HTML自動送信フォーム／直接アップロード（または Android ネイティブ共有インテント）を試行、
+ * 未対応エンジン・通信失敗時のみ pasteUrl ＋貼り付け案内へフォールバックする統合ルーティングを実現するため。
+ * また、ムードボード上でクロップ・反転が適用された画像については urlTemplate による元URL検索をバイパスし、
+ * オンザフライで可視領域のみを切り抜き・反転してクリップボード保持およびアップロード検索を行うため。
  *
  * @param recordId 対象画像ID
  * @param recordRev 対象画像リビジョン
  * @param detail 画像詳細情報（未取得時は内部で自動取得）
  * @param engine 使用する検索エンジン設定
  * @param locale 表示言語 ("ja" | "en" | "zh")
+ * @param transform 任意のクロップ・反転パラメータ
+ * @return 検索連携および必要な通知完了を示す Promise
  */
 export async function executeSimilarImageSearch(
   recordId: number,
   recordRev: number,
   detail: ImageDetail | undefined,
   engine: ImageSearchEngineConfig,
-  locale: string
+  locale: string,
+  transform?: ImageTransformParams
 ): Promise<void> {
-  // 1. 対象画像本体をOSクリップボードへコピー（失敗時やモバイル環境はCanvasフォールバック）
+  const effectiveTransform = resolveEffectiveTransform(transform);
+  const hasVisualTransform = Boolean(effectiveTransform);
+
+  // 1. 全プラットフォームで対象画像本体のOSクリップボードコピーを最優先実行し、失敗時のみ Canvas フォールバック
   try {
-    if (isMobileEnvironment()) {
-      await copyImageViaBrowserCanvasFallback(recordId, recordRev);
+    if (effectiveTransform) {
+      await backendApi.copyImageToClipboard({
+        id: recordId,
+        crop: effectiveTransform.crop,
+        flipH: effectiveTransform.flipH,
+        flipV: effectiveTransform.flipV,
+      });
     } else {
       await backendApi.copyImageToClipboard(recordId);
     }
-  } catch {
-    await copyImageViaBrowserCanvasFallback(recordId, recordRev);
+  } catch (err: unknown) {
+    console.warn(
+      "[SimilarSearch] copyImageToClipboard failed, trying browser canvas fallback:",
+      err
+    );
+    await copyImageViaBrowserCanvasFallback(recordId, recordRev, effectiveTransform);
   }
 
   // 2. detail が未取得なら取得
@@ -201,20 +427,81 @@ export async function executeSimilarImageSearch(
     }
   }
 
-  // 3. sourceUrl が http(s):// で始まり、かつ engine.urlTemplate が存在する場合はURL指定検索を開く
+  // 3. 無変換かつ sourceUrl が直接取得可能な公開画像URLであり、engine.urlTemplate が存在する場合はURL指定検索を開く
+  //    （クロップ・反転適用時は元画像URLでは可視領域と一致しないため urlTemplate 検索をバイパス）
   const rawSourceUrl = resolvedDetail?.sourceUrl?.trim();
-  const hasHttpSourceUrl =
-    Boolean(rawSourceUrl) &&
-    (rawSourceUrl!.startsWith("http://") || rawSourceUrl!.startsWith("https://"));
   const urlTemplate = engine.urlTemplate?.trim();
 
-  if (hasHttpSourceUrl && urlTemplate) {
-    const targetUrl = urlTemplate.replace("{url}", encodeURIComponent(rawSourceUrl!));
+  if (!hasVisualTransform && rawSourceUrl && isLikelyDirectImageUrl(rawSourceUrl) && urlTemplate) {
+    const targetUrl = urlTemplate.replace("{url}", encodeURIComponent(rawSourceUrl));
     await backendApi.openSourceUrl(targetUrl);
     return;
   }
 
-  // 4. それ以外（ローカル画像またはURL検索非対応エンジン）の場合は pasteUrl を開き、4.5秒間トースト案内を表示
+  // 4. ローカル画像（または記事ページURL・URL検索非対応エンジン・クロップ/反転済み画像）の場合はバックエンド経由の自動検索を試行
+  let uploadRes: SimilarSearchUploadResult | null = null;
+  try {
+    const uploadPayload = effectiveTransform
+      ? {
+          id: recordId,
+          engineId: engine.id,
+          pasteUrl: engine.pasteUrl,
+          engineName: engine.name,
+          locale,
+          crop: effectiveTransform.crop,
+          flipH: effectiveTransform.flipH,
+          flipV: effectiveTransform.flipV,
+        }
+      : {
+          id: recordId,
+          engineId: engine.id,
+          pasteUrl: engine.pasteUrl,
+          engineName: engine.name,
+          locale,
+        };
+    uploadRes = await backendApi.uploadImageForSimilarSearch(uploadPayload);
+  } catch (err: unknown) {
+    // 通信失敗等の診断情報をコンソールへ出力した上で pasteUrl フォールバックへ進める
+    console.error("[SimilarSearch] uploadImageForSimilarSearch failed:", {
+      engineId: engine.id,
+      error: err,
+    });
+  }
+
+  const notifySearchOpened = () => {
+    showCopyToast(
+      selectLocalizedText(locale, {
+        en: `🔍 Opened similar image search on ${engine.name}`,
+        ja: `🔍 ${engine.name} で類似画像検索を開きました`,
+        zh: `🔍 已在 ${engine.name} 中打开相似图片搜索`,
+      }),
+      3500
+    );
+  };
+
+  if (uploadRes?.openedViaForm === true) {
+    // バックエンドが一時HTML自動送信フォームにより既定ブラウザを起動済みのため openSourceUrl は呼ばない
+    notifySearchOpened();
+    return;
+  }
+
+  if (uploadRes?.resultUrl) {
+    await backendApi.openSourceUrl(uploadRes.resultUrl);
+    notifySearchOpened();
+    return;
+  }
+
+  if (uploadRes?.sharedNatively === true) {
+    // Android ネイティブ共有インテントが既に起動済みのためブラウザ追加起動は行わない
+    return;
+  }
+
+  // 5. 上記で開けなかった場合（未対応カスタムエンジンや通信失敗時のフォールバック）は pasteUrl を開き案内トースト表示
+  console.warn("[SimilarSearch] Falling back to pasteUrl:", {
+    engineId: engine.id,
+    method: uploadRes?.method,
+    diagnostic: uploadRes?.diagnostic,
+  });
   const pasteUrl = engine.pasteUrl?.trim() || "https://www.google.com/?olud";
   await backendApi.openSourceUrl(pasteUrl);
 
@@ -229,16 +516,24 @@ export async function executeSimilarImageSearch(
 /**
  * 指定された画像ID（またはファイルパス）の画像本体をシステムクリップボードへコピーしトースト通知する共通関数
  *
- * @param params imageId およびオプションの filePath
+ * 変更理由: Android の ClipboardManager + FileProvider 対応および Canvas フォールバックにより、
+ * モバイル環境を含めた全プラットフォームで画像本体コピーと視覚フィードバックを提供するため。
+ * また、ムードボード上のクロップ・反転指定がある場合はオンザフライで変換した可視領域をコピーするため。
+ *
+ * @param params imageId、filePath、キャッシュバスター用 rev、および任意のクロップ・反転パラメータ
+ * @return コピーおよびトースト通知処理の完了を示す Promise
  */
 export async function copyImageWithToast(params: {
   imageId?: number;
   filePath?: string;
+  rev?: number;
+  crop?: NormalizedCropRect | null;
+  flipH?: boolean;
+  flipV?: boolean;
 }): Promise<void> {
-  if (isMobileEnvironment()) return;
   const locale = useAppStore.getState().locale ?? "ja";
-  try {
-    await backendApi.copyImageToClipboard(params);
+  const effectiveTransform = resolveEffectiveTransform(params);
+  const notifySuccess = () =>
     showCopyToast(
       selectLocalizedText(locale, {
         en: "🖼️ Copied image to clipboard",
@@ -246,13 +541,45 @@ export async function copyImageWithToast(params: {
         zh: "🖼️ 已将图片复制到剪贴板",
       })
     );
-  } catch (err: any) {
+
+  try {
+    if (effectiveTransform) {
+      await backendApi.copyImageToClipboard({
+        imageId: params.imageId,
+        filePath: params.filePath,
+        crop: effectiveTransform.crop,
+        flipH: effectiveTransform.flipH,
+        flipV: effectiveTransform.flipV,
+      });
+    } else {
+      await backendApi.copyImageToClipboard(params);
+    }
+    notifySuccess();
+  } catch (err: unknown) {
+    // バックエンドコピーが失敗した場合でも、画像IDがあればブラウザ Canvas 経由のコピーへフォールバックする
+    if (typeof params.imageId === "number") {
+      const fallbackOk = await copyImageViaBrowserCanvasFallback(
+        params.imageId,
+        params.rev ?? 0,
+        effectiveTransform
+      );
+      if (fallbackOk) {
+        notifySuccess();
+        return;
+      }
+    }
+
+    const rawMsg =
+      err && typeof err === "object" && "message" in err
+        ? (err as { message?: unknown }).message
+        : undefined;
+    const message = rawMsg ? String(rawMsg) : String(err);
     console.error("画像クリップボードコピー失敗:", err);
     showCopyToast(
       selectLocalizedText(locale, {
-        en: `⚠️ Failed to copy image: ${err?.message || err}`,
-        ja: `⚠️ 画像のコピーに失敗しました: ${err?.message || err}`,
-        zh: `⚠️ 复制图片失败：${err?.message || err}`,
+        en: `⚠️ Failed to copy image: ${message}`,
+        ja: `⚠️ 画像のコピーに失敗しました: ${message}`,
+        zh: `⚠️ 复制图片失败：${message}`,
       })
     );
   }
@@ -309,11 +636,15 @@ export const builtInActionPlugins: ContextMenuActionPlugin[] = [
     icon: "Image",
     order: 35,
     isAvailable: (_record, enabledPlugins) =>
-      !isMobileEnvironment() && isPluginIdEnabled("action.copy_image", enabledPlugins),
+      isPluginIdEnabled("action.copy_image", enabledPlugins),
     execute: async (context) => {
       await copyImageWithToast({
         imageId: context.record.id,
         filePath: context.detail?.filePath,
+        rev: context.record.rev,
+        crop: context.transform?.crop,
+        flipH: context.transform?.flipH,
+        flipV: context.transform?.flipV,
       });
     },
   },
@@ -421,7 +752,8 @@ export const builtInActionPlugins: ContextMenuActionPlugin[] = [
         context.record.rev,
         context.detail,
         defaultEngine,
-        locale
+        locale,
+        context.transform
       );
     },
   },

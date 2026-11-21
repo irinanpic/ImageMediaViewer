@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
-import type { BoardItem, BoardNote } from "../../types/board";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Board, BoardItem, BoardNote } from "../../types/board";
 import {
   calculateMoodboardExportLayout,
+  renderMoodboardToPngBytes,
   rotatePointAroundCenter,
   wrapCanvasTextLines,
 } from "../moodboardExporter";
@@ -187,6 +188,10 @@ describe("moodboardExporter", () => {
     expect(p.y).toBeCloseTo(0);
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("wrapCanvasTextLines が改行および最大幅に応じて行を折り返すこと", () => {
     // 1文字あたり10px幅とみなすモックコンテキスト
     const mockCtx = {
@@ -195,5 +200,143 @@ describe("moodboardExporter", () => {
 
     const lines = wrapCanvasTextLines(mockCtx, "あいうえお\nかき", 30);
     expect(lines).toEqual(["あいう", "えお", "かき"]);
+  });
+
+  it("クロップ済み 90° 回転アイテムの AABB がクロップ領域中心を回転軸として正しく算出されること", () => {
+    // full: 400x200, crop: x=0.5, y=0.2, w=0.5, h=0.4 -> eff: x=200, y=40, w=200, h=80, center=(300, 80)
+    // クロップ中心 (300, 80) まわりに90度回転すると幅80・高さ200となる (x: 260..340, y: -20..180)
+    const item = createDummyItem({
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 200,
+      scale: 1,
+      cropX: 0.5,
+      cropY: 0.2,
+      cropW: 0.5,
+      cropH: 0.4,
+      rotation: 90,
+    });
+
+    const layout = calculateMoodboardExportLayout({
+      items: [item],
+      notes: [],
+      padding: 0,
+    });
+
+    expect(layout.minX).toBeCloseTo(260);
+    expect(layout.maxX).toBeCloseTo(340);
+    expect(layout.minY).toBeCloseTo(-20);
+    expect(layout.maxY).toBeCloseTo(180);
+    expect(layout.worldW).toBeCloseTo(80);
+    expect(layout.worldH).toBeCloseTo(200);
+  });
+
+  it("renderMoodboardToPngBytes がクロップ中心基準の回転・クリップ・可視領域その場反転・オフセット描画を行うこと", async () => {
+    const calls: Array<{ op: string; args: unknown[] }> = [];
+
+    const mockCtx = {
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: "low",
+      fillStyle: "",
+      globalAlpha: 1,
+      save: () => calls.push({ op: "save", args: [] }),
+      restore: () => calls.push({ op: "restore", args: [] }),
+      fillRect: (...args: unknown[]) => calls.push({ op: "fillRect", args }),
+      scale: (...args: unknown[]) => calls.push({ op: "scale", args }),
+      translate: (...args: unknown[]) => calls.push({ op: "translate", args }),
+      rotate: (...args: unknown[]) => calls.push({ op: "rotate", args }),
+      beginPath: () => calls.push({ op: "beginPath", args: [] }),
+      rect: (...args: unknown[]) => calls.push({ op: "rect", args }),
+      clip: () => calls.push({ op: "clip", args: [] }),
+      drawImage: (...args: unknown[]) => calls.push({ op: "drawImage", args }),
+    } as unknown as CanvasRenderingContext2D;
+
+    const mockCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => mockCtx,
+      toBlob: (cb: (b: Blob | null) => void) => {
+        cb(new Blob([new Uint8Array([137, 80, 78, 71])]));
+      },
+    };
+
+    vi.stubGlobal("document", {
+      createElement: () => mockCanvas,
+    });
+
+    class MockImage {
+      crossOrigin = "";
+      naturalWidth = 400;
+      naturalHeight = 200;
+      width = 400;
+      height = 200;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", MockImage);
+
+    const board: Board = {
+      id: 1,
+      name: "Test",
+      backgroundColor: "#111111",
+      panX: 0,
+      panY: 0,
+      zoom: 1,
+      itemCount: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    // eff: x=200, y=50, width=160, height=100, center=(280, 100), full=400x200
+    const item = createDummyItem({
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 200,
+      scale: 1,
+      cropX: 0.5,
+      cropY: 0.25,
+      cropW: 0.4,
+      cropH: 0.5,
+      rotation: 90,
+      flipH: true,
+      flipV: false,
+      opacity: 0.8,
+    });
+
+    const bytes = await renderMoodboardToPngBytes({
+      board,
+      items: [item],
+      notes: [],
+      padding: 0,
+      transparentBg: true,
+    });
+
+    expect(Array.from(bytes)).toEqual([137, 80, 78, 71]);
+
+    // 2回目の translate（1回目はワールド座標変換）がクロップ中心 (280, 100) であること
+    const translateCalls = calls.filter((c) => c.op === "translate");
+    expect(translateCalls[1].args).toEqual([280, 100]);
+
+    // クリップ枠がクロップ中心基準 [-halfW, -halfH, eff.width, eff.height] であること
+    const rectCall = calls.find((c) => c.op === "rect");
+    expect(rectCall?.args).toEqual([-80, -50, 160, 100]);
+
+    // clip の後に反転 scale(-1, 1) が適用されること（可視領域のその場反転）
+    const clipIdx = calls.findIndex((c) => c.op === "clip");
+    const flipScaleIdx = calls.findIndex(
+      (c, idx) => idx > clipIdx && c.op === "scale" && c.args[0] === -1 && c.args[1] === 1
+    );
+    expect(clipIdx).toBeGreaterThan(-1);
+    expect(flipScaleIdx).toBeGreaterThan(clipIdx);
+
+    // drawImage の描画先が [-halfW - cropX*fullW, -halfH - cropY*fullH, fullW, fullH] であること
+    // dx = -80 - 0.5*400 = -280, dy = -50 - 0.25*200 = -100, dw = 400, dh = 200
+    const drawCall = calls.find((c) => c.op === "drawImage");
+    expect(drawCall?.args.slice(5)).toEqual([-280, -100, 400, 200]);
   });
 });

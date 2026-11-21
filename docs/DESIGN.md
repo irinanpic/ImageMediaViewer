@@ -1,14 +1,14 @@
 # ImageMediaViewer システム設計書 (Architecture & Design)
 
-本書は、**ImageMediaViewer** の内部構造、データ設計、コンポーネント構成、高速化アルゴリズム、およびインターフェース仕様を記述したシステム設計書です。
+本書は、**ImageMediaViewer**（v0.2.0）の内部構造、データ設計、コンポーネント構成、高速化アルゴリズム、およびインターフェース仕様を記述したシステム設計書です。
 
 ---
 
 ## 1. システム全体アーキテクチャ
 
-ImageMediaViewer は、**フロントエンド（React / TypeScript / Tailwind CSS）** と **バックエンド（Rust 高速ネイティブエンジン）** が同一プロセス内で一体化されたクロスプラットフォーム・デスクトップ/モバイルアプリケーションです。TCP/IP ポートを使用せず、Tauri Native IPC および内部カスタムプロトコル（`thumb://`, `original://`）によって高速・安全に連携します。
+ImageMediaViewer は、**フロントエンド（React / TypeScript / Tailwind CSS）** と **バックエンド（Rust ネイティブエンジン）** が同一プロセス内で一体化されたポートレス・ネイティブアプリケーションです。TCP/IP ポートを使用せず、Tauri Native IPC および内部カスタムプロトコル（`thumb://`, `original://`）によって連携します。
 
-プラットフォーム固有の機能（タスクトレイ常駐制御、二重起動防止プラグイン等）は `#[cfg(desktop)]` によりデスクトップ限定に抽象化・分離されており、デスクトップ版の動作を維持したまま Android / ChromeOS 等へのクロスプラットフォーム展開が可能なアーキテクチャを採用しています。
+プラットフォーム固有の機能（タスクトレイ常駐制御、二重起動防止プラグイン、`opener` / `trash` / `arboard` 等）は `#[cfg(not(any(target_os = "android", target_os = "ios")))]` によりデスクトップ向けに分離され、Android 固有機能は `android_native.rs` と `AndroidMediaPlugin.kt` に分離されています。ビルドおよび実機動作確認済み環境は **Windows 10/11 (x64)** と **Android（minSdk 24）** であり、macOS / Linux 向けにもクロスプラットフォーム設計上の配慮を行っていますが、実機検証環境がないため未検証・公式ビルド未提供です。
 
 
 ```mermaid
@@ -80,37 +80,56 @@ flowchart TD
 ### 2.1 コンポーネントツリー
 ```text
 src/
-├── App.tsx                     # メインシェル、ビュー切替 (Timeline / Board)
+├── App.tsx                         # メインシェル、ビュー切替 (Timeline / Board)、右クリック抑制
 ├── components/
 │   ├── Sidebar/
-│   │   └── Sidebar.tsx         # 登録フォルダ一覧、ドラッグ並替、進捗バッジ、再作成ボタン
+│   │   ├── Sidebar.tsx             # 登録フォルダ/サブフォルダ/ボード一覧、並替、リサイザー、言語切替
+│   │   ├── AddFolderModal.tsx      # モバイル/フォールバック用フォルダ追加モーダル（全ファイル権限導線含む）
+│   │   └── folderStatus.ts         # フォルダ別サムネイル進捗ステータス判定ヘルパー
 │   ├── StatusBar/
-│   │   └── StatusBar.tsx       # 全体進捗バー、走査ステータス、生成中インジケータ
+│   │   └── StatusBar.tsx           # 進捗バー、走査・生成ステータス、ログ導線、ズーム操作
 │   ├── TimelineGrid/
-│   │   ├── VirtualTimeline.tsx # @tanstack/react-virtual による仮想化タイムライン
-│   │   ├── TimelineToolbar.tsx # 検索、ソート順、グリッドサイズ、しおりボタン
-│   │   ├── TimelineScrubber.tsx# 縦型タイムラインスクラブバー（年月・枚数バッジ追従）
-│   │   ├── BookmarkPopover.tsx # しおり保存・一覧ポップオーバー
-│   │   ├── GridCell.tsx        # 各画像セル、多層リトライ、スケルトン表示
-│   │   └── DateHeader.tsx      # 日付（日別）ヘッダーブロック
+│   │   ├── VirtualTimeline.tsx     # @tanstack/react-virtual による仮想化タイムライン、複数選択
+│   │   ├── TimelineToolbar.tsx     # 検索（ワイルドカード・AND/OR）、複合フィルタ、ソート、しおり、更新
+│   │   ├── TimelineScrubber.tsx    # 縦型タイムラインスクラブバー（年月・枚数バッジ追従）
+│   │   ├── BookmarkPopover.tsx     # しおり保存・一覧ポップオーバー（画像アンカー連携）
+│   │   ├── ArchiveStackCard.tsx    # アーカイブスタックカード表示コンポーネント
+│   │   ├── GridCell.tsx            # 各画像セル、多層リトライ、アーカイブ/CLIPバッジ、長押しメニュー
+│   │   └── DateHeader.tsx          # 日付（日別）ヘッダーブロック
 │   ├── Viewer/
-│   │   ├── ImageViewerModal.tsx# 原寸画像表示モーダル、回転・反転・パン・ズーム
-│   │   └── useViewerGestures.ts# マウス・タッチジェスチャー制御
+│   │   ├── ImageViewerModal.tsx    # 原寸画像表示モーダル、回転・反転・パン・ズーム・レスポンシブバー
+│   │   └── useViewerGestures.ts    # マウス・タッチジェスチャー制御（ピンチ・スワイプ・長押し450ms）
 │   ├── Moodboard/
-│   │   ├── MoodboardCanvas.tsx # 無限キャンバス、アイテム/メモ自由配置、クリッピング
-│   │   └── AddToBoardModal.tsx # タイムライン画像追加モーダル
+│   │   ├── MoodboardCanvas.tsx     # 無限キャンバス、画像/メモ自由配置、非破壊クロップ、PNG出力
+│   │   └── AddToBoardModal.tsx     # タイムライン画像追加モーダル
+│   ├── ContextMenu/
+│   │   ├── ContextMenu.tsx         # 右クリック/長押しメニュー（デスクトップ座標クランプ / モバイルボトムシート）
+│   │   └── ContextMenuSettingsModal.tsx # プラグイン管理・類似画像検索・カスタム外部アプリ設定モーダル
 │   └── Common/
-│       ├── ImageDetailPanel.tsx# 共通画像詳細パネル（タイムライン/ムードボード共用）
-│       └── LogViewerModal.tsx  # システムログ & サムネイル失敗診断モーダル
+│       ├── ImageDetailPanel.tsx    # 共通画像詳細パネル（タイムライン/ムードボード共用）
+│       ├── TagEditModal.tsx        # タグ新規作成・3状態一括付与・削除モーダル
+│       └── LogViewerModal.tsx      # システムログ & サムネイル失敗診断モーダル
 ├── hooks/
-│   ├── usePagedImages.ts       # ページ単位の画像取得・キャッシュ・世代同期
-│   ├── useTimelineLayout.ts    # ウィンドウ幅連動の動的列数追従 (4, 6, 8, 12列)
-│   ├── useScrollVelocity.ts    # スクロール速度検知 (800px/s 閾値パージ)
-│   ├── useViewportPrioritizer.ts# 現画面の画像IDをバックエンドへ優先通知
-│   ├── useBackendEvents.ts     # 進捗・カタログ変更イベントのポーリング・購読
-│   └── useWindowState.ts       # ハートビート送信、終了検知、ウィンドウ状態復元
+│   ├── usePagedImages.ts           # ページ単位の画像取得・共有キャッシュ・世代同期
+│   ├── useTimelineLayout.ts        # ウィンドウ幅連動の動的列数追従 (4, 6, 8, 12列)
+│   ├── useScrollVelocity.ts        # スクロール速度検知 (800px/s 閾値パージ)
+│   ├── useViewportPrioritizer.ts   # 現画面の画像IDをバックエンドへ優先通知
+│   ├── useBackendEvents.ts         # Tauri イベント駆動購読（scan-progress / thumb-progress / catalog-changed）
+│   ├── useWindowState.ts           # ウィンドウサイズ・位置・最大化状態の自動保存
+│   ├── useResponsiveLayout.ts      # 画面幅・プラットフォームに基づく isCompact 判定
+│   └── useBackNavigation.ts        # Android 戻るボタン・履歴スタックの階層連動制御
+├── plugins/actions/
+│   ├── registry.ts                 # 右クリックアクション定義、画像コピー、類似画像Web検索ルーティング
+│   └── types.ts                    # ContextMenuActionPlugin / ActionContext 型定義
 └── utils/
-    └── imageMetadata.ts        # フォーマット解析、可逆/非可逆判定、生データ比・圧縮率計算
+    ├── menuPosition.ts             # フローティングメニュー座標クランプ、セーフエリア読取、サブメニュー方向判定
+    ├── boardCrop.ts                # ムードボード非破壊クロップ・反転幾何計算、位置補償、変換判定
+    ├── moodboardExporter.ts        # ムードボードPNG 1枚画像合成エクスポート
+    ├── imageMetadata.ts            # フォーマット解析、可逆/非可逆判定、生データ比・圧縮率計算
+    ├── gestureMath.ts              # ピンチズーム・パン境界クランプ・スワイプ方向判定
+    ├── webDropParser.ts            # Web/ローカルD&D解析、WebView2 ネイティブパス解決連携
+    ├── dialog.ts                   # Tauri ネイティブ確認/警告ダイアログ共通ラッパー
+    └── path.ts                     # OS非依存ファイル名抽出ヘルパー
 ```
 
 ### 2.2 仮想スクロールと動的列レイアウト設計
@@ -154,8 +173,8 @@ src/
   * `Esc` キー押下で即座に全選択解除、`Ctrl + A` で現在読み込み済みの全画像を全選択。
   * 選択中セルは青枠＋シャドウ＋半透明ブルーオーバーレイ＋左上チェックバッジで強調。未選択セルもホバー時に薄いチェックバッジを表示して選択可能性を明示。
 * **一括アクションバー＆ツールバー連携**:
-  * 1枚以上選択されている場合、タイムライン最上部に「○枚選択中」「➕ ムードボードに登録」「✕ 選択解除」の固定バーを表示。
-  * ツールバー右側の「ボードに追加」ボタンも「ボードに追加 (○枚)」へと動的に切り替わり、既存の `AddToBoardModal` へ選択配列をシームレスに引き渡し。
+  * 1枚以上選択されている場合、タイムライン最上部に「○枚選択中」「タグを一括追加」「ムードボードに登録」「選択解除」の固定バーを表示。
+  * ツールバー右側の「ボードに追加」ボタンも「ボードに追加 (○枚)」へと動的に切り替わり、既存の `AddToBoardModal` へ選択配列を引き渡し。
 
 ### 2.6 ムードボードと共通メタデータ設計 (`MoodboardCanvas.tsx`, `ImageDetailPanel.tsx`, `imageMetadata.ts`)
 * **画像アイテムとテキストメモ矩形のハイブリッド描画＆原寸高画質レンダリング**:
@@ -169,10 +188,15 @@ src/
   * React の非同期ステートやクロージャ依存による移動先座標・対象IDの取りこぼしを防ぐため、ドラッグ中・リサイズ中の最新座標（`currentNotePosRef`）および対象ID（`draggingNoteIdRef`）を `useRef` でリアルタイム同期。
   * ウィンドウ外や他UI要素上でマウスボタンを離した場合のドラッグ残留（マウス追従）を防止するため、グローバルな `window.addEventListener("mouseup")` 安全ガードリスナーを装備。
   * テキスト入力中の誤ドラッグ防止（`stopPropagation`）およびブラウザ標準テキスト選択との競合防止制御を実装。
+* **非破壊タイト枠クリッピング・可視領域その場反転・位置補償 (`boardCrop.ts`, `MoodboardCanvas.tsx`, `moodboardExporter.ts`)**:
+  * **タイト外枠への統一 (`getEffectiveItemRect`)**: `board_items` の `cropX`, `cropY`, `cropW`, `cropH`（常に未反転元画像座標系 `[0, 1]` を保持）および元画像全体表示サイズ（`fullWidth = width * scale`, `fullHeight = height * scale`）から実効可視矩形 `{ x, y, width, height, centerX, centerY }` を算出し、選択枠・回転中心・リサイズハンドル・全体表示（`getRotatedEffectiveBounds`）・自動並び替え・PNG 1枚合成エクスポートの基準をすべて可視領域へ密着させ、透明余白の発生を排除。`normalizeCropRect` / `isCropActive`（`CROP_EPSILON = 0.001`）により `NaN` や範囲外値も安全にクランプする。
+  * **DOM CSS ビューポート切り抜きと可視領域その場反転 (`getVisualCropRect` / `visualCropToSourceCrop`)**: 通常描画ではタイト外枠コンテナを `overflow-hidden` とし、内部の反転レイヤーへ `scale(flipH ? -1 : 1, flipV ? -1 : 1)` を適用した上でフル画像ラッパーを負オフセット配置する（Tailwind Preflight の `img { max-width: 100% }` による潰れを防止するため `maxWidth: "none", maxHeight: "none"` を明示）。これにより「切り抜かれた可視領域そのものをその場で反転」する直感的な挙動を実現しつつ、元画像およびキャッシュへの派生ファイル保存を行わない容量ゼロ設計を維持。
+  * **再クリッピング時の位置不変展開と逆回転座標変換 (`screenPointToVisualNormalized`)**: 再クリッピング編集モード展開時は `getVisualCropRect` に基づき現在の可視切り抜き位置に一致させた状態で元画像全体を展開し（他アイテムに隠れないよう `zIndex` を一時引き上げ）、回転状態のアイテム上でも `screenPointToVisualNormalized` の逆回転変換により歪みなく矩形ドラッグ指定が可能。確定・リセット時は `computeCropUpdateWithPositionCompensation` が回転角を考慮した重心変位だけ基準座標 `(x, y)` を補償し、画像の画面位置がジャンプしないよう補正保存する。
+  * **リサイズ時の左上角アンカー維持 (`computeResizedItemTransform`)**: 回転およびクロップ適用済みアイテムの右下リサイズ時は、ドラッグ開始時のスナップショットにおけるクロップ左上角ワールド座標を不変アンカーとして固定し、`scale` と基準座標 `(x, y)` を同時に更新する。PNG 1枚画像エクスポート（`moodboardExporter.ts`）も同じくクロップ中心回転と可視領域その場反転を Canvas 描画へ反映する。
 * **自動並び替え（Row-based Flow Packing）アルゴリズム (`handleAutoArrange`)**:
   * **手動実行トリガー**: ユーザーが意図して重ねたりレイアウトした配置を勝手に破壊しないよう、上部コントロールバーの「📐 自動並び替え」ボタンからのみ明示的に実行。
   * **実占有サイズの算出**:
-    * 各画像アイテムの幅・高さ: $W_i = \text{item.width} \times \text{item.scale}$, $H_i = \text{item.height} \times \text{item.scale}$
+    * 各画像アイテムの幅・高さ（クロップ適用後の実効サイズ）: $W_i = \text{item.width} \times \text{item.scale} \times \text{eff.crop.w}$, $H_i = \text{item.height} \times \text{item.scale} \times \text{eff.crop.h}$（配置座標 `item.x, item.y` はクロップ枠左上が整列先 `(curX, curY)` に一致するよう逆算設定）
     * 各付箋メモの幅・高さ: $W_n = \text{note.width}$, $H_n = \text{note.height}$
   * **行ベース・フロー配置**:
     * アイテム間隔（マージン）を $M = 28\text{px}$、行の最大幅ターゲットを $W_{\max} = 1800\text{px}$ と設定。
@@ -181,8 +205,8 @@ src/
     * 矩形の角の衝突や視認性低下を防ぐため、整列時に回転角（`rotation`）を 0° にリセット。
   * **カメラの自動追従 (Zoom to Fit)**:
     * 全整列要素の外接矩形 $[\min X, \max X] \times [\min Y, \max Y]$ を計算。
-    * キャンバスの表示領域（幅 $W_c$, 高さ $H_c$）と外接矩形寸法を比較し、全体が画面にすっぽり収まる最適なズーム率 $Z = \text{clamp}(0.9 \times \min(W_c / W_{\text{all}}, H_c / H_{\text{all}}), 0.2, 1.0)$ を算出。
-    * ビューポート中央に配置されるパン座標 $(P_x, P_y)$ を設定し、整列直後に全体像を美しく俯瞰可能。
+    * キャンバスの表示領域（幅 $W_c$, 高さ $H_c$）と外接矩形寸法を比較し、全体が画面に収まるズーム率 $Z = \text{clamp}(0.9 \times \min(W_c / W_{\text{all}}, H_c / H_{\text{all}}), 0.2, 1.0)$ を算出。
+    * ビューポート中央に配置されるパン座標 $(P_x, P_y)$ を設定し、整列直後に全体像を俯瞰可能。
   * **非同期一括永続化**:
     * 整列後の新座標を `backendApi.updateBoardItem` および `backendApi.updateBoardNote` により SQLite DB へ一括永続化。
 * **共通詳細情報パネル連携 (`ImageDetailPanel`)**:
@@ -209,7 +233,7 @@ src/
 * **原寸ピクセル等倍（1:1 Pixel Scale）アルゴリズム**:
   * 回転後の実画像寸法（$W, H$）とコンテナ表示寸法（$W_c, H_c$）から、画面フィット時の縮小率 $S_{\text{fit}} = \min(W_c / W, H_c / H)$ を算出。
   * 原寸 1 ピクセルがディスプレイの 1 ピクセルに一致するスケール倍率 $Z_{100\%} = 1.0 / S_{\text{fit}}$ を動的に計算。
-  * `1` キー押下、上部ツールバーの等倍ボタン、またはダブルクリックにより、瞬時に $Z_{100\%}$（原寸等倍）とフィット表示（$Z=1.0$）をトグル切替。
+  * `1` キー押下、上部ツールバーの等倍ボタン、またはダブルクリックにより、即座に $Z_{100\%}$（原寸等倍）とフィット表示（$Z=1.0$）をトグル切替。
 * **ハードウェアアクセラレーションと高品質スケーリング**:
   * `translate3d` による 3D GPU 加速レイヤーを適用しつつ、`backfaceVisibility: "hidden"` によりズーム操作時のモアレ・ジャギーやチラつきを抑制。
   * 最大 16 倍までの高倍率ズームに対応し、高解像度写真の細部（ピント、微細な文字、テクスチャ）まで鮮明に確認可能。
@@ -280,124 +304,174 @@ src/
 
 カタログデータは SQLite データベース（WAL モード）で管理されます。
 
-### 4.1 テーブル定義
+### 4.1 テーブル定義（SQLite Schema / Migration v11）
 
-#### ① `watched_folders` (監視対象フォルダ)
+現在の DB スキーマバージョン（`PRAGMA user_version`）は **v11** である（`src-tauri/src/db/migrations.rs`）。
+
+#### ① `meta` (カタログメタデータ: Migration v1)
 ```sql
-CREATE TABLE watched_folders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    path TEXT NOT NULL UNIQUE,          -- 正規化済みディレクトリパス
-    added_at INTEGER NOT NULL,          -- 追加日時 (UNIXエポック秒)
-    last_scanned_at INTEGER             -- 最終走査日時 (UNIXエポック秒)
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- 初期値: ('thumb_spec_version', '1'), ('catalog_version', '1')
+```
+
+#### ② `watched_folders` (監視対象フォルダ: Migration v1 / v8)
+```sql
+CREATE TABLE IF NOT EXISTS watched_folders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    path            TEXT NOT NULL UNIQUE,          -- 正規化済みディレクトリパス
+    added_at        INTEGER NOT NULL,              -- 追加日時 (UNIXエポック秒)
+    last_scanned_at INTEGER                        -- 最終走査日時 (UNIXエポック秒)
 );
 -- Migration v8: ムードボード直接配置・クリップボード貼り付け画像用のシステム予約レコード
 -- INSERT OR IGNORE INTO watched_folders (id, path, added_at, last_scanned_at) VALUES (0, '__moodboard_standalone__', 0, NULL);
 ```
 * **スタンドアロン画像管理 (`folder_id = 0`, Migration v8)**:
   * 監視フォルダに含まれない外部ドロップ画像およびクリップボード貼り付け画像は `folder_id = 0` として `images` テーブルに登録。
-  * タイムライン一覧（`get_timeline_images`）、日別/フォルダ別サマリ（`get_timeline_summary`）、監視フォルダ一覧（`get_watched_folders`）、および全体サムネイル進捗（`get_thumb_progress`）では `folder_id > 0`（`f.id > 0`）をフィルタ条件とすることで、タイムラインに一切混入させずに `thumb://` / `original://` プロトコルやフォーマットプラグイン機構を共通利用できる。
+  * タイムライン一覧（`get_timeline_images`）、日別/フォルダ別サマリ（`get_timeline_summary`）、監視フォルダ一覧（`get_watched_folders`）、および全体サムネイル進捗（`get_thumb_progress`）では `folder_id > 0`（`f.id > 0`）をフィルタ条件とすることで、タイムラインへ混入させずに `thumb://` / `original://` プロトコルやフォーマットプラグイン機構を共通利用できる。
 
-#### ② `images` (画像メタデータ)
+#### ③ `images` (画像メタデータ: Migration v1 / v3 / v7 / v9)
 ```sql
-CREATE TABLE images (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    folder_id INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
-    file_path TEXT NOT NULL UNIQUE,     -- 元ファイルの絶対パス
-    file_size INTEGER NOT NULL,         -- ファイルサイズ (バイト)
-    file_mtime INTEGER NOT NULL,        -- ファイル更新日時 (UNIXエポック秒)
-    taken_at INTEGER NOT NULL,          -- 撮影日時 (EXIFまたはmtime)
-    taken_at_source INTEGER NOT NULL,   -- 0: Exif, 1: mtime
-    width INTEGER,                      -- 幅 (Orientation適用後)
-    height INTEGER,                     -- 高さ (Orientation適用後)
-    orientation INTEGER NOT NULL DEFAULT 1, -- EXIF Orientation (1〜8)
-    format TEXT,                        -- 拡張子 / フォーマット ('jpg', 'png' 等)
-    quick_hash TEXT NOT NULL,           -- BLAKE3 クイックハッシュ (サムネファイル名)
-    thumb_status INTEGER NOT NULL DEFAULT 0, -- 0: 未生成, 1: 生成済, 2: 失敗
-    indexed_at INTEGER NOT NULL         -- カタログ登録日時
+CREATE TABLE IF NOT EXISTS images (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id       INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
+    file_path       TEXT NOT NULL UNIQUE,          -- 元ファイルの絶対パス（アーカイブ内は "zipパス!/エントリパス"）
+    file_size       INTEGER NOT NULL,              -- ファイルサイズ (バイト)
+    file_mtime      INTEGER NOT NULL,              -- ファイル更新日時 (UNIXエポック秒)
+    taken_at        INTEGER NOT NULL,              -- 撮影日時 (EXIFまたはmtime)
+    taken_at_source INTEGER NOT NULL DEFAULT 0,    -- 0: Exif, 1: mtime
+    width           INTEGER,                       -- 幅 (Orientation適用後)
+    height          INTEGER,                       -- 高さ (Orientation適用後)
+    orientation     INTEGER NOT NULL DEFAULT 1,    -- EXIF Orientation (1〜8)
+    format          TEXT,                          -- 拡張子 / フォーマット ('jpg', 'png' 等)
+    quick_hash      TEXT NOT NULL,                 -- BLAKE3 クイックハッシュ (サムネファイル名)
+    thumb_status    INTEGER NOT NULL DEFAULT 0,    -- 0: 未生成, 1: 生成済, 2: 失敗
+    indexed_at      INTEGER NOT NULL,              -- カタログ登録日時
+    source_url      TEXT                           -- Migration v9: Web画像ドロップ時の取得元URL
 );
 
-CREATE INDEX idx_images_taken_at_id ON images(taken_at DESC, id DESC);
-CREATE INDEX idx_images_folder_id ON images(folder_id);
-CREATE INDEX idx_images_thumb_status ON images(thumb_status);
-CREATE INDEX idx_images_quick_hash ON images(quick_hash);
+-- Migration v1
+CREATE INDEX IF NOT EXISTS idx_images_timeline ON images (taken_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_images_folder ON images (folder_id);
+CREATE INDEX IF NOT EXISTS idx_images_hash ON images (quick_hash);
+CREATE INDEX IF NOT EXISTS idx_images_thumb_pending ON images (id) WHERE thumb_status = 0;
+-- Migration v3
+CREATE INDEX IF NOT EXISTS idx_images_folder_timeline ON images (folder_id, taken_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_images_filepath ON images (file_path ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_images_filepath_desc ON images (file_path DESC, id DESC);
+-- Migration v7
+CREATE INDEX IF NOT EXISTS idx_images_folder_filepath ON images (folder_id, file_path ASC);
 ```
 
-#### ③ `boards` (ムードボード)
+#### ④ `boards` (ムードボード: Migration v2)
 ```sql
-CREATE TABLE boards (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    background_color TEXT NOT NULL DEFAULT '#121214',
-    pan_x REAL NOT NULL DEFAULT 0.0,
-    pan_y REAL NOT NULL DEFAULT 0.0,
-    zoom REAL NOT NULL DEFAULT 1.0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-```
-
-#### ④ `board_items` (ボード配置アイテム)
-```sql
-CREATE TABLE board_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-    image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
-    x REAL NOT NULL DEFAULT 0.0,
-    y REAL NOT NULL DEFAULT 0.0,
-    width REAL NOT NULL DEFAULT 240.0,
-    height REAL NOT NULL DEFAULT 180.0,
-    rotation REAL NOT NULL DEFAULT 0.0,
-    z_index INTEGER NOT NULL DEFAULT 0,
-    crop_x REAL NOT NULL DEFAULT 0.0,
-    crop_y REAL NOT NULL DEFAULT 0.0,
-    crop_width REAL NOT NULL DEFAULT 1.0,
-    crop_height REAL NOT NULL DEFAULT 1.0,
-    flip_h INTEGER NOT NULL DEFAULT 0,
-    flip_v INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS boards (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT NOT NULL,
+    background_color TEXT NOT NULL DEFAULT '#1e1e24',
+    pan_x            REAL NOT NULL DEFAULT 0.0,
+    pan_y            REAL NOT NULL DEFAULT 0.0,
+    zoom             REAL NOT NULL DEFAULT 1.0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
 );
 ```
 
-#### ⑤ `board_notes` (ボード配置テキストメモ: マイグレーション v5)
+#### ⑤ `board_items` (ボード配置アイテム: Migration v2 / v4)
 ```sql
-CREATE TABLE board_notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-    text TEXT NOT NULL DEFAULT '',
-    x REAL NOT NULL DEFAULT 0.0,
-    y REAL NOT NULL DEFAULT 0.0,
-    width REAL NOT NULL DEFAULT 200.0,
-    height REAL NOT NULL DEFAULT 150.0,
-    color TEXT NOT NULL DEFAULT '#fef08a', -- 付箋背景カラーコード
-    z_index INTEGER NOT NULL DEFAULT 0,
-    is_locked INTEGER NOT NULL DEFAULT 0,
+CREATE TABLE IF NOT EXISTS board_items (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    x          REAL NOT NULL DEFAULT 0.0,
+    y          REAL NOT NULL DEFAULT 0.0,
+    width      REAL NOT NULL,
+    height     REAL NOT NULL,
+    scale      REAL NOT NULL DEFAULT 1.0,
+    rotation   REAL NOT NULL DEFAULT 0.0,
+    z_index    INTEGER NOT NULL DEFAULT 0,
+    crop_x     REAL NOT NULL DEFAULT 0.0,
+    crop_y     REAL NOT NULL DEFAULT 0.0,
+    crop_w     REAL NOT NULL DEFAULT 1.0,
+    crop_h     REAL NOT NULL DEFAULT 1.0,
+    opacity    REAL NOT NULL DEFAULT 1.0,
+    is_locked  INTEGER NOT NULL DEFAULT 0,
+    flip_h     INTEGER NOT NULL DEFAULT 0, -- Migration v4
+    flip_v     INTEGER NOT NULL DEFAULT 0, -- Migration v4
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 
-CREATE INDEX idx_board_notes_board_id ON board_notes(board_id);
+CREATE INDEX IF NOT EXISTS idx_board_items_board_id ON board_items (board_id);
+CREATE INDEX IF NOT EXISTS idx_board_items_image_id ON board_items (image_id);
 ```
 
-#### ⑥ `bookmarks` (タイムラインしおり: マイグレーション v6)
+#### ⑥ `board_notes` (ボード配置テキストメモ: Migration v5)
 ```sql
-CREATE TABLE bookmarks (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    folder_id INTEGER REFERENCES watched_folders(id) ON DELETE SET NULL,
+CREATE TABLE IF NOT EXISTS board_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    text       TEXT NOT NULL DEFAULT '',
+    x          REAL NOT NULL DEFAULT 0.0,
+    y          REAL NOT NULL DEFAULT 0.0,
+    width      REAL NOT NULL DEFAULT 240.0,
+    height     REAL NOT NULL DEFAULT 160.0,
+    scale      REAL NOT NULL DEFAULT 1.0,
+    rotation   REAL NOT NULL DEFAULT 0.0,
+    z_index    INTEGER NOT NULL DEFAULT 0,
+    color      TEXT NOT NULL DEFAULT '#fef08a', -- 付箋背景カラーコード
+    font_size  INTEGER NOT NULL DEFAULT 14,
+    is_locked  INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_notes_board_id ON board_notes (board_id);
+```
+
+#### ⑦ `bookmarks` (タイムラインしおり: Migration v6 / v11)
+```sql
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    folder_id   INTEGER REFERENCES watched_folders(id) ON DELETE SET NULL,
     folder_name TEXT,
-    sort TEXT NOT NULL,
-    scroll_top REAL NOT NULL,
-    row_index INTEGER NOT NULL,
+    sort        TEXT NOT NULL,
+    scroll_top  REAL NOT NULL,
+    row_index   INTEGER NOT NULL,
     image_index INTEGER,
-    day_label TEXT NOT NULL,
+    day_label   TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    image_id    INTEGER, -- Migration v11: しおり復元対象の画像ID
+    file_path   TEXT     -- Migration v11: しおり復元対象のファイルパス
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_created ON bookmarks (created_at DESC);
+```
+
+#### ⑧ `tags` / `image_tags` (タグ管理: Migration v10)
+```sql
+CREATE TABLE IF NOT EXISTS tags (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    color      TEXT NOT NULL DEFAULT '#6366f1',
+    sort_order INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 
-CREATE INDEX idx_bookmarks_created ON bookmarks(created_at DESC);
+CREATE TABLE IF NOT EXISTS image_tags (
+    tag_id     INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (tag_id, image_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_tags_image_id ON image_tags(image_id);
 ```
 
-#### ⑦ `thumbnails` (サムネイル専用BLOBストア: `%LOCALAPPDATA%/.../cache/thumbnails.db`)
+#### ⑨ `thumbnails` (サムネイル専用BLOBストア: アプリキャッシュ配下 `cache/thumbnails.db`)
 ```sql
 CREATE TABLE thumbnails (
     quick_hash  TEXT PRIMARY KEY,       -- BLAKE3 サンプリングハッシュ
@@ -406,12 +480,14 @@ CREATE TABLE thumbnails (
     created_at  INTEGER NOT NULL        -- 生成日時 (UNIXエポック秒)
 ) WITHOUT ROWID;
 ```
-* **WITHOUT ROWID の採用**: B-Tree リーフに直接 BLOB を配置し、インデックス引きとテーブル探索の二重ルックアップを排除して SQLite 公式ベンチマーク通りの最高速度を達成。
+* **WITHOUT ROWID の採用**: B-Tree リーフに直接 BLOB を配置し、インデックス引きとテーブル探索の二重ルックアップを排除してBLOB読み取りを高速化。
 * **最適化 PRAGMA**: `page_size = 8192` (8KB), `mmap_size = 268435456` (256MB), `journal_mode = WAL`, `synchronous = NORMAL`。
 
 ---
 
-## 5. 通信インターフェース仕様 (REST API)
+## 5. 通信インターフェース仕様 (REST API / 互換モジュール)
+
+> **位置づけ**: 本アプリの通常起動におけるメインデータ通信は Tauri Native IPC（`invoke`）およびカスタム URI プロトコル（`thumb://`, `original://`）で直接完結する。以下は `src-tauri/src/server.rs` に残置されている HTTP インターフェース（互換・単体テスト用）の仕様であり、ヘルスチェック応答の `version` は `env!("CARGO_PKG_VERSION")`（v0.2.0 時点 `"0.2.0"`）と連動する。
 
 | メソッド | パス | 機能概要 | レスポンス / 挙動 |
 | :--- | :--- | :--- | :--- |
@@ -441,8 +517,8 @@ CREATE TABLE thumbnails (
 | `GET` | `/api/thumbnails/failed` | 失敗画像レコード一覧取得 | `FailedImageRecord[]`（破損・空ファイル診断） |
 | `GET` | `/api/logs` | 直近ログ取得 | `LogEntry[]`（メモリリングバッファから最新順取得） |
 | `POST` | `/api/logs/open` | ログ保存先フォルダ表示 | OSファイルマネージャでログ保存先を開く |
-| `GET` / `POST` | `/api/heartbeat` | フロントエンド・サーバー死活確認 | `{ alive: true, status: "ok", version: "0.1.0" }` |
-| `GET` | `/api/health` | サーバーヘルスチェック | `{ alive: true, status: "ok", version: "0.1.0" }` |
+| `GET` / `POST` | `/api/heartbeat` | サーバー死活確認（`CARGO_PKG_VERSION`連動） | `{ alive: true, status: "ok", version: "0.2.0" }` |
+| `GET` | `/api/health` | サーバーヘルスチェック（`CARGO_PKG_VERSION`連動） | `{ alive: true, status: "ok", version: "0.2.0" }` |
 | `POST` | `/api/shutdown` | バックエンド終了要求 | バックエンドプロセスを安全に終了 |
 
 ---
@@ -451,13 +527,12 @@ CREATE TABLE thumbnails (
 
 ```mermaid
 flowchart LR
-    subgraph OS ["OS ネイティブ環境 (Windows / macOS / Linux)"]
-        Tray["システムトレイ (Taskbar / MenuBar / AppIndicator)"]
-        Protocol["カスタムURIプロトコル (imagemediaviewer://)"]
+    subgraph OS ["OS ネイティブ環境（動作確認: Windows 10/11・Android / macOS・Linux 未検証）"]
+        Tray["システムトレイ (Windows タスクトレイ / Linux・macOS 未検証)"]
     end
 
-    subgraph Backend ["バックエンドサーバー (Rust / Port 14201)"]
-        MainWindow["Tauri メインウィンドウ (WebView2 / React UI)"]
+    subgraph Backend ["Tauri v2 アプリプロセス (Rust バックエンド)"]
+        MainWindow["Tauri メインウィンドウ (WebView2 / Android WebView + React UI)"]
         NativeIPC["Tauri Native IPC (メモリ内通信)"]
         CustomProtocol["カスタム URI プロトコル (thumb://, original://)"]
         TrayHandler["トレイイベントハンドラ (TrayIcon)"]
@@ -465,7 +540,7 @@ flowchart LR
         SettingsManager["設定永続化 (app_settings.json)"]
     end
 
-    Tray -->|左クリック / 右クリックメニュー| AppProcess
+    Tray -->|左クリック / 右クリックメニュー| TrayHandler
     TrayHandler -->|クライアントを開く| MainWindow
     TrayHandler -->|常駐するトグル| SettingsManager
     MainWindow <-->|IPC| NativeIPC
@@ -474,18 +549,18 @@ flowchart LR
 
 ### 6.1 ポートレス一体化とタスクトレイ常駐制御 (Portless Lifecycle & Tray)
 * **ポートレス一体型アーキテクチャ**:
-  * TCP/IPポート（14201 等）を開かないポートレス構成を採用。
+  * 通常起動では TCP/IP ポートを開かないポートレス構成を採用。
   * データ通信は Tauri Native IPC（メモリ内メッセージパイプ）、画像・サムネイル配信は内部プロトコル（`thumb://`, `original://`）で直接完結。
-  * ポート競合、ファイアウォール警告、およびサーバー・クライアント間の非同期による片肺停止を根本的に解消。
+  * ポート競合、ファイアウォール警告、およびサーバー・クライアント間の片肺停止を解消。
 * **タスクトレイ常駐ライフサイクル**:
   * **デフォルト常駐（ON）**: メインウィンドウの「×」ボタンを押した際、`WindowEvent::CloseRequested` を捕捉して `api.prevent_close()` を実行し、ウィンドウを非表示（Hide）にしてタスクトレイに常駐。
-  * **ウィンドウの復元**: タスクトレイアイコンの左クリック、または右クリックメニューの「クライアントを開く」から、非表示中のメインウィンドウを最前面に即座に再表示。
+  * **ウィンドウの復元**: タスクトレイアイコンの左クリック、または右クリックメニューの「クライアントを開く」から、非表示中のメインウィンドウを再表示・最前面化。
   * **停止**: タスクトレイメニューの「終了」を実行することで、アプリケーション全体を停止（`app_handle.exit(0)`）。
 * **「常駐する」設定メニューと設定の永続化**:
   * タスクトレイ右クリックメニューに「✔ 常駐する」（`CheckMenuItem`）を搭載。初期状態は **ON**。
-  * クリックにより ON / OFF を切り替え可能。設定値は `%APPDATA%\com.imagemediaviewer.desktop\app_settings.json` へ自動保存され、次回起動時にも復元。
-  * **OFF の場合**: メインウィンドウの「×」ボタンを押すと、トレイに残らずアプリケーション全体が即座に終了。
-* **トレイ右クリックメニュー構成**:
+  * クリックにより ON / OFF を切り替え可能。設定値はアプリデータディレクトリ（Windows 例: `%APPDATA%\com.imagemediaviewer.desktop\app_settings.json`）へ自動保存され、次回起動時にも復元。
+  * **OFF の場合**: メインウィンドウの「×」ボタンを押すと、トレイに残らずアプリケーション全体が終了。
+* **トレイ右クリックメニュー構成 (`src-tauri/src/tray.rs`)**:
   * **クライアントを開く**: メインウィンドウを表示・最前面化。
   * **✔ 常駐する**: 常駐モードの有効/無効を切り替え（設定は自動保存）。
   * ──────────────（セパレータ）
@@ -495,26 +570,9 @@ flowchart LR
   * ──────────────（セパレータ）
   * **終了**: アプリケーション全体を終了。
 
-### 6.2 通信状態監視と再接続 (Heartbeat & Multi-platform Recovery)
-* **常時監視**: クライアント上部右側の `ConnectionStatusIndicator` により、定期ハートビート（`/api/heartbeat`）で通信状態を可視化。
-* **多重起動防止型ワンクリック起動**:
-  * カスタムプロトコル `imagemediaviewer://launch` のターゲットを、クライアント起動スクリプト（`run.bat`）からサーバー専用ランチャー（`run-server.bat`）へ設定。
-  * `run-server.bat` はリリース版バイナリ（`image-media-viewer.exe`）を優先探索し、`--server-only` 引数を渡して WMI（`Win32_Process.Create`）経由で呼び出し元の親プロセス（ブラウザやシェル等の Job Object）から切り離された独立バックグラウンドプロセスとして起動。
-  * バックエンドバイナリ起動時の無条件クライアント表示呼び出し（`launch_client()`）を NOP 化することで、サーバー起動時に余計な Chrome ウィンドウがもう一つ開いてしまう多重起動問題を抑止。すでに開いているクライアント画面のみが自動再接続されてシームレスに継続利用可能。
-  * フロントエンドからの呼び出しは、最新の Chromium セキュリティポリシー（iframe からの外部プロトコル遮断）に対応し、トップレベルナビゲーション（`window.location.href = "imagemediaviewer://launch"`）を採用。タイマーと段階的バックオフリトライ（1.2秒、3秒、5秒、7.5秒）により、画面遷移を発生させず接続復旧を待機。
-* **URI プロトコルの自動登録と自己修復**:
-  * バックエンド本体（`image-media-viewer.exe`）の初期化エントリポイント（`lib.rs` 内 `ensure_custom_protocol_registered()`）およびデスクトップランチャー（`run.ps1`）の双方に、Windows レジストリ（`HKCU:\Software\Classes\imagemediaviewer`）の自動登録・自己修復ロジックを統合。
-  * インストーラーによるインストール後（`C:\Program Files\ImageMediaViewer` 等）の初回起動時でも、バッチスクリプトに依存せず自身の EXE フルパス（`image-media-viewer.exe --server-only "%1"`）が管理者権限不要（HKCU）で即座に登録される。
-  * プロジェクト移動、再インストール、ポータブル展開時にも常に現在実行中の EXE パスへ自動同期。
-  * プロトコルハンドラ呼び出し時に OS から渡される引数（`%1`）を安全に受け取れるコマンドライン構文を採用。
-  * バッチファイル（`run-server.bat`）内の構文エラーを防止し、CRLF 改行コードを保証。インストーラ配布物（`bundle.resources`）にも同梱。
-* **OS自動判定によるクロスプラットフォーム回復対応**:
-  * フロントエンドがユーザーの `navigator.userAgent` / `navigator.platform` から稼働OS（Windows / macOS / Linux）を自動判定。
-  * 手動回復用コマンドのコピーボタンを、Windows環境では `.\run-server.bat`、macOS / Linux 環境では `./run-server.sh` に自動で切り替え。
-* **段階的自動リトライ機構とユーザーフィードバック**:
-  * URIスキーム呼び出し直後、ボタン上に「サーバー起動を試行中...」とスピナーを表示。
-  * OSプロセス起動のタイムラグ（1.2秒、3秒、5秒、7.5秒）を考慮した段階的自動再接続リトライを実施し、復旧成功率を大幅に向上。万一自動起動しない場合もワンクリックで起動コマンドをコピーして手動実行可能。
-* **自動復帰**: 切断状態からサーバーが再起動・復帰した場合、自動的にタイムラインや画像サマリを再同期。
+### 6.2 廃止済みローカル HTTP 再接続機構の整理
+* **ポートレス移行による廃止**:
+  * Tauri Native IPC への一本化に伴い、過去のローカル HTTP サーバー連携用コンポーネント・スクリプト（`ConnectionStatusIndicator` のUI組み込み、2.5秒間隔の `/api/heartbeat` 定期ポーリング、カスタムプロトコル `imagemediaviewer://launch`、`register-protocol.bat`、`run-server.bat`、`run-server.sh`）は廃止済み。現在は同一プロセス内で完結するため外部再接続UIを使用しない。
 
 ---
 
@@ -562,8 +620,8 @@ flowchart TD
   * `tracing-subscriber` のカスタム `Layer` 実装により、標準出力へのリアルタイム出力と同時に、ファイル永続出力および最新500件のインメモリリングバッファへ逐次記録。
 * **ファイル永続化**:
   * `%APPDATA%\com.imagemediaviewer.desktop\logs\app.log` へ常時アペンド保存。Windows GUI / 非表示バックグラウンド稼働時でもログが消失しない。
-* **低レイテンシAPI取得**:
-  * クライアントは `/api/logs` により、ディスク読み取り負荷なしにインメモリバッファから瞬時に直近ログを取得可能。
+* **低レイテンシ取得**:
+  * クライアントは `get_logs`（および互換 API `/api/logs`）により、ディスク読み取り負荷なしにインメモリバッファから直近ログを取得可能。
 
 ### 7.2 サムネイル生成失敗管理と無限ループ防止
 * **状態コードの厳密分離**:
@@ -649,27 +707,29 @@ flowchart TD
 
 ## 9. 多言語対応 (i18n) アーキテクチャ
 
-ImageMediaViewer は、プログラム本体のロジックと言語リソースを分離し、外部ライブラリ（i18next 等）を追加せずに型安全・超軽量・ゼロアロケーションの独自多言語機構を採用しています。
+ImageMediaViewer は、プログラム本体のロジックと言語リソースを分離し、外部ライブラリ（i18next 等）を追加せずに型安全・ゼロアロケーションの独自多言語機構を採用しています。
 
 ```mermaid
 flowchart LR
     subgraph Frontend ["フロントエンド (React / TypeScript)"]
         UIComp["UIコンポーネント (t() / useTranslation)"]
-        StoreLocale["Zustand store (locale: ja | en)"]
-        Fallback["透過的フォールバック (enマスター)"]
+        StoreLocale["Zustand store (locale: ja | en | zh)"]
+        Fallback["透過的フォールバック (enマスター / selectLocalizedText)"]
         JaRes["日本語リソース (ja.ts)"]
+        ZhRes["簡体字中国語リソース (zh.ts)"]
         EnRes["英語マスターリソース (en.ts)"]
     end
 
     subgraph Backend ["バックエンド (Rust / Tauri v2)"]
         Tray["OSタスクトレイメニュー (update_tray_locale)"]
         Settings["設定永続化 (app_settings.json)"]
-        RustLocales["Rust言語リソース (locales.rs)"]
+        RustLocales["Rust言語リソース (locales.rs: TRAY_JA / TRAY_EN / TRAY_ZH)"]
     end
 
     StoreLocale -->|言語変更| UIComp
     UIComp --> Fallback
     Fallback --> JaRes
+    Fallback --> ZhRes
     Fallback -. "翻訳未達キー" .-> EnRes
     StoreLocale -->|backendApi.setLocale| Settings
     Settings --> Tray
@@ -677,24 +737,24 @@ flowchart LR
 ```
 
 ### 9.1 フロントエンド多言語機構 (`src/locales/`)
-* **独立言語リソース部品 (`en.ts`, `ja.ts`)**:
-  * 英語 (`en.ts`) をマスター型定義（`TranslationSchema`）とし、すべてのカテゴリ（`sidebar`, `statusBar`, `timeline`, `viewer`, `metadata`, `moodboard`, `logModal`, `connection`, `addToBoardModal`, `errorBoundary` 等）のキー構造を型推論。
-  * 新たな言語を追加する際は、単に辞書オブジェクト（`zh.ts`, `es.ts` 等）を追加・登録するだけで容易に拡張可能。
+* **独立言語リソース部品 (`en.ts`, `ja.ts`, `zh.ts`)**:
+  * 英語 (`en.ts`) をマスター型定義（`TranslationSchema`）とし、すべてのカテゴリ（`sidebar`, `statusBar`, `timeline`, `viewer`, `metadata`, `moodboard`, `contextMenu`, `tagEdit`, `contextMenuSettings`, `logModal`, `addToBoardModal`, `errorBoundary` 等）のキー構造を型推論。
+  * `SUPPORTED_LOCALES` で対応言語（`ja`, `en`, `zh`）の選択肢を一元管理し、`selectLocalizedText` ヘルパーによる動的な文言選択も共通化。
 * **開発先行時の自動英語フォールバック**:
-  * 機能開発が先行し、特定言語リソースへの翻訳登録が追いつかない場合でも、キー単位で自動的に英語マスターリソースから取得して表示。未翻訳箇所でアプリがクラッシュしたりキー名（`timeline.toolbar.reload` 等）がそのまま露出することを防止。
+  * 機能開発が先行し、特定言語リソースへの翻訳登録が追いつかない場合でも、キー単位で自動的に英語マスターリソースから取得して表示。未翻訳箇所で表示崩れやキー名（`timeline.toolbar.reload` 等）がそのまま露出することを防止。
 * **ホットパスのゼロアロケーション・性能劣化防止**:
   * タイムライン仮想スクロールグリッド（`GridCell`）等、1秒間に数百回呼び出される可能性のあるホットパスでのオーバーヘッドを徹底排除。
   * `getNestedValue`: ドット区切り文字列（`category.item`）を split 配列生成せず、`indexOf('.')` で直接切り出すゼロヒープアロケーション検索を実装。
-  * 置換パラメータ（`{param}`）が含まれない静的テキストは、正規表現マッチングをバイパスして即座に返却。
-* **UI言語切替トグル**:
-  * サイドバー下部に「日本語 / English」切り替えUIを常設。LocalStorage およびバックエンド設定へ即時永続化。
+  * 置換パラメータ（`{param}`）が含まれない静的テキストは、正規表現マッチングをバイパスしてそのまま返却。
+* **UI言語切替ドロップダウン (`Sidebar.tsx`)**:
+  * サイドバー最下部に `SUPPORTED_LOCALES` を参照するドロップダウン（`select#sidebar-locale-select`: 日本語 / English / 简体中文）を常設。`localStorage` およびバックエンド設定へ即時永続化。
 
 ### 9.2 Rust バックエンド多言語機構 (`src-tauri/src/locales.rs`, `tray.rs`)
 * **タスクトレイの動的言語切替**:
-  * OSタスクトレイのメニュー（「メイン画面を開く」「常に最前面表示」「常駐する」「終了」）およびトレイアイコンのツールチップを、アプリを再起動することなく実行時に即座に切り替え。
+  * OSタスクトレイのメニュー（「クライアントを開く」「常駐する」「フォルダを再走査」「データフォルダを開く」「ログフォルダを開く」「終了」）およびトレイアイコンのツールチップを、アプリを再起動することなく実行時に即座に切り替え。
   * `setup_system_tray` 時に作成した各メニューアイテムのハンドルを `TrayMenuHandles` 構造体として `app.manage` に保持し、`set_locale` コマンド呼び出し時に `tray.rs` の `update_tray_locale` が各ハンドルの `set_text` を呼んで即時更新。
-* **ゼロアロケーション `&'static str` 参照**:
-  * バックエンドのトレイメッセージはヒープ割り当てを行わず、静的参照（`&'static TrayMessages`）を直接返却。未知の言語コードに対しても英語（`TRAY_EN`）へ安全にフォールバック。
+* **ゼロアロケーション `&'static str` 参照 (`get_tray_messages`)**:
+  * バックエンドのトレイメッセージ（`TRAY_EN`, `TRAY_JA`, `TRAY_ZH`）はヒープ割り当てを行わず、静的参照（`&'static TrayMessages`）を直接返却。未知の言語コードに対しても英語（`TRAY_EN`）へ安全にフォールバック。
 * **設定の自動同期永続化**:
   * 言語設定は `AppSettings` の `locale` フィールドにシリアライズされ、次回起動時もトレイメニューおよびUIが前回の言語で復元。
 
@@ -763,11 +823,11 @@ flowchart TD
   * キャンバス全体に対して 2本指タッチを監視し、キャンバスのピンチイン/ピンチアウトズームおよび2本指パン移動をサポート。
 * **アイテム・メモ・ハンドルのドラッグ操作**:
   * アイテム移動、回転ハンドル、リサイズハンドル、メモ移動・リサイズ、クリッピング矩形選択のすべてを PointerEvent 化。
-  * ポインターキャプチャにより、指でハンドルを隠してしまうような小さなUIでも外れることなく快適に操作可能。
+  * ポインターキャプチャにより、指でハンドルを隠してしまうような小さなUIでも外れることなく操作可能。
 
 ### 10.4 タイムラインとサイドバーのモバイル最適化 (`VirtualTimeline.tsx`, `Sidebar.tsx`, `TimelineScrubber.tsx`)
 * **スクラバーのポインタードラッグ**:
-  * タイムライン右端の高速スクロールバーを PointerEvent 化し、指でなぞるだけで数万枚のライブラリを瞬時にスクロール可能に。
+  * タイムライン右端の高速スクロールバーを PointerEvent 化し、指でなぞって任意の期間へ素早くスクロール可能。
 * **タイムライン縦スクロールの保護**:
   * モバイル環境（`isMobileEnvironment`）およびタッチ操作時（`pointerType === "touch"`）は、デスクトップ用のドラッグ矩形選択（ラバーバンド選択）を抑止し、指による上下フリックスクロールを最優先。
 * **サイドバーのフォルダおよびムードボード並び替え**:
@@ -821,12 +881,12 @@ flowchart TD
 
 ### 11.4 モバイル体験強化 (`StatusBar.tsx`, `GridCell.tsx`, `useBackNavigation.ts`, `MoodboardCanvas.tsx`)
 * **Android 13+ (API 33+) メディア権限対応**:
-  * Android 13以降で変更された細分化パーミッション（`READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`）を AndroidManifest に宣言し、安全な画像アクセスを実現。
+  * AndroidManifest に静止画アクセス用の細分化パーミッション `READ_MEDIA_IMAGES`（および下位互換・全ファイル管理権限）を宣言し、画像ファイルへのアクセスに対応。
 * **初期セルサイズとステータスバー列数調整**:
-  * モバイル環境での初期セルサイズを 96px に設定（3〜4列の適正密度を自動確保）。
+  * モバイル環境での初期セルサイズを 96px に設定（3〜4列の適正密度を確保）。
   * コンパクト画面（`isCompact`）時、下部ステータスバーに縮小・拡大（列数増減）ボタンを常設し、多言語対応ツールチップを提供。
-* **タッチ長押し（500ms）複数選択 (`GridCell.tsx`)**:
-  * タッチデバイスにおいて 500ms の長押しで複数選択モードへ直感的に移行。誤操作防止のため移動距離 > 10px でキャンセル。バイブレーション連動。
+* **タッチ長押し（450ms）コンテキストメニュー＆複数選択トグル (`GridCell.tsx`, `ContextMenu.tsx`)**:
+  * タッチデバイスにおいて 450ms の長押しで `ContextMenu`（モバイルではボトムシート）を起動する統一仕様を採用（移動距離 > 10px でキャンセル、`navigator.vibrate(40)` 連動）。メニュー内の「この画像を選択 / 選択を解除」および選択モード切替ボタンから複数選択を行える（詳細は §14 / §20 を参照）。
 * **Android 戻るボタン階層ナビゲーション (`useBackNavigation.ts`)**:
   * `window.history` / `popstate` とストア状態を連動させ、最上位ダイアログ（Log / AddToBoard）→ ビューア → 複数選択解除 → ムードボードからタイムラインへ復帰 → モバイルサイドバー閉の優先順序で安全に 1段ずつ戻すUXを実現。UIボタンによるクローズ時も履歴スタックと同期。
 * **ムードボード LOD (Level of Detail) 制御 (`MoodboardCanvas.tsx`)**:
@@ -848,11 +908,11 @@ flowchart TD
 
 ## 12. プラグインアーキテクチャおよび機能拡張設計
 
-### 12.1 バックエンド・完全分離型動的プラグインランタイム機構 (`src-tauri/src/plugins/`)
-* **動機と本体からの完全分離・独立バイナリ化**:
+### 12.1 バックエンド・分離型動的プラグインランタイム機構 (`src-tauri/src/plugins/`)
+* **動機と本体からの分離・独立バイナリ化**:
   * 独自バイナリ画像形式や専門ソフトウェア形式（CLIP STUDIO PAINT 等）のデコード・抽出ロジックを本体コードに統合・ハードコードすると、フォーマットの追加や修正のたびにアプリ本体全体の再コンパイル（`cargo build`）が必要となる。
-  * これを抜本的に解決するため、特定形式のデコード・抽出ロジックおよび固有IDハードコード（`format.clipstudio` や専用コマンド `open_in_clip_studio`）を本体コアから完全に撤廃し、**独立バイナリ（C-ABI動的ライブラリ `cdylib` および独立実行バイナリ `bin`）として完全分離**。
-  * マニフェストファイル（`plugin.json`）と独立バイナリを配置（またはGUIからインポート）するだけで、本体の再ビルドや設定ファイルの手動編集を一切行うことなく動的ロード・実行できるアーキテクチャを確立。
+  * これを解決するため、特定形式のデコード・抽出ロジックおよび固有IDハードコード（`format.clipstudio` や専用コマンド `open_in_clip_studio`）を本体コアから撤廃し、**独立バイナリ（C-ABI動的ライブラリ `cdylib` および独立実行バイナリ `bin`）として分離**。
+  * マニフェストファイル（`plugin.json`）と独立バイナリを配置（またはGUIからインポート）するだけで、本体の再ビルドや設定ファイルの手動編集を行うことなく動的ロード・実行できるアーキテクチャを確立。
 * **マニフェスト（`plugin.json`）駆動の画像抽出エンジン (`plugins/extractor.rs`, `plugins/runtime.rs`)**:
   * `binary`: 独立ビルドされた動的ライブラリ（`cdylib`）または独立実行CLIバイナリ（`bin`）をロード・実行する抽出器。
     * **C-ABI 動的呼び出し (`libloading`)**: プラットフォーム固有ライブラリ（`.dll` / `.so` / `.dylib`）を動的ロードし、エクスポート関数（`imv_plugin_init`, `imv_plugin_extract_metadata`, `imv_plugin_extract_preview`, `imv_plugin_free_buffer`）をインメモリで高速直接呼び出し。
@@ -864,7 +924,7 @@ flowchart TD
   * 特定プラグインをUIから個別に無効化する場合は `"!<plugin_id>"`（例: `"!format.clipstudio"`）の否定パターンを優先評価することで、ワイルドカード下でもクリーンな個別ON/OFF制御を実現。
 * **GUIからのワンクリック導入・ZIP展開機構 (`commands::install_plugin_from_path`)**:
   * ユーザーが `.zip` アーカイブ、プラグインフォルダ、または `plugin.json` を指定してインポートできる `install_plugin` IPC コマンドを実装。
-  * 新規外部クレート依存を増やさず、OS標準の `tar -xf`（Windows 10/11+, macOS, Linux 標準搭載）および Windows PowerShell `Expand-Archive` フォールバックを用いて一時ディレクトリへ展開し、マニフェスト検証後に `%APPDATA%\com.imagemediaviewer.desktop\plugins\<folder>` へ配置・即時リロード＆監視フォルダ差分再走査を実行。
+  * 新規外部クレート依存を増やさず、OS標準の `tar -xf`（Windows 10/11 標準搭載。macOS / Linux 向けの同名コマンドも実装上考慮しているが実機未検証）および Windows PowerShell `Expand-Archive` フォールバックを用いて一時ディレクトリへ展開し、マニフェスト検証後に `%APPDATA%\com.imagemediaviewer.desktop\plugins\<folder>` へ配置・即時リロード＆監視フォルダ差分再走査を実行。
 * **スキャナーの動的走査拡張と確実なインデックス合流**:
   * **網羅的探索パス (`get_plugin_search_dirs`)**:
     * 実行ファイル直下（`<exe_dir>/plugins`）、Tauriリソース配下（`<exe_dir>/../plugins`）、開発環境（`CARGO_MANIFEST_DIR/../plugins`）、ユーザーデータディレクトリ（`%APPDATA%/.../plugins/`）を網羅的に探索。
@@ -893,8 +953,9 @@ flowchart TD
   * フロントエンド側のアクションを `ContextMenuActionPlugin`（`id`, `pluginId`, `label`, `icon`, `order`, `isAvailable`, `execute`）として抽象化。
   * バックエンドが `PluginActionDefinition` に親フォーマットプラグインの `plugin_id` を自動付与して返却するため、フロントエンド側で不安定な正規表現推測を行うことなく、親プラグインの有効/無効状態およびアクション自身の有効/無効状態を `isPluginIdEnabled` で正確に判定。
 * **ムードボードへのコンテキストメニュー適用 (`MoodboardCanvas.tsx`, `ContextMenu.tsx`)**:
-  * ムードボード上の画像アイテム（`BoardItem`）右クリック時に `openContextMenu(x, y, imageId, imageRecord, boardItemContext)` を呼び出し、タイムラインやビューワと共通のファイル操作・外部アプリ連携（CLIP STUDIO PAINTで開く等）を提供。
-  * `boardItemContext` が存在する場合は、コンテキストメニュー上部に「ムードボード操作」セクション（最前面へ移動、最背面へ移動、左右反転、上下反転、位置ロック切替、ボードから外す）を統合表示。
+  * ムードボード上の画像アイテム（`BoardItem`）右クリック時に `openContextMenu({ x, y, record, boardItemContext })` を呼び出し、タイムラインやビューワと共通のファイル操作・外部アプリ連携（CLIP STUDIO PAINTで開く等）を提供。
+  * `boardItemContext`（`BoardItemContextMenuProps`）には現在の `crop`（`NormalizedCropRect | null`）、`flipH`、`flipV`、および `onStartCrop` / `onResetCrop` コールバックを含め、コンテキストメニュー上部の「ボード配置操作」セクションに最前面へ移動、最背面へ移動、左右反転、上下反転、未ロック時の「クリッピングを編集」、クロップ済みかつ未ロック時の「クリッピングをリセット」、位置ロック切替、ボードから外すを統合表示する。
+  * さらに `ContextMenu.tsx` は `boardCtx` から有効変換をまとめた `boardTransform: ImageTransformParams | undefined` を構築して `ActionContext.transform` および `executeSimilarImageSearch` へ引き渡し、右クリックからの画像コピー・類似画像Web検索が見かけ通りの切り抜き＋反転状態で実行されるようにする。
   * 右クリックメニューから「ゴミ箱へ移動」が実行された場合も `timelineRefreshTick` の変化を検知してボードアイテム一覧を即座に再同期。
 * **プラグイン管理 & 外部アプリ連携設定モーダル (`ContextMenuSettingsModal.tsx`)**:
   * **「プラグイン管理」タブ**: 導入済み・ビルトインプラグイン（`format.raw`, `archive.zip` 等）一覧の表示、個別の有効/無効（ON/OFF）トグル、「ZIPから追加」「フォルダから追加」によるワンクリック導入、プラグインフォルダを開くボタン、即時再読込ボタンを提供。`handleTogglePlugin` で有効/無効を切り替えた際は、`updateAppSettings` と一覧再取得（`fetchPlugins`）の完了直後に `await backendApi.rescan()` を呼び出してから `refreshTimeline()` を実行し、監視フォルダの再スキャンとタイムライン更新を即座に反映。
@@ -914,22 +975,22 @@ flowchart TD
 
 ---
 
-## 13. 全プラットフォーム共通・独立外部バイナリプラグインアーキテクチャ
+## 13. プラットフォーム横断・独立外部バイナリプラグインアーキテクチャ
 
 ### 13.1 背景と設計原則（本体コアの純化）
-* **特定独自形式コードの本体からの完全排除**:
-  * CLIP STUDIO PAINT（.clip）をはじめとする各種独自プロプライエタリ形式のデコード処理、専用IPCコマンド（旧 `open_in_clip_studio`）、および特定プラグインID文字列を本体コア（`src-tauri` および `src/`）から完全に分離・削除。
-  * 本体コアはフォーマット固有の知識を一切持たない「純粋なプラグインホスト」に徹し、コードベースの肥大化と特定形式への依存を恒久的に防止。
+* **特定独自形式コードの本体からの分離**:
+  * CLIP STUDIO PAINT（.clip）をはじめとする各種独自プロプライエタリ形式のデコード処理、専用IPCコマンド（旧 `open_in_clip_studio`）、および特定プラグインID文字列を本体コア（`src-tauri` および `src/`）から分離・削除。
+  * 本体コアはフォーマット固有の知識を持たない「プラグインホスト」に徹し、コードベースの肥大化と特定形式への依存を防止。
 
 ### 13.2 プラットフォーム別バイナリ設定 (`PlatformBinaryConfig`)
 * **OS別マッピングと自動解決**:
   * `src-tauri/src/plugins/manifest.rs` の `PlatformBinaryConfig::PerPlatform` に `android: Option<String>` を追加。
   * `target_os = "android"` の場合、`android` 設定値を最優先し、未定義時は `linux` → `default` へフォールバック解決。
 * **各プラットフォームのバイナリ形式**:
-  * **Windows**: `imv_clipstudio.dll`（C-ABI cdylib） / `clipstudio_plugin.exe`（CLI）
-  * **Linux**: `libimv_clipstudio.so`（C-ABI cdylib） / `clipstudio_plugin`（CLI）
-  * **macOS**: `libimv_clipstudio.dylib`（C-ABI cdylib） / `clipstudio_plugin`（CLI）
-  * **Android**: `libimv_clipstudio.so`（C-ABI cdylib）
+  * **Windows（動作確認済み）**: `imv_clipstudio.dll`（C-ABI cdylib） / `clipstudio_plugin.exe`（CLI）
+  * **Android（動作確認済み）**: `libimv_clipstudio.so`（C-ABI cdylib）
+  * **Linux（マニフェスト定義・実機ビルド未検証）**: `libimv_clipstudio.so`（C-ABI cdylib） / `clipstudio_plugin`（CLI）
+  * **macOS（マニフェスト定義・実機ビルド未検証）**: `libimv_clipstudio.dylib`（C-ABI cdylib） / `clipstudio_plugin`（CLI）
 
 ### 13.3 Android における C-ABI 動的ライブラリロードおよびマニフェスト展開機構 (`extractor.rs`, `MainActivity.kt`)
 * **Bionic `dlopen` / `libloading` の有効化**:
@@ -956,9 +1017,10 @@ flowchart TD
   * Android のフォルダ表示はエクスプローラーのような単一のファイルパス起動に対応しておらず、`DocumentsContract` または MIME `resource/folder` 構造が必要。
   * CLIP STUDIO PAINT 等の外部ツール連携は CLI 実行バイナリではなく Android パッケージインテント（Chooser + MIME `application/x-clip`）で連携する必要がある。
   * Scoped Storage（Android 10+）環境下では、外部ストレージの写真削除において `MediaStore` ContentResolver の連携削除が必要。
+  * Android 環境ではデスクトップ用クリップボードクレート（`arboard`）が動作せず、またブラウザ Canvas の非同期処理に伴う User Activation 消失や WebView 制約により画像コピーおよび類似画像検索時の「ブラウザへ `Ctrl+V` 貼り付け」操作が困難であった。
   * モバイル・タッチデバイスにおいて、長押し操作がタイムライン複数選択に奪われ、ビューワやムードボードでもコンテキストメニューが開けない操作性の課題が存在した。
 * **アーキテクチャ概要**:
-  * 新規外部クレートへの依存を一切追加せず（`AGENTS.md` §2）、Tauri v2 標準の Android プラグイン登録機構（`api.register_android_plugin` / `PluginHandle.run_mobile_plugin`）を活用したゼロ依存のネイティブブリッジを構築。
+  * 新規外部クレートへの依存を追加せず（`AGENTS.md` §2）、Tauri v2 標準の Android プラグイン登録機構（`api.register_android_plugin` / `PluginHandle.run_mobile_plugin`）を活用したゼロ依存のネイティブブリッジを構築。
 
 ```mermaid
 flowchart TD
@@ -966,11 +1028,14 @@ flowchart TD
         GridCell["GridCell (長押し 450ms)"]
         Viewer["ImageViewerModal (長押し 450ms & ⋮ ボタン)"]
         Moodboard["MoodboardCanvas (長押し 450ms & ⋮ ボタン)"]
-        ContextMenuUI["ContextMenu (共通UI)"]
+        ContextMenuUI["ContextMenu / ActionRegistry (isLikelyDirectImageUrl)"]
     end
 
-    subgraph RustBridge ["Tauri バックエンド層 (src-tauri/src/android_native.rs)"]
-        Commands["commands.rs (open_file, show_in_folder, trash_file)"]
+    subgraph RustBridge ["Tauri バックエンド層 (commands.rs / similar_search.rs / android_native.rs)"]
+        Commands["commands.rs (open_file, show_in_folder, trash_file, copy_image_to_clipboard, upload_image_for_similar_search)"]
+        SimilarSearch["similar_search.rs (BrowserFormSpec / execute_similar_search_upload)"]
+        DesktopForm["Desktop: 一時HTML自動POSTフォーム (imv_search_forms / AssocQueryStringW)"]
+        SearchHttp["強化版 ureq 直接 POST (Yandex / フォールバック)"]
         PluginHandle["AndroidMediaHandle (run_mobile_plugin)"]
     end
 
@@ -978,7 +1043,8 @@ flowchart TD
         Plugin["AndroidMediaPlugin.kt"]
         FileProvider["androidx.core.content.FileProvider"]
         ContentResolver["MediaStore ContentResolver"]
-        OSChooser["Intent.createChooser (アプリ選択シート)"]
+        ClipboardMgr["ClipboardManager (ClipData.newUri)"]
+        LensShare["shareImageForSearch (com.google.ar.lens -> googlequicksearchbox -> OS Chooser)"]
         DocumentsUI["DocumentsContract (Files アプリ)"]
     end
 
@@ -986,9 +1052,14 @@ flowchart TD
     Viewer --> ContextMenuUI
     Moodboard --> ContextMenuUI
     ContextMenuUI --> Commands
+    Commands --> SimilarSearch
+    SimilarSearch --> DesktopForm
+    SimilarSearch --> SearchHttp
+    SimilarSearch --> PluginHandle
     Commands --> PluginHandle
     PluginHandle --> Plugin
-    Plugin --> FileProvider --> OSChooser
+    Plugin --> FileProvider --> LensShare
+    FileProvider --> ClipboardMgr
     Plugin --> DocumentsUI
     Plugin --> ContentResolver
 ```
@@ -999,11 +1070,13 @@ flowchart TD
    * `@Command openFile(invoke)`: `FileProvider.getUriForFile` により安全な `content://com.imagemediaviewer.desktop.fileprovider` URI を動的発行し、`FLAG_GRANT_READ_URI_PERMISSION` を付与。MIME タイプを自動判定（`.clip` は `application/x-clip`）し、指定されたパッケージ（`jp.co.celsys.clipstudiopaint.googleplay` 等）または OS 標準 Chooser シートを表示。
    * `@Command openFolder(invoke)`: `DocumentsContract` を用いて Android 標準 Files アプリ（`content://com.android.externalstorage.documents/document/primary%3A<相対パス>`）をダイレクト起動。フォールバックとして MIME `resource/folder` の Intent Chooser およびストレージ設定画面表示と Toast フィードバックを多層的に実装。
    * `@Command trashFile(invoke)`: `File.delete()` を実行し、Scoped Storage 制約による失敗時は `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` に対する ContentResolver 削除を試行。削除後は `MediaScannerConnection.scanFile` で OS メディアインデックスを即座に更新。
+   * `@Command copyImage(invoke)`: ファイル実在検証後、`FileProvider.getUriForFile` で `content://` URI を生成し、Android システムサービスの `ClipboardManager` へ `ClipData.newUri(activity.contentResolver, "Image", contentUri)` として設定。
+   * `@Command shareImageForSearch(invoke)`: `FileProvider.getUriForFile` で取得した `content://` URI と拡張子ベースの MIME タイプを用いて `Intent(Intent.ACTION_SEND)`（`EXTRA_STREAM`, `clipData`, `FLAG_GRANT_READ_URI_PERMISSION`, `FLAG_ACTIVITY_NEW_TASK`）を構築。`engineId` が `"google_lens"` または未指定時は、`<queries>` に宣言済みの候補パッケージ群 `listOf("com.google.ar.lens", "com.google.android.googlequicksearchbox")`（単体版 Google Lens → Google アプリ内蔵 Lens）を順に試行し、`sendIntent.setPackage(pkg)` の上で `sendIntent.resolveActivity(activity.packageManager) != null` により `ACTION_SEND` + 対象 MIME を実際に受理可能か事前確認してから起動する（未解決・例外時は必ず `sendIntent.setPackage(null)` に戻して次候補へ移行）。全候補失敗または他エンジン時は `Intent.createChooser`（タイトル「類似画像を検索するアプリを選択」）を起動。
 2. **`android_native.rs` (`src-tauri/src/android_native.rs`)**:
    * Tauri アプリ起動時に `tauri::plugin::Builder` から `com.imagemediaviewer.desktop.AndroidMediaPlugin` を安全に登録。
-   * `open_file`, `open_folder`, `trash_file` のディスパッチャを提供し、非 Android ビルド時は自動でノーオペレーションまたはエラーハンドリングを行うマルチプラットフォーム透過設計。
+   * `open_file`, `open_folder`, `trash_file`, `copy_image`, `share_image_for_search` のディスパッチャを提供し、非 Android ビルド時は自動でノーオペレーションまたはエラーハンドリングを行うマルチプラットフォーム透過設計。
 3. **`file_paths.xml` 拡張**:
-   * `<root-path name="root" path="." />`, `<files-path>`, `<external-files-path>`, `<external-cache-path>`, `<cache-path>` を登録し、端末内ストレージおよび SD カード内のあらゆる画像ファイルに対して有効な `content://` URI 生成を可能にした。
+   * `<root-path name="root" path="." />`, `<files-path>`, `<external-files-path>`, `<external-cache-path>`, `<cache-path>` を登録し、端末内ストレージ・SDカード内の画像ファイルおよびキャッシュ領域（`imv_share_cache/`）に書き出した変換PNG/JPEGに対しても有効な `content://` URI 生成を可能にした。
 
 ### 14.3 タッチジェスチャー＆長押し操作性設計
 * **450ms 長押し共通検知**:
@@ -1012,8 +1085,34 @@ flowchart TD
   * タイマー発火時に `navigator.vibrate?.(40)` による触覚フィードバックを与えた上で、タッチ座標にコンテキストメニューを展開。
 * **ワンタップ「⋮」メニューボタン**:
   * 詳細ビューアの上部ツールバー、およびムードボード選択中アイテムのアクションバーに `MoreVertical` ボタンを常設配置。タッチ長押しに不慣れなユーザーでもワンタップでコンテキストメニューへアクセス可能。
-* **パスコピーの即時フィードバック**:
+* **パス・画像コピーの即時フィードバック**:
   * クリップボードコピー成功時にバイブレーション（30ms）と画面下部への自動消去型トースト通知を表示し、操作完了を明示。
+
+### 14.4 画像クリップボードコピー＆類似画像Web検索の多層連携設計 (`ipc.ts`, `registry.ts`, `similar_search.rs`, `commands.rs`)
+* **全プラットフォーム統一クリップボードコピー (`copyImageWithToast`, `copyImageViaBrowserCanvasFallback`, `copy_image_to_clipboard`)**:
+  * `action.copy_image` のモバイル非表示制限および `copyImageWithToast` 冒頭の早期リターンを廃止し、Android を含む全プラットフォームで `backendApi.copyImageToClipboard` を最優先実行。
+  * **オンザフライ切り抜き＋反転対応＆容量ゼロ設計 (`copy_image_to_clipboard_with_transform`)**: `copyImageWithToast`、`copyImageToClipboard`、および Rust コマンド `copy_image_to_clipboard` はオプショナルな変換パラメータ `crop?: NormalizedCropRect | null`, `flipH?: boolean`, `flipV?: boolean` を受け取れる契約を持つ（未指定時は互換維持のため余分なキーを含めない）。デスクトップ環境では `load_oriented_dynamic_image` の結果に対しインメモリで `apply_image_crop_and_flip` を適用してクリップボードへ転送し、ディスクへの一時ファイル保存ゼロを達成。
+  * **Android バックエンド処理**: `load_oriented_dynamic_image` を共通ヘルパーとして切り出し（DRY）、アーカイブ仮想パス（`!/`）・プラグイン形式・EXIF `orientation != 1`、または有効なクロップ／反転（`needs_transform`）が必要な画像はデコード・変換（`apply_image_crop_and_flip`）してキャッシュ配下 `imv_share_cache/clipboard_image.png` へ単一上書き保存してから `android_native::copy_image` を呼び出す。無変換の正立通常ファイルは実パスを直接 `android_native::copy_image` へ渡し、ムードボード合成PNG（`copy_png_bytes_to_clipboard`）も `imv_share_cache/clipboard_board.png` 経由でコピー。
+  * **ブラウザ Canvas フォールバック (`copyImageViaBrowserCanvasFallback`)**: バックエンドコピー失敗時、画像IDが存在すれば Canvas フォールバックを実行。非同期画像ロードと `canvas.toBlob` 待機による User Activation 消失を防ぐため、`new ClipboardItem({ "image/png": blobPromise })` で `Promise<Blob>` を直接渡す方式を優先し、`ClipboardItem` が `Promise` 未対応の環境・テストモック向けには解決済み `Blob` を渡す同期再試行フォールバックを備える。有効な `transform`（`ImageTransformParams`）が渡された場合は元画像サイズから `(sx, sy, sw, sh)` を切り抜いて Canvas 寸法を切り抜きサイズに設定し、さらに `ctx.save()` / `ctx.translate()` / `ctx.scale()` で可視領域その場反転を描画してからエンコードする（無変換時は従来どおり `ctx.drawImage(img, 0, 0)` のみを実行）。
+* **類似画像Web検索のモジュール分離と多層ルーティング (`registry.ts`, `similar_search.rs`, `commands.rs`)**:
+  * **バックエンド責務分離とデータ駆動設計 (`similar_search.rs`)**: 類似画像検索ロジックおよびユニットテストを `commands.rs` から独立モジュール `similar_search.rs` へ移設・刷新し、`commands.rs` の `upload_image_for_similar_search` は `execute_similar_search_upload` へ委譲する。検索エンジン種別は `SimilarSearchEngine`（`GoogleLens`, `Yandex`, `Bing`, `SauceNao`）で識別し、各エンジンのブラウザ自動 POST フォーム仕様を `BrowserFormSpec`（`BrowserFormPayloadKind::BinaryFileField` / `Base64HiddenField`）の定数テーブル `browser_form_spec(engine)` でデータ駆動管理する。
+  1. **クリップボード保持**: プラットフォームを問わず最初に `backendApi.copyImageToClipboard` を実行し、失敗時は `console.warn` で警告を記録した上で `copyImageViaBrowserCanvasFallback` へフォールバック。`executeSimilarImageSearch` の第6引数 `transform?: ImageTransformParams` に有効な変換が存在する場合（`resolveEffectiveTransform` / `hasEffectiveImageTransform`）は `{ id, crop, flipH, flipV }` 付きでクリップボードコピーと Canvas フォールバックを実行し、無変換時は従来どおり `copyImageToClipboard(recordId)` を呼び出す。
+  2. **直リンク画像URLのみの `urlTemplate` 優先と変換時バイパス (`isLikelyDirectImageUrl`)**: `sourceUrl` が `http(s)://` で始まる場合でも、Pixiv 作品ページ（`pixiv.net/artworks/...`）・X ポストページ（`x.com/.../status/...`）・Pinterest ピンページ等の HTML 記事 URL や、`localhost` / `127.0.0.1` / `::1` / `0.0.0.0` / `pximg.net` 等の直接取得不可・Hotlink 制限ドメインを誤って `urlTemplate` へルーティングしないよう、`isLikelyDirectImageUrl` で画像拡張子末尾（`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif`, `.jfif`）または既知画像 CDN パターン（`pbs.twimg.com/media/` + `format=` クエリ等）と判定された場合のみ `urlTemplate` で直接検索を開く。さらに**ムードボード上でクロップまたは反転が適用された画像（`hasVisualTransform === true`）では、公開直リンク `sourceUrl` があっても元URL検索では可視領域と一致しないため `urlTemplate` を強制バイパス**し、記事 URL 等と同様に手順3以降のオンザフライ変換・アップロード経路へ誘導する。
+  3. **オンザフライ切り抜き＋反転と拡張 IPC 契約 (`apply_image_crop_and_flip`, `SimilarSearchUploadResult`)**: バックエンドは `load_oriented_dynamic_image` による正立デコード直後に `apply_image_crop_and_flip` を通し、`is_effective_crop` が `true` の場合は安全クランプ済み矩形で `crop_imm` 切り抜きを行い、続いて切り抜き後の可視領域そのものに対して `fliph()` / `flipv()` を適用する（無変換時は加工なしの透過返却）。その後、長辺 1000px 以内へ縮小・JPEG（品質 85）エンコードし、`upload_image_for_similar_search`（引数に `engineName`, `locale`, `crop`, `flipH`, `flipV` を対応。フロントエンドからは変換時のみ `crop`, `flipH`, `flipV` を送信）から `SimilarSearchUploadResult { resultUrl, sharedNatively, openedViaForm, method, diagnostic }`（`method` は `"browser_form"` | `"direct_upload"` | `"android_share"` | `"fallback"`）を返却する。切り抜き済み画像の恒久ファイル保存は行わず容量消費ゼロを保つ。
+  4. **デスクトップ環境: 一時 HTML 自動 POST フォーム方式 (`browser_form`)**:
+     * `GoogleLens`（`https://lens.google.com/v3/upload?re=df&ep=gisb` + `hl` / `st`、`encoded_image`）、`Bing`（`https://www.bing.com/images/search?view=detailv2&iss=sbiupload&FORM=SBIHMP`、`imageBin` Base64）、`SauceNAO`（`https://saucenao.com/search.php`、`file`）については、ユーザーの実ブラウザセッション・Cookie・TLS 指紋を活かしてボット判定や検索結果URL形式変更の影響を回避するため、一時 HTML 自動 POST フォームを生成して既定ブラウザで開く（`openedViaForm: true`, `method: "browser_form"`）。
+     * **HTML 安全性・戻るループ防止 (`build_auto_submit_html`)**: `<meta name="referrer" content="no-referrer">` を付与し、`html_escape` / `js_string_literal` により XSS・スクリプト破壊を防止、`fallback_paste_url` も `http(s)://` のみ許可。JS で Base64 JPEG から `File` + `DataTransfer` を構築して `<input type="file">` に復元し、送信する。ブラウザの「戻る」ボタン押下時は `performance.getEntriesByType("navigation")[0]?.type === "back_forward"`、`pageshow`（`ev.persisted`）、および `try/catch` で保護された `sessionStorage` フラグを検知して自動送信を抑止し、「再検索する」ボタン＋「検索ページを開く」リンクを表示して無限ループを防止する（`<noscript>` フォールバックも同梱）。
+     * **一時ファイルライフサイクル (`cleanup_expired_search_forms`)**: 一時 HTML は `cache_dir/imv_search_forms/search_<unix_ms>_<seq>.html` に出力し、アプリ起動時（`lib.rs`）および検索実行時に TTL 10分（600秒）を超過したファイルを自動清掃する。
+     * **Windows 既定ブラウザ直接起動 (`resolve_windows_default_https_browser`)**: `.html` ファイルの関連付けがコードエディタ等に割り当てられている環境でエディタが誤起動するのを防ぐため、`Win32_UI_Shell` の `AssocQueryStringW` を `"https"` に対して呼び出して既定ブラウザ実行ファイルを特定し、`url::Url::from_file_path` で生成した RFC 8089 準拠 `file:///` URL（日本語・空白パス対応）を引数に `std::process::Command::spawn()` で直接起動する（`rundll32.exe` / `explorer.exe` / `cmd.exe` / PowerShell / `mshta.exe` 等の汎用ホスト除外、失敗時は `tauri-plugin-opener` へフォールバック）。
+  5. **強化版 `ureq` 直接 POST (`Yandex` および一時 HTML 起動失敗時フォールバック)**:
+     * `Yandex`（`https://yandex.com/images-apphost/image-download`、`Accept: application/json`、`Origin`/`Referer` 付与）は `ureq`（タイムアウト 8秒、リダイレクト抑止）で直接 POST し、JSON の `cbir_id` 等から検索 URL を生成して `resultUrl` を返却（`method: "direct_upload"`）。
+     * 一時 HTML 起動失敗時のフォールバック等で行う Google Lens 直接 POST（`https://lens.google.com/v3/upload?ep=gisb&re=df&st=<now_ms>`）では、`extract_google_lens_result_url` が旧形式 `lens.google.com/search?...` に加えて新形式 `www.google.<tld>/search?...`（`vsrid=` / `udm=` / `lns_mode=` / `gsessionid=` / `p=` を含むもの）を抽出し、`consent.google.` / `accounts.google.` / `/sorry/` を除外する。全リクエストの HTTP ステータス・`Location` ホスト/パス概要・抽出成否を `app.log` へ詳細診断ログとして記録する。
+  6. **Android ネイティブ共有優先＆段階フォールバック (`android_share`)**:
+     * Android 環境では、`GoogleLens` 指定時に `ureq` による HTTP アップロード待機をスキップして即座に `imv_share_cache/search_share.jpg` を書き出し、`android_native::share_image_for_search` を起動して `sharedNatively: true, method: "android_share"` を返す（`AndroidMediaPlugin` 側で `com.google.ar.lens` → `com.google.android.googlequicksearchbox` → OS Chooser を段階解決）。
+     * `Yandex` / `Bing` は強化版 `try_upload_similar_search` を試行し、失敗時およびその他エンジン時は同様に `share_image_for_search`（`android_share`）へフォールバックする。
+  7. **フロントエンド結果ハンドリングと診断ログ可視化 (`registry.ts`)**:
+     * `uploadRes?.openedViaForm === true` の場合は `openSourceUrl` を追加呼び出しせず完了トーストを表示して終了し、`uploadRes?.resultUrl` 取得時は `openSourceUrl(uploadRes.resultUrl)` + 3500ms 完了トースト、`uploadRes?.sharedNatively === true` 時は即時終了する。
+     * IPC 例外発生時は `console.error` を必ず出力し、全自動検索経路が失敗して `pasteUrl` フォールバックへ移行した際は `method` / `diagnostic` を含めて `console.warn` を出力した上で `pasteUrl` を開き 4500ms の貼り付け案内トーストを表示する。
 
 ---
 
@@ -1021,7 +1120,7 @@ flowchart TD
 
 ### 15.1 ファイル削除の安全性と状態整合性 (`registry.ts`)
 * **誤削除防止の確認ダイアログとモバイル文言の明確化**:
-  * `action.trash_file` の実行先頭で確認ダイアログ（`window.confirm`）を必須化。
+  * `action.trash_file` の実行先頭で確認ダイアログ（`confirmDialog`）を必須化。
   * デスクトップ環境では「ゴミ箱へ移動」、モバイル環境（Android / iOS）では物理削除となるためラベルを「端末から削除 (Delete from Device)」に切り替え、復元不能である旨を警告。
 * **ビューア・複数選択状態の自動同期**:
   * 削除完了時、`activeImageId === record.id` の場合は全画面ビューアを即座にクローズ（`closeViewer()`）し、削除済み画像の残留表示を防止。
@@ -1034,7 +1133,7 @@ flowchart TD
 * **`libimv_clipstudio.so` の確実な実ファイル展開**:
   * `AndroidManifest.xml` に `android:extractNativeLibs="true"`、`build.gradle.kts` に `packaging { jniLibs { useLegacyPackaging = true } }` を設定し、`nativeLibraryDir` への `.so` 展開を保証。
 
-### 15.3 Android 戻るジェスチャー・モーダル階層の完全統合 (`useBackNavigation.ts`, `AddFolderModal.tsx`, `ContextMenuSettingsModal.tsx`)
+### 15.3 Android 戻るジェスチャー・モーダル階層の統合 (`useBackNavigation.ts`, `AddFolderModal.tsx`, `ContextMenuSettingsModal.tsx`)
 * `useBackNavigation.ts` の管理レイヤー最上位に `contextMenu`（右クリック/長押しメニュー）および `contextMenuSettings`（プラグイン・右クリック設定モーダル）を追加。
 * `AddFolderModal` および `ContextMenuSettingsModal` に `Escape` キーおよび背景（バックドロップ）クリックによるクローズハンドラを統一実装。
 
@@ -1054,7 +1153,7 @@ flowchart TD
 
 ---
 
-## 16. UI改善・状態管理および堅牢化（v0.1.1）
+## 16. UI改善・状態管理および堅牢化（初期アップデート導入分）
 
 ### 16.1 監視フォルダの初期折りたたみ状態（デフォルト閉じ）
 * **自動展開の廃止**:
@@ -1111,7 +1210,7 @@ flowchart TD
 * **設計意図**:
   * ベイヤーRAWのフル現像は 500ms〜3秒/枚 を要し、大量写真フォルダで深刻なCPU負荷と色味乖離（カメラプロファイル非適用）を招く。また `LibRaw` 等の C/C++ 依存は Android クロスコンパイルの障害となる。
   * そのため、カメラ自身が生成・埋め込み済みの高解像度プレビューJPEGを Pure Rust で高速抽出し、`ImageFormatPlugin` トレイトを実装するビルトインプラグイン `BuiltinRawFormatPlugin`（ID: `format.raw`、名称: `Camera RAW フォーマット対応プラグイン`）として `FormatPluginRegistry`（`list_installed_plugins` および `reload`）へ登録する構成を採用。
-  * 外部クレートを一切追加せず、`kamadak-exif` / `imagesize` / `image` の既存依存のみで完結。`is_plugin_enabled_by_patterns` により、ワイルドカード（`*`, `format.*`）での既定有効化と `!format.raw` による個別無効化（RAW+JPEG同時記録ユーザーの非表示ニーズ）を両立。
+  * 外部クレートを追加せず、`kamadak-exif` / `imagesize` / `image` の既存依存のみで完結。`is_plugin_enabled_by_patterns` により、ワイルドカード（`*`, `format.*`）での既定有効化と `!format.raw` による個別無効化（RAW+JPEG同時記録ユーザーの非表示ニーズ）を両立。
 * **対象拡張子と容量ガード**:
   * `RAW_EXTENSIONS = ["arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "dng"]`
   * `MAX_RAW_FILE_SIZE = 128 * 1024 * 1024`（128MB）。0バイトまたは上限超過ファイルはエラー返却してメモリスパイクを抑止。
@@ -1153,7 +1252,7 @@ flowchart TD
 * **撮影日時の統一正規化**:
   * 親RAWファイルから優先的に EXIF を読み取り、欠損項目は抽出プレビューJPEG側から補完。撮影日時（`DateTimeOriginal` → `DateTimeDigitized` → `DateTime`）は `pipeline/exif.rs` と同一の Wall-clock UTC 秒へ変換。
 * **非破壊回転制御（ピクセル再エンコード禁止）**:
-  * 抽出 `jpeg_bytes` のデコード・再エンコードによるピクセル回転を行わないことで、原寸配信（`original://` / `/raw/:id`）のレイテンシを極小化。
+  * 抽出 `jpeg_bytes` のデコード・再エンコードによるピクセル回転を行わないことで、原寸配信（`original://` / `/raw/:id`）のレイテンシを最小限に抑える。
   * 代わりに抽出 `jpeg_bytes` 内の EXIF Orientation タグ値を親RAWの `orientation`（`1..=8`, 既定 `1`）と一致させる（既存 APP1 EXIF に Orientation タグがあれば値書換、無ければ `FF D8` 直後へ最小構成 APP1 EXIF セグメントを挿入）。
   * これにより、WebView / ブラウザ側の原寸表示では EXIF Orientation に従って正立表示され、同時にサムネイルパイプライン（`image::load_from_memory` は EXIF を解釈せず生ピクセルを返し、`resize_and_encode_webp` / `apply_orientation` で DB の `orientation` に基づき 1 回だけ回転）でも二重回転せず正しく表示される。
 
@@ -1263,5 +1362,43 @@ flowchart TD
 * **ムードボードインライン新規作成 UX 改善**:
   * 「＋」ボタン押下時はデフォルト名（`${t("sidebar.newBoardDefaultName") || "新規ボード"} ${boards.length + 1}`）を初期セットして `newBoardInputRef` で入力欄をフォーカス・全選択・表示領域内へスクロールし、既に作成モード中であれば閉じずに再フォーカスする。
   * 空欄確定時もデフォルト名で作成を継続し（明示キャンセルは `×` ボタン / `Escape` キーのみ）、二重送信防止フラグ（`isSubmittingBoardRef`）および新規作成・名称編集 `<input>` の `onKeyDown` での `e.stopPropagation()`＋IME 変換中ガードによりグローバルショートカットとの競合を防止する。
+
+---
+
+## 20. モバイルUI操作性・メニュー配置・ビューア最適化設計（v0.2.0）
+
+### 20.1 レスポンシブ判定と動的ビューポート高 (`useResponsiveLayout.ts`, `index.html`, `App.tsx`)
+* **コンパクトモード判定 (`useResponsiveLayout`, `resolveIsCompact`)**:
+  * モバイル実環境（`isMobileEnvironment()` が `true`）または PC ウィンドウ幅 `768px` 未満（`auto` モード時）に `isCompact = true` を返し、全モーダル・ツールバー・コンテキストメニューが同一契約でモバイル表示へ切り替わる。
+  * React の Hooks 規則（Rules of Hooks）を順守するため、`ContextMenu.tsx`、`VirtualTimeline.tsx`、`TagEditModal.tsx`、`ImageViewerModal.tsx` の各コンポーネントでは `useResponsiveLayout()` を含むすべてのフックを早期 `return` より前に呼び出す。
+* **動的ビューポート高 (`100dvh`) の採用 (`index.html`, `src/App.tsx`)**:
+  * モバイルブラウザや Android WebView のソフトキーボード表示・システムバー伸縮時にレイアウト下端が見切れる問題を抑止するため、`index.html` および `App.tsx` ルートコンテナへ `h-screen !h-[100dvh]` を適用し、`100vh` フォールバックを保ちつつ `100dvh` を優先有効化する。
+
+### 20.2 フローティングメニュー画面内クランプ設計 (`src/utils/menuPosition.ts`)
+* **配置計算モジュール (`computeFloatingMenuPosition`, `readViewportMetrics`)**:
+  * ポップアップおよびコンテキストメニューがビューポート外へはみ出す問題を解消するため、純粋計算モジュール `menuPosition.ts` を導入（`menuPosition.test.ts` で 10 ケースを単体検証）。
+  * `readViewportMetrics` は `window.visualViewport`（未対応時は `innerWidth` / `innerHeight` フォールバック）および CSS 安全領域変数 `--sat`, `--sar`, `--sab`, `--sal`（`ViewportSafeArea`）を取得する。
+  * `computeFloatingMenuPosition`（入力型 `FloatingMenuPositionInput` / 戻り値型 `FloatingMenuPositionResult`）は既定の画面端余白 `padding = 12`、許容最大寸法の下限 `MIN_MAX_WIDTH = 160` / `MIN_MAX_HEIGHT = 120` を基準に、セーフエリアを除いた利用可能領域（`availLeft/Top/Right/Bottom`）内へ座標 `(x, y)` をクランプし、`{ x, y, maxWidth, maxHeight, needsScroll, submenuPlacement }`（`"right" | "left" | "inline"`）を算出する（`submenuPlacement` はコンパクト時は `"inline"`、通常時は右・左の空き領域に応じて `"right"` → `"left"` → `"inline"` を選択し、`menuHeight > maxHeight` 時は `needsScroll = true`）。
+
+### 20.3 ボトムシート型コンテキストメニュー＆タイムライン・ポップオーバー最適化
+* **コンテキストメニュー (`src/components/ContextMenu/ContextMenu.tsx`)**:
+  * **モバイル（`isCompact` 時）**: タイムライン・ムードボードの種別を問わずボトムシート UI として表示する。背景バックドロップ（`fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-end justify-center`）で背面へのタップ貫通を抑止し、ドラッグハンドル付き固定ヘッダー＋ `max-h-[75dvh]` のスクロール領域（`overflow-y-auto flex-1 overscroll-contain`）、`min-h-[44px]` の操作ボタン、下部セーフエリア余白（`paddingBottom: max(0.75rem, var(--sab))`）を適用。類似画像検索エンジン選択は横はみ出しを防ぐインラインアコーディオンとしてシート内で展開する。
+  * **デスクトップ**: `useLayoutEffect` と `ResizeObserver` でメニュー実寸を追跡し、`computeFloatingMenuPosition` + `readViewportMetrics` の結果を `style={{ left, top, maxWidth, maxHeight }}` ＋ `overflow-y-auto` で適用、`submenuPlacement`（`"right"` / `"left"` / `"inline"`）に応じてサブメニュー展開方向を切り替える。`handleScroll` ではメニュー内部スクロールによる意図しない閉じを除外する。
+  * **タイムライン画像メニューからの選択トグル**: `!boardCtx && contextMenu.record` 時に `toggleSelectImageId` を実行するメニュー項目（`contextMenu.selectImage` / `contextMenu.deselectImage`、3言語対応）を追加し、450ms 長押しメニューからそのまま複数選択へ移行できるようにした。
+* **ツールバー・ポップオーバー・ステータスバー・モーダル群**:
+  * **複数選択アクションバー (`VirtualTimeline.tsx`)**: モバイル時は `max-w-[calc(100vw-1rem)] flex-wrap justify-center gap-1.5 px-2.5 py-1.5` で折り返し対応し、区切り線を省略。
+  * **フィルタ／しおり (`TimelineToolbar.tsx`, `BookmarkPopover.tsx`)**: `isCompact` 時は背景バックドロップ付き `fixed inset-x-3` / `top: calc(3.5rem + var(--sat))` / `max-h-[75dvh] overflow-y-auto` で幅超過を防止。`BookmarkPopover.tsx` では `touchstart` による外側タップ検知と削除ボタン常時視認化（`opacity-70`）を追加。
+  * **ステータスバー (`StatusBar.tsx`)**: 左側表示域へ `min-w-0 flex-1 overflow-hidden` と `truncate` を適用してコンパクト時に省略表示とし、右側ズーム操作領域に `shrink-0` を指定。
+  * **設定・登録モーダル (`TagEditModal.tsx`, `AddToBoardModal.tsx`, `ContextMenuSettingsModal.tsx`)**: `max-h-[85dvh]` と内部 `overflow-y-auto` を統一適用。`ContextMenuSettingsModal` のタブバーは `overflow-x-auto whitespace-nowrap` + `shrink-0` で横スクロール対応、`TagEditModal` はコンパクト時削除ボタンを `opacity-70` で常時表示、`AddToBoardModal` は背景クリック閉じに対応。
+
+### 20.4 ムードボード・画像ビューアのモバイル操作性最適化 (`MoodboardCanvas.tsx`, `ImageViewerModal.tsx`)
+* **ムードボードキャンバス (`MoodboardCanvas.tsx`)**:
+  * **タッチジェスチャー分離とスクロール可能アクションバー**: 選択画像・メモの下部アクションバーへ `max-w-[calc(100vw-1rem-var(--sal)-var(--sar))] overflow-x-auto`、`bottom: calc(1.5rem + var(--sab))`、および各項目 `shrink-0` / `whitespace-nowrap` を適用し、キャンバスの `touchAction: "none"` を背景専用レイヤーへ分離してバーやシートのタッチスクロールを確保。
+  * **メモの長押しメニューとボトムシート化**: メモに 450ms タッチ長押し（10px 超移動でキャンセル、`navigator.vibrate(40)`、アンマウント・ピンチ開始・ポインタ終了時に `noteLongPressTimerRef` 確実クリア）を実装。`noteContextMenu` は `isCompact` 時に `max-h-[70dvh]` ボトムシート（`min-h-[44px]`）、デスクトップ時に `computeFloatingMenuPosition` + `useLayoutEffect` で配置。
+  * **エクスポートメニュー・詳細パネル・ハンドル拡大**: `renderExportPopoverMenu` は `isCompact` 時にツールバー（`backdrop-blur-md`）外へ出してバックドロップ付き `fixed inset-x-3` / `top: calc(3.75rem + var(--sat))` / `max-h-[70dvh] overflow-y-auto` で表示。画像詳細パネルラッパーにも `--sar` / `--sab` と画面幅上限を適用し、回転・画像リサイズ・メモリサイズハンドルは `after:absolute after:-inset-3 after:content-['']` でタッチ判定領域を拡張した。
+* **詳細画像ビューア (`ImageViewerModal.tsx`)**:
+  * **コンパクトヘッダー（5ボタン構成）**: 上部ツールバー左側を `min-w-0 flex-1 overflow-hidden` + ファイル名 `truncate` とし、右側アクション群は `isCompact` 時に `gap-1` の5ボタン（回転・情報・ボード追加・⋮ メニュー・閉じる）へ整理（等倍／フィット切替はダブルタップ等で操作し、左右／上下反転および等倍ボタンはデスクトップ表示時またはキーボードショートカット `H` / `V` / `1` 等で操作）。
+  * **左右端ゾーン抑止**: `isCompact` 時は左右端クリック遷移エリアを非表示とし、ピンチやスワイプとの誤作動を防ぐ。
+
 
 

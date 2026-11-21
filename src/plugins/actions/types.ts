@@ -1,16 +1,20 @@
 import type { ImageRecord } from "../../types/generated/ImageRecord";
 import type { ImageDetail } from "../../types/generated/ImageDetail";
+import type { ImageTransformParams } from "../../utils/boardCrop";
 
 /**
  * 右クリックアクション実行時のコンテキスト情報
  *
- * 変更理由: アクション実行に必要な対象画像情報およびUI操作コールバックを一元提供するため。
+ * 変更理由: アクション実行に必要な対象画像情報およびUI操作コールバック、
+ * さらにムードボード上の非破壊切り抜き・反転パラメータを一元提供するため。
  */
 export interface ActionContext {
   /** 対象画像の軽量レコード */
   record: ImageRecord;
   /** 詳細メタデータ（取得済みの場合） */
   detail?: ImageDetail;
+  /** 対象画像の可視変換パラメータ（クロップ・反転） */
+  transform?: ImageTransformParams;
   /** タイムライン再描画トリガー */
   refreshTimeline?: () => void;
   /** ビューワオープン関数 */

@@ -43,7 +43,7 @@ export const App: React.FC = () => {
         }
         e.preventDefault();
       }}
-      className="flex flex-col h-screen w-screen overflow-hidden bg-background text-textPrimary"
+      className="flex flex-col h-screen !h-[100dvh] w-screen overflow-hidden bg-background text-textPrimary"
     >
       {/* メインレイアウト（サイドバー + タイムラインまたはムードボードキャンバス） */}
       <div className="flex flex-1 overflow-hidden relative">

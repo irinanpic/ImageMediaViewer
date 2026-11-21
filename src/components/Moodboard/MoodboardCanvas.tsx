@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -32,6 +32,7 @@ import {
   StickyNote,
   Trash2,
   Unlock,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -52,11 +53,23 @@ import { useTranslation } from "../../locales";
 import { useAppStore } from "../../store";
 import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { alertDialog } from "../../utils/dialog";
+import { computeFloatingMenuPosition, readViewportMetrics } from "../../utils/menuPosition";
 import type { Board, BoardItem, BoardNote } from "../../types/board";
 import type { ImageDetail } from "../../types/generated/ImageDetail";
 import type { PluginActionDefinition } from "../../types/generated/PluginActionDefinition";
 import { ImageDetailPanel } from "../Common/ImageDetailPanel";
 import { renderMoodboardToPngBytes } from "../../utils/moodboardExporter";
+import {
+  type EffectiveItemRect,
+  computeCropUpdateWithPositionCompensation,
+  computeResizedItemTransform,
+  getEffectiveItemRect,
+  getRotatedEffectiveBounds,
+  getVisualCropRect,
+  isCropActive,
+  MIN_CROP_RATIO,
+  screenPointToVisualNormalized,
+} from "../../utils/boardCrop";
 import {
   calculateCenter,
   calculateDistance,
@@ -101,6 +114,10 @@ export const MoodboardCanvas: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportPopoverRef = useRef<HTMLDivElement>(null);
+  const noteMenuRef = useRef<HTMLDivElement>(null);
+  const exportBackdropTouchStartedRef = useRef(false);
+  const noteBackdropTouchStartedRef = useRef(false);
   const isSpacePressedRef = useRef(false);
   const lastPointerClientPosRef = useRef<{ x: number; y: number } | null>(null);
   const [isExternalFileDragOver, setIsExternalFileDragOver] = useState<boolean>(false);
@@ -124,6 +141,11 @@ export const MoodboardCanvas: React.FC = () => {
     x: number;
     y: number;
     noteId: number;
+  } | null>(null);
+  // デスクトップ用メモメニュー実寸（クランプ位置の精密計算用）
+  const [noteMenuMeasuredSize, setNoteMenuMeasuredSize] = useState<{
+    width: number;
+    height: number;
   } | null>(null);
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const editingNoteIdRef = useRef<number | null>(null);
@@ -163,6 +185,9 @@ export const MoodboardCanvas: React.FC = () => {
     startAngle: number;
     initialRotation: number;
   }>({ screenCenterX: 0, screenCenterY: 0, startAngle: 0, initialRotation: 0 });
+  const resizeStartItemRef = useRef<BoardItem | null>(null);
+  const currentResizedTransformRef = useRef<{ x: number; y: number; scale: number } | null>(null);
+  const currentRotatedAngleRef = useRef<number | null>(null);
 
   // メモ用ドラッグ・リサイズRef
   const isDraggingNoteRef = useRef(false);
@@ -182,14 +207,27 @@ export const MoodboardCanvas: React.FC = () => {
   }>({ x: 0, y: 0, width: 0, height: 0 });
 
   // ドラッグ矩形クリッピング用ステートとRef
+  // 変更理由: stale closure を防ぎ、回転・反転状態でも正確な逆回転座標変換を行うためにコンテキストと矩形をRef保持する
   const [cropBoxDrag, setCropBoxDrag] = useState<{
     startX: number;
     startY: number;
     currentX: number;
     currentY: number;
   } | null>(null);
+  const cropBoxDragRef = useRef<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
   const isDraggingCropRef = useRef(false);
-  const cropImageRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
+  const cropDragContextRef = useRef<{
+    item: BoardItem;
+    containerLeft: number;
+    containerTop: number;
+    pan: { x: number; y: number };
+    zoom: number;
+  } | null>(null);
 
   // タッチデバイスでの2本指キャンバスピンチズーム・パン用Ref
   const isCanvasPinchingRef = useRef(false);
@@ -201,6 +239,12 @@ export const MoodboardCanvas: React.FC = () => {
   // タッチデバイスでの画像アイテム長押しコンテキストメニュー用Ref
   const itemLongPressTimerRef = useRef<number | null>(null);
   const isItemLongPressTriggeredRef = useRef(false);
+
+  // タッチデバイスでのメモ長押しコンテキストメニュー用Ref
+  // 変更理由: スマホ等のタッチ環境でも長押し（450ms）でメモ操作メニューを開けるようにするため
+  const noteLongPressTimerRef = useRef<number | null>(null);
+  const isNoteLongPressTriggeredRef = useRef(false);
+  const noteLongPressStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // 右クリックドラッグ・パン判定用Ref（4px以上の移動でパンモードへ昇格しメニューを抑止）
   const rightPanCandidateRef = useRef<{
@@ -288,6 +332,35 @@ export const MoodboardCanvas: React.FC = () => {
     };
   }, [noteContextMenu]);
 
+  // デスクトップ用メモコンテキストメニューの実寸計測（言語切替や画面リサイズ時の位置ずれ防止）
+  useLayoutEffect(() => {
+    if (!noteContextMenu || isCompact) {
+      setNoteMenuMeasuredSize(null);
+      return;
+    }
+    const el = noteMenuRef.current;
+    if (!el) return;
+    const width = el.offsetWidth || 208;
+    const height = el.scrollHeight || 320;
+    setNoteMenuMeasuredSize((prev) =>
+      prev && prev.width === width && prev.height === height ? prev : { width, height }
+    );
+  }, [noteContextMenu, isCompact, locale]);
+
+  // アンマウント時に長押し検知タイマーを確実に解放
+  useEffect(() => {
+    return () => {
+      if (itemLongPressTimerRef.current !== null) {
+        window.clearTimeout(itemLongPressTimerRef.current);
+        itemLongPressTimerRef.current = null;
+      }
+      if (noteLongPressTimerRef.current !== null) {
+        window.clearTimeout(noteLongPressTimerRef.current);
+        noteLongPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
   /**
    * ヘッダーバー上のボード名編集を確定保存する
    */
@@ -323,7 +396,10 @@ export const MoodboardCanvas: React.FC = () => {
   useEffect(() => {
     if (!isExportMenuOpen) return;
     const handlePointerDownOutside = (e: PointerEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const inTrigger = exportMenuRef.current?.contains(target);
+      const inPopover = exportPopoverRef.current?.contains(target);
+      if (!inTrigger && !inPopover) {
         setIsExportMenuOpen(false);
       }
     };
@@ -488,20 +564,17 @@ export const MoodboardCanvas: React.FC = () => {
 
   /**
    * 全アイテムとメモが画面内に収まるようにズーム・パンを自動調整する（Fit All）
+   *
+   * 変更理由: クリッピングおよび回転適用後の実効バウンディングボックスを基準にフィットさせるため。
    */
   const handleFitAll = useCallback(() => {
-    const boxes: Array<{ x: number; y: number; w: number; h: number }> = [
-      ...itemsRef.current.map((it) => ({
-        x: it.x,
-        y: it.y,
-        w: it.width * it.scale,
-        h: it.height * it.scale,
-      })),
+    const boxes: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [
+      ...itemsRef.current.map((it) => getRotatedEffectiveBounds(it)),
       ...notesRef.current.map((n) => ({
-        x: n.x,
-        y: n.y,
-        w: n.width * n.scale,
-        h: n.height * n.scale,
+        minX: n.x,
+        minY: n.y,
+        maxX: n.x + n.width * n.scale,
+        maxY: n.y + n.height * n.scale,
       })),
     ];
     if (boxes.length === 0) {
@@ -510,10 +583,10 @@ export const MoodboardCanvas: React.FC = () => {
       scheduleSaveCamera({ x: 0, y: 0 }, 1);
       return;
     }
-    const minX = Math.min(...boxes.map((b) => b.x));
-    const minY = Math.min(...boxes.map((b) => b.y));
-    const maxX = Math.max(...boxes.map((b) => b.x + b.w));
-    const maxY = Math.max(...boxes.map((b) => b.y + b.h));
+    const minX = Math.min(...boxes.map((b) => b.minX));
+    const minY = Math.min(...boxes.map((b) => b.minY));
+    const maxX = Math.max(...boxes.map((b) => b.maxX));
+    const maxY = Math.max(...boxes.map((b) => b.maxY));
     const rect = containerRef.current?.getBoundingClientRect();
     const viewW = rect?.width || window.innerWidth;
     const viewH = rect?.height || window.innerHeight;
@@ -571,11 +644,43 @@ export const MoodboardCanvas: React.FC = () => {
   );
 
   /**
+   * 指定アイテムのクリッピングを位置補正付きでリセットする内部共通ヘルパー
+   *
+   * 変更理由: 回転・反転状態のままクリッピングを全体表示に戻しても、
+   * 切り抜かれていた領域が画面上の同じピクセル位置に留まるように x, y を自動補正するため。
+   *
+   * @param targetItemId リセット対象のボードアイテムID
+   */
+  const resetCropForItem = useCallback((targetItemId: number) => {
+    const target = itemsRef.current.find((it) => it.id === targetItemId);
+    if (!target) return;
+
+    const updated = computeCropUpdateWithPositionCompensation(target, {
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+    });
+
+    const nextItems = itemsRef.current.map((it) =>
+      it.id === targetItemId ? { ...it, ...updated } : it
+    );
+    itemsRef.current = nextItems;
+    setItems(nextItems);
+    backendApi.updateBoardItem(targetItemId, updated).catch((err) =>
+      console.error("クリッピングリセットの保存に失敗:", err)
+    );
+  }, []);
+
+  /**
    * ボード上の画像アイテム右クリック時に共通コンテキストメニュー（＋ボード固有操作）を表示する
    *
    * 変更理由: タイムラインやビューアと同様に、ムードボード上の画像に対しても
    * 外部連携（CLIP STUDIO PAINT等）・フォルダ表示・パスコピー・別ボードへの追加・ゴミ箱移動、
-   * およびムードボード固有の配置操作を右クリックから直感的に実行可能にするため。
+   * およびムードボード固有の配置操作・クロップ／反転情報を連携するため。
+   *
+   * @param e マウスイベントまたは座標情報
+   * @param item 対象ボードアイテム
    */
   const handleItemContextMenu = useCallback(
     (e: React.MouseEvent | { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void }, item: BoardItem) => {
@@ -585,6 +690,8 @@ export const MoodboardCanvas: React.FC = () => {
       flushSaveEditingNote();
       setSelectedItemId(item.id);
       setSelectedNoteId(null);
+
+      const eff = getEffectiveItemRect(item);
 
       openContextMenu({
         x: e.clientX,
@@ -599,6 +706,17 @@ export const MoodboardCanvas: React.FC = () => {
         boardItemContext: {
           boardItemId: item.id,
           isLocked: item.isLocked,
+          crop: isCropActive(eff.crop) ? eff.crop : null,
+          flipH: item.flipH,
+          flipV: item.flipV,
+          onStartCrop: () => {
+            setSelectedItemId(item.id);
+            setSelectedNoteId(null);
+            setIsCropping(true);
+          },
+          onResetCrop: () => {
+            resetCropForItem(item.id);
+          },
           onViewImage: () => {
             openViewer(item.imageId, null);
           },
@@ -662,7 +780,7 @@ export const MoodboardCanvas: React.FC = () => {
         },
       });
     },
-    [flushSaveEditingNote, openContextMenu, openViewer, setBoards]
+    [flushSaveEditingNote, openContextMenu, openViewer, resetCropForItem, setBoards]
   );
 
   // アイテムのドラッグ移動開始
@@ -738,10 +856,18 @@ export const MoodboardCanvas: React.FC = () => {
     [isCropping, flushSaveEditingNote, handleItemContextMenu, startCanvasPan, beginRightPanCandidate]
   );
 
-  // アイテムのリサイズ（角ハンドル）開始
+  /**
+   * アイテムのリサイズ（角ハンドル）開始
+   *
+   * 変更理由: 回転・クロップ済みアイテムを拡縮した際に左上アンカーが動かないよう、
+   * 開始時の BoardItem スナップショットを Ref 保持して変換計算を行うため。
+   *
+   * @param e ポインターイベント
+   * @param item 対象ボードアイテム
+   */
   const handleResizeHandlePointerDown = useCallback(
     (e: React.PointerEvent, item: BoardItem) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || item.isLocked || isCropping) return;
       e.stopPropagation();
       e.preventDefault();
 
@@ -754,22 +880,31 @@ export const MoodboardCanvas: React.FC = () => {
       isResizingItemRef.current = true;
       draggingItemIdRef.current = item.id;
       dragStartRef.current = { x: e.clientX, y: e.clientY };
-      itemStartPosRef.current = {
+      resizeStartItemRef.current = { ...item };
+      currentResizedTransformRef.current = {
         x: item.x,
         y: item.y,
-        width: item.width,
-        height: item.height,
         scale: item.scale,
       };
     },
-    []
+    [isCropping]
   );
 
   /**
-   * メモのドラッグ移動開始
+   * メモのドラッグ移動開始およびタッチ長押しメニュー検知
+   *
+   * 変更理由: スマホ等のタッチデバイスでも画像アイテムと同様に 450ms 長押しで
+   * メモ専用コンテキストメニューを開けるようにするため。
    */
   const handleNotePointerDown = useCallback(
     (e: React.PointerEvent, note: BoardNote) => {
+      // 早期 return パスを通る場合でも既存の長押しタイマーを必ずクリアして誤発火を防ぐ
+      if (noteLongPressTimerRef.current !== null) {
+        window.clearTimeout(noteLongPressTimerRef.current);
+        noteLongPressTimerRef.current = null;
+      }
+      isNoteLongPressTriggeredRef.current = false;
+
       if (isCanvasPinchingRef.current) return;
 
       // 中ボタンまたはSpace+左ドラッグ時はメモ上でも即座にキャンバス視点移動を開始
@@ -798,12 +933,42 @@ export const MoodboardCanvas: React.FC = () => {
       setSelectedNoteId(note.id);
       setSelectedItemId(null);
       setShowImageDetail(false);
-      if (note.isLocked) return;
 
-      // 編集中の場合はテキストエリアの入力を優先し、ドラッグを開始しない
+      // 編集中の場合はテキストエリアの入力・OS標準長押しメニューを優先し、ドラッグやメニューを開始しない
       if (editingNoteId === note.id) {
         return;
       }
+
+      // タッチ操作時の長押し検知 (450ms) — ロック中メモでも長押しでメニュー（ロック解除等）を開けるようにする
+      if (e.pointerType === "touch") {
+        const clientX = e.clientX;
+        const clientY = e.clientY;
+        noteLongPressStartRef.current = { x: clientX, y: clientY };
+        noteLongPressTimerRef.current = window.setTimeout(() => {
+          noteLongPressTimerRef.current = null;
+          isNoteLongPressTriggeredRef.current = true;
+          isDraggingNoteRef.current = false;
+          draggingNoteIdRef.current = null;
+          if (typeof navigator !== "undefined" && navigator.vibrate) {
+            try {
+              navigator.vibrate(40);
+            } catch {}
+          }
+          if (editingNoteIdRef.current !== null && editingNoteIdRef.current !== note.id) {
+            flushSaveEditingNote();
+          }
+          setSelectedNoteId(note.id);
+          setSelectedItemId(null);
+          setShowImageDetail(false);
+          setNoteContextMenu({
+            x: clientX,
+            y: clientY,
+            noteId: note.id,
+          });
+        }, 450);
+      }
+
+      if (note.isLocked) return;
 
       // ブラウザ標準の要素ドラッグ・テキスト選択の競合を抑止
       e.preventDefault();
@@ -905,16 +1070,7 @@ export const MoodboardCanvas: React.FC = () => {
    *
    * 変更理由: ユーザー要求に基づき、アイテムをクリック選択後にハンドルをドラッグして
    * 直感的に0〜360度の任意角度へ無段階回転（Shiftキーで15度スナップ）できるようにするため。
-   *
-   * @param e マウスイベント
-   * @param item 対象ボードアイテム
-   */
-  /**
-   * アイテムのドラッグ回転開始
-   *
-   * 変更理由: ユーザー要求に基づき、アイテムをクリック選択後にハンドルをドラッグして
-   * 直感的に0〜360度の任意角度へ無段階回転（Shiftキーで15度スナップ）できるようにするため。
-   * タッチ環境でも追従するようPointerEventおよびPointerCaptureに対応。
+   * また、クロップ適用後の実効中心座標（eff.centerX, eff.centerY）を回転中心として一貫性を保つため。
    *
    * @param e ポインターイベント
    * @param item 対象ボードアイテム
@@ -935,14 +1091,12 @@ export const MoodboardCanvas: React.FC = () => {
       rotatingItemIdRef.current = item.id;
       setSelectedItemId(item.id);
 
-      // アイテムの中心座標（キャンバス上のローカル座標）
-      const itemCenterX = item.x + (item.width * item.scale) / 2;
-      const itemCenterY = item.y + (item.height * item.scale) / 2;
-
-      // スクリーン座標系での中心点（コンテナ要素基準）
+      // クロップ後の実効中心座標（ワールド座標）を回転軸として使用
+      const eff = getEffectiveItemRect(item);
       const containerRect = containerRef.current?.getBoundingClientRect();
-      const originX = (containerRect?.left ?? 0) + itemCenterX * zoom + pan.x;
-      const originY = (containerRect?.top ?? 0) + itemCenterY * zoom + pan.y;
+      const curZoom = zoomRef.current || 1;
+      const originX = (containerRect?.left ?? 0) + eff.centerX * curZoom + panRef.current.x;
+      const originY = (containerRect?.top ?? 0) + eff.centerY * curZoom + panRef.current.y;
 
       const mouseAngleRad = Math.atan2(e.clientY - originY, e.clientX - originX);
       const mouseAngleDeg = (mouseAngleRad * 180) / Math.PI;
@@ -953,21 +1107,24 @@ export const MoodboardCanvas: React.FC = () => {
         startAngle: mouseAngleDeg,
         initialRotation: item.rotation,
       };
+      currentRotatedAngleRef.current = item.rotation;
 
       setRotatingDegree(Math.round(item.rotation));
     },
-    [isCropping, pan, zoom]
+    [isCropping]
   );
 
   /**
    * クリッピングモード中の画像上ドラッグ開始
    *
-   * 変更理由: ユーザー要求「ドラッグで矩形を作って切り取れるようにして」に基づき、
-   * 画像上をドラッグして直感的に切り取り枠を定義できるようにするため。
-   * タッチ操作でも追従するようPointerEventに対応。
+   * 変更理由: 回転・反転・ズーム適用中のアイテムでも歪みのない正確な矩形切り取りを行うため、
+   * 開始時のアイテム・コンテナ・カメラ状態をRefに保持し screenPointToVisualNormalized で座標変換する。
+   *
+   * @param e ポインターイベント
+   * @param item クリッピング対象のボードアイテム
    */
   const handleCropPointerDown = useCallback(
-    (e: React.PointerEvent) => {
+    (e: React.PointerEvent, item: BoardItem) => {
       if (e.button === 1 || (e.button === 0 && isSpacePressedRef.current)) {
         e.preventDefault();
         e.stopPropagation();
@@ -984,27 +1141,44 @@ export const MoodboardCanvas: React.FC = () => {
       e.stopPropagation();
       e.preventDefault();
 
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } catch {
-      // フォールバック
-    }
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {
+        // フォールバック
+      }
 
-    const target = e.currentTarget as HTMLElement;
-    const rect = target.getBoundingClientRect();
-    cropImageRectRef.current = rect;
-    isDraggingCropRef.current = true;
+      const containerRect = containerRef.current?.getBoundingClientRect();
+      const ctx = {
+        item: { ...item },
+        containerLeft: containerRect?.left ?? 0,
+        containerTop: containerRect?.top ?? 0,
+        pan: { ...panRef.current },
+        zoom: zoomRef.current,
+      };
+      cropDragContextRef.current = ctx;
+      isDraggingCropRef.current = true;
 
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const pt = screenPointToVisualNormalized({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        containerLeft: ctx.containerLeft,
+        containerTop: ctx.containerTop,
+        pan: ctx.pan,
+        zoom: ctx.zoom,
+        item: ctx.item,
+      });
 
-    setCropBoxDrag({
-      startX: relX,
-      startY: relY,
-      currentX: relX,
-      currentY: relY,
-    });
-  }, [startCanvasPan, beginRightPanCandidate]);
+      const initialBox = {
+        startX: pt.x,
+        startY: pt.y,
+        currentX: pt.x,
+        currentY: pt.y,
+      };
+      cropBoxDragRef.current = initialBox;
+      setCropBoxDrag(initialBox);
+    },
+    [startCanvasPan, beginRightPanCandidate]
+  );
 
   // ポインター・マウス移動（ドラッグ処理）
   const handlePointerMove = useCallback(
@@ -1019,13 +1193,34 @@ export const MoodboardCanvas: React.FC = () => {
           itemLongPressTimerRef.current = null;
         }
       }
+      if (noteLongPressTimerRef.current) {
+        const dist = Math.hypot(
+          e.clientX - noteLongPressStartRef.current.x,
+          e.clientY - noteLongPressStartRef.current.y
+        );
+        if (dist > 10) {
+          window.clearTimeout(noteLongPressTimerRef.current);
+          noteLongPressTimerRef.current = null;
+        }
+      }
 
-      // 0. クリッピング矩形ドラッグ中
-      if (isDraggingCropRef.current && cropImageRectRef.current && selectedItemId !== null) {
-        const rect = cropImageRectRef.current;
-        const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-        setCropBoxDrag((prev) => (prev ? { ...prev, currentX: relX, currentY: relY } : null));
+      // 0. クリッピング矩形ドラッグ中（逆回転変換により回転状態でも追従）
+      if (isDraggingCropRef.current && cropDragContextRef.current) {
+        const ctx = cropDragContextRef.current;
+        const pt = screenPointToVisualNormalized({
+          clientX: e.clientX,
+          clientY: e.clientY,
+          containerLeft: ctx.containerLeft,
+          containerTop: ctx.containerTop,
+          pan: ctx.pan,
+          zoom: ctx.zoom,
+          item: ctx.item,
+        });
+        const nextBox = cropBoxDragRef.current
+          ? { ...cropBoxDragRef.current, currentX: pt.x, currentY: pt.y }
+          : null;
+        cropBoxDragRef.current = nextBox;
+        setCropBoxDrag(nextBox);
         return;
       }
 
@@ -1071,50 +1266,64 @@ export const MoodboardCanvas: React.FC = () => {
         }
 
         const normalizedRot = Math.round(nextRot * 10) / 10;
-        setItems((prev) =>
-          prev.map((it) => (it.id === targetId ? { ...it, rotation: normalizedRot } : it))
+        currentRotatedAngleRef.current = normalizedRot;
+        const nextItems = itemsRef.current.map((it) =>
+          it.id === targetId ? { ...it, rotation: normalizedRot } : it
         );
+        itemsRef.current = nextItems;
+        setItems(nextItems);
         setRotatingDegree(Math.round(normalizedRot));
         return;
       }
 
+      const curZoom = zoomRef.current || 1;
+
       // 3. アイテムの移動
       if (isDraggingItemRef.current && draggingItemIdRef.current !== null) {
         const itemId = draggingItemIdRef.current;
-        const dx = (e.clientX - dragStartRef.current.x) / zoom;
-        const dy = (e.clientY - dragStartRef.current.y) / zoom;
+        const dx = (e.clientX - dragStartRef.current.x) / curZoom;
+        const dy = (e.clientY - dragStartRef.current.y) / curZoom;
         const newX = Math.round(itemStartPosRef.current.x + dx);
         const newY = Math.round(itemStartPosRef.current.y + dy);
 
         currentItemPosRef.current = { x: newX, y: newY };
-        setItems((prev) => {
-          const next = prev.map((it) => (it.id === itemId ? { ...it, x: newX, y: newY } : it));
-          itemsRef.current = next;
-          return next;
-        });
+        const nextItems = itemsRef.current.map((it) =>
+          it.id === itemId ? { ...it, x: newX, y: newY } : it
+        );
+        itemsRef.current = nextItems;
+        setItems(nextItems);
         return;
       }
 
-      // 4. アイテムの拡縮（リサイズ）
-      if (isResizingItemRef.current && draggingItemIdRef.current !== null) {
+      // 4. アイテムの拡縮（リサイズ：クロップ左上角アンカー固定）
+      if (
+        isResizingItemRef.current &&
+        draggingItemIdRef.current !== null &&
+        resizeStartItemRef.current
+      ) {
         const itemId = draggingItemIdRef.current;
-        const dx = (e.clientX - dragStartRef.current.x) / zoom;
-        const baseW = itemStartPosRef.current.width * itemStartPosRef.current.scale;
-        const nextW = Math.max(60, baseW + dx);
-        const nextScale = nextW / itemStartPosRef.current.width;
+        const worldDx = (e.clientX - dragStartRef.current.x) / curZoom;
+        const worldDy = (e.clientY - dragStartRef.current.y) / curZoom;
+        const nextTransform = computeResizedItemTransform(
+          resizeStartItemRef.current,
+          worldDx,
+          worldDy
+        );
+        currentResizedTransformRef.current = nextTransform;
 
-        setItems((prev) => {
-          const next = prev.map((it) => (it.id === itemId ? { ...it, scale: nextScale } : it));
-          itemsRef.current = next;
-          return next;
-        });
+        const nextItems = itemsRef.current.map((it) =>
+          it.id === itemId ? { ...it, ...nextTransform } : it
+        );
+        itemsRef.current = nextItems;
+        setItems(nextItems);
+        return;
       }
 
       // 5. メモの移動
       if (isDraggingNoteRef.current && draggingNoteIdRef.current !== null) {
         const noteId = draggingNoteIdRef.current;
-        const dx = (e.clientX - dragStartRef.current.x) / zoom;
-        const dy = (e.clientY - dragStartRef.current.y) / zoom;
+        const dx = (e.clientX - dragStartRef.current.x) / curZoom;
+        const dy = (e.clientY - dragStartRef.current.y) / curZoom;
         const newX = Math.round(noteStartPosRef.current.x + dx);
         const newY = Math.round(noteStartPosRef.current.y + dy);
 
@@ -1130,8 +1339,8 @@ export const MoodboardCanvas: React.FC = () => {
       // 6. メモの拡縮（リサイズ）
       if (isResizingNoteRef.current && resizingNoteIdRef.current !== null) {
         const noteId = resizingNoteIdRef.current;
-        const dx = (e.clientX - dragStartRef.current.x) / zoom;
-        const dy = (e.clientY - dragStartRef.current.y) / zoom;
+        const dx = (e.clientX - dragStartRef.current.x) / curZoom;
+        const dy = (e.clientY - dragStartRef.current.y) / curZoom;
         const nextW = Math.max(120, Math.round(noteStartPosRef.current.width + dx));
         const nextH = Math.max(80, Math.round(noteStartPosRef.current.height + dy));
 
@@ -1143,7 +1352,7 @@ export const MoodboardCanvas: React.FC = () => {
         });
       }
     },
-    [zoom, scheduleSaveCamera, startCanvasPan]
+    [scheduleSaveCamera, startCanvasPan]
   );
 
   // ポインター・マウスアップ（変更確定）
@@ -1153,11 +1362,21 @@ export const MoodboardCanvas: React.FC = () => {
       window.clearTimeout(itemLongPressTimerRef.current);
       itemLongPressTimerRef.current = null;
     }
+    if (noteLongPressTimerRef.current) {
+      window.clearTimeout(noteLongPressTimerRef.current);
+      noteLongPressTimerRef.current = null;
+    }
 
     if (isItemLongPressTriggeredRef.current) {
       isItemLongPressTriggeredRef.current = false;
       isDraggingItemRef.current = false;
       draggingItemIdRef.current = null;
+      return;
+    }
+    if (isNoteLongPressTriggeredRef.current) {
+      isNoteLongPressTriggeredRef.current = false;
+      isDraggingNoteRef.current = false;
+      draggingNoteIdRef.current = null;
       return;
     }
 
@@ -1195,13 +1414,12 @@ export const MoodboardCanvas: React.FC = () => {
       setRotatingDegree(null);
       const targetId = rotatingItemIdRef.current;
       rotatingItemIdRef.current = null;
-      if (targetId !== null) {
-        const current = itemsRef.current.find((it) => it.id === targetId);
-        if (current) {
-          backendApi.updateBoardItem(current.id, {
-            rotation: current.rotation,
-          }).catch((err) => console.error("アイテム回転の保存に失敗:", err));
-        }
+      const finalRot = currentRotatedAngleRef.current;
+      currentRotatedAngleRef.current = null;
+      if (targetId !== null && finalRot !== null) {
+        backendApi.updateBoardItem(targetId, {
+          rotation: finalRot,
+        }).catch((err) => console.error("アイテム回転の保存に失敗:", err));
       }
     }
 
@@ -1221,13 +1439,15 @@ export const MoodboardCanvas: React.FC = () => {
       isResizingItemRef.current = false;
       const itemId = draggingItemIdRef.current;
       draggingItemIdRef.current = null;
-      if (itemId !== null) {
-        const current = itemsRef.current.find((it) => it.id === itemId);
-        if (current) {
-          backendApi.updateBoardItem(current.id, {
-            scale: current.scale,
-          }).catch((err) => console.error("アイテム拡縮の保存に失敗:", err));
-        }
+      const finalTransform = currentResizedTransformRef.current;
+      resizeStartItemRef.current = null;
+      currentResizedTransformRef.current = null;
+      if (itemId !== null && finalTransform) {
+        backendApi.updateBoardItem(itemId, {
+          x: finalTransform.x,
+          y: finalTransform.y,
+          scale: finalTransform.scale,
+        }).catch((err) => console.error("アイテム拡縮の保存に失敗:", err));
       }
     }
 
@@ -1257,48 +1477,51 @@ export const MoodboardCanvas: React.FC = () => {
       }
     }
 
-    // クリッピング矩形ドラッグ確定
+    // クリッピング矩形ドラッグ確定（位置補正と未反転元座標への逆変換を実施）
     if (isDraggingCropRef.current) {
       isDraggingCropRef.current = false;
-      if (cropBoxDrag && selectedItemId !== null) {
-        const minX = Math.min(cropBoxDrag.startX, cropBoxDrag.currentX);
-        const maxX = Math.max(cropBoxDrag.startX, cropBoxDrag.currentX);
-        const minY = Math.min(cropBoxDrag.startY, cropBoxDrag.currentY);
-        const maxY = Math.max(cropBoxDrag.startY, cropBoxDrag.currentY);
+      const dragBox = cropBoxDragRef.current;
+      const dragCtx = cropDragContextRef.current;
+      cropBoxDragRef.current = null;
+      cropDragContextRef.current = null;
+      setCropBoxDrag(null);
+
+      if (dragBox && dragCtx) {
+        const minX = Math.min(dragBox.startX, dragBox.currentX);
+        const maxX = Math.max(dragBox.startX, dragBox.currentX);
+        const minY = Math.min(dragBox.startY, dragBox.currentY);
+        const maxY = Math.max(dragBox.startY, dragBox.currentY);
         const w = maxX - minX;
         const h = maxY - minY;
 
-        // 3%以上の有意なサイズがドラッグされた場合のみクリップ枠を適用
-        if (w >= 0.03 && h >= 0.03) {
-          const clampedX = Math.max(0, Math.min(0.97, minX));
-          const clampedY = Math.max(0, Math.min(0.97, minY));
-          const clampedW = Math.max(0.03, Math.min(1.0 - clampedX, w));
-          const clampedH = Math.max(0.03, Math.min(1.0 - clampedY, h));
+        // MIN_CROP_RATIO (3%) 以上の有意なサイズがドラッグされた場合のみクリップ枠を適用
+        if (w >= MIN_CROP_RATIO && h >= MIN_CROP_RATIO) {
+          const clampedX = Math.max(0, Math.min(1 - MIN_CROP_RATIO, minX));
+          const clampedY = Math.max(0, Math.min(1 - MIN_CROP_RATIO, minY));
+          const clampedW = Math.max(MIN_CROP_RATIO, Math.min(1.0 - clampedX, w));
+          const clampedH = Math.max(MIN_CROP_RATIO, Math.min(1.0 - clampedY, h));
 
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === selectedItemId
-                ? {
-                    ...it,
-                    cropX: clampedX,
-                    cropY: clampedY,
-                    cropW: clampedW,
-                    cropH: clampedH,
-                  }
-                : it
-            )
+          const latestItem =
+            itemsRef.current.find((it) => it.id === dragCtx.item.id) ?? dragCtx.item;
+          const updated = computeCropUpdateWithPositionCompensation(latestItem, {
+            x: clampedX,
+            y: clampedY,
+            w: clampedW,
+            h: clampedH,
+          });
+
+          const nextItems = itemsRef.current.map((it) =>
+            it.id === latestItem.id ? { ...it, ...updated } : it
           );
-          backendApi.updateBoardItem(selectedItemId, {
-            cropX: clampedX,
-            cropY: clampedY,
-            cropW: clampedW,
-            cropH: clampedH,
-          }).catch((err) => console.error("クリッピング保存失敗:", err));
+          itemsRef.current = nextItems;
+          setItems(nextItems);
+          backendApi.updateBoardItem(latestItem.id, updated).catch((err) =>
+            console.error("クリッピング保存失敗:", err)
+          );
         }
       }
-      setCropBoxDrag(null);
     }
-  }, [selectedItemId, cropBoxDrag]);
+  }, []);
 
   // タッチデバイスでの2本指キャンバスピンチズーム＆パン操作
   useEffect(() => {
@@ -1307,6 +1530,14 @@ export const MoodboardCanvas: React.FC = () => {
 
     const handleTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
+        if (itemLongPressTimerRef.current !== null) {
+          window.clearTimeout(itemLongPressTimerRef.current);
+          itemLongPressTimerRef.current = null;
+        }
+        if (noteLongPressTimerRef.current !== null) {
+          window.clearTimeout(noteLongPressTimerRef.current);
+          noteLongPressTimerRef.current = null;
+        }
         isCanvasPinchingRef.current = true;
         isDraggingCanvasRef.current = false;
         isDraggingItemRef.current = false;
@@ -1314,6 +1545,13 @@ export const MoodboardCanvas: React.FC = () => {
         isRotatingItemRef.current = false;
         isDraggingNoteRef.current = false;
         isResizingNoteRef.current = false;
+        isDraggingCropRef.current = false;
+        resizeStartItemRef.current = null;
+        currentResizedTransformRef.current = null;
+        currentRotatedAngleRef.current = null;
+        cropBoxDragRef.current = null;
+        cropDragContextRef.current = null;
+        setCropBoxDrag(null);
 
         const t1 = e.touches[0];
         const t2 = e.touches[1];
@@ -1521,24 +1759,15 @@ export const MoodboardCanvas: React.FC = () => {
   }, [selectedItemId]);
 
   /**
-   * 選択アイテムのクリッピングをリセット（画像全体表示に戻す）
+   * 選択アイテムのクリッピングを位置補正付きでリセット（画像全体表示に戻す）
+   *
+   * 変更理由: 再クリッピング状態・反転・回転状態から全体表示に戻す際も、
+   * 画面上のピクセル位置が不変になるよう共通ヘルパー resetCropForItem を呼び出すため。
    */
   const handleResetCrop = useCallback(() => {
     if (selectedItemId === null) return;
-    setItems((prev) =>
-      prev.map((it) =>
-        it.id === selectedItemId
-          ? { ...it, cropX: 0, cropY: 0, cropW: 1, cropH: 1 }
-          : it
-      )
-    );
-    backendApi.updateBoardItem(selectedItemId, {
-      cropX: 0,
-      cropY: 0,
-      cropW: 1,
-      cropH: 1,
-    }).catch(console.error);
-  }, [selectedItemId]);
+    resetCropForItem(selectedItemId);
+  }, [selectedItemId, resetCropForItem]);
 
   // -------------------------------------------------------------
   // メモ（付箋）操作ハンドラ群
@@ -1612,6 +1841,10 @@ export const MoodboardCanvas: React.FC = () => {
     (e: React.MouseEvent, note: BoardNote) => {
       e.preventDefault();
       e.stopPropagation();
+      if (noteLongPressTimerRef.current !== null) {
+        window.clearTimeout(noteLongPressTimerRef.current);
+        noteLongPressTimerRef.current = null;
+      }
       if (editingNoteIdRef.current !== null && editingNoteIdRef.current !== note.id) {
         flushSaveEditingNote();
       }
@@ -1691,18 +1924,30 @@ export const MoodboardCanvas: React.FC = () => {
     if (currentItems.length === 0 && currentNotes.length === 0) return;
 
     // 全要素を統合し、z_index 順（昇順）に並べる
+    // 変更理由: クロップ後の実効幅・高さでパッキングし、クロップ枠左上が配置グリッドへ揃うようにする
     type SortableElement =
-      | { type: "item"; raw: BoardItem; width: number; height: number; zIndex: number }
+      | {
+          type: "item";
+          raw: BoardItem;
+          eff: EffectiveItemRect;
+          width: number;
+          height: number;
+          zIndex: number;
+        }
       | { type: "note"; raw: BoardNote; width: number; height: number; zIndex: number };
 
     const elements: SortableElement[] = [
-      ...currentItems.map((it) => ({
-        type: "item" as const,
-        raw: it,
-        width: Math.round(it.width * it.scale),
-        height: Math.round(it.height * it.scale),
-        zIndex: it.zIndex,
-      })),
+      ...currentItems.map((it) => {
+        const eff = getEffectiveItemRect(it);
+        return {
+          type: "item" as const,
+          raw: it,
+          eff,
+          width: Math.max(1, Math.round(eff.width)),
+          height: Math.max(1, Math.round(eff.height)),
+          zIndex: it.zIndex,
+        };
+      }),
       ...currentNotes.map((n) => ({
         type: "note" as const,
         raw: n,
@@ -1741,7 +1986,11 @@ export const MoodboardCanvas: React.FC = () => {
       }
 
       if (el.type === "item") {
-        itemUpdates.push({ id: el.raw.id, x: curX, y: curY });
+        itemUpdates.push({
+          id: el.raw.id,
+          x: Math.round(curX - el.eff.crop.x * el.eff.fullWidth),
+          y: Math.round(curY - el.eff.crop.y * el.eff.fullHeight),
+        });
       } else {
         noteUpdates.push({ id: el.raw.id, x: curX, y: curY });
       }
@@ -2113,20 +2362,73 @@ export const MoodboardCanvas: React.FC = () => {
   }, [appSettings]);
 
   /**
+   * モバイルバックドロップのタップ貫通防止イベントハンドラ群を生成する
+   *
+   * 変更理由: onPointerDown 内で即座にメニューを閉じて DOM を破棄すると、指を離した後の
+   * click イベントが背後のツールバーボタンやキャンバス要素へ貫通する恐れがあるため、
+   * onPointerDown では伝播抑止のみ行い、onTouchEnd / onClick（いずれも target === currentTarget）で閉じる。
+   *
+   * @param touchStartedRef バックドロップ上でタッチ開始されたかどうかの状態Ref
+   * @param onClose クローズ確定時に実行するコールバック
+   * @return バックドロップ要素へ付与するイベントハンドラ群
+   */
+  const createBackdropHandlers = useCallback(
+    (touchStartedRef: React.MutableRefObject<boolean>, onClose: () => void) => ({
+      onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+        if (e.target !== e.currentTarget) return;
+        e.preventDefault();
+        e.stopPropagation();
+      },
+      onTouchStart: (e: React.TouchEvent<HTMLDivElement>) => {
+        if (e.target !== e.currentTarget) return;
+        touchStartedRef.current = true;
+        e.stopPropagation();
+      },
+      onTouchEnd: (e: React.TouchEvent<HTMLDivElement>) => {
+        const started = touchStartedRef.current;
+        touchStartedRef.current = false;
+        if (e.target !== e.currentTarget || !started) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      },
+      onTouchCancel: () => {
+        touchStartedRef.current = false;
+      },
+      onClick: (e: React.MouseEvent<HTMLDivElement>) => {
+        if (e.target !== e.currentTarget) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      },
+    }),
+    []
+  );
+
+  /**
    * 1枚画像エクスポートのポップオーバーメニュー描画ヘルパー
+   *
+   * 変更理由: モバイル（isCompact）時は背景バックドロップ付きの全幅近いスクロール可能パネルとして
+   * 画面はみ出しを防止し、デスクトップ時も最大高さと縦スクロールを保証するため。
    */
   const renderExportPopoverMenu = () => {
     if (!isExportMenuOpen) return null;
-    return (
-      <div
-        onPointerDown={(e) => e.stopPropagation()}
-        className="absolute top-full right-0 mt-1.5 w-72 bg-surface border border-border rounded-xl shadow-2xl py-1.5 z-50 text-xs text-textPrimary select-none animate-in fade-in duration-100"
-      >
+
+    const primaryBtnClass = isCompact
+      ? "w-full px-3.5 py-2.5 min-h-[44px] text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+      : "w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50";
+
+    const secondaryBtnClass = isCompact
+      ? "w-full px-3.5 py-2.5 min-h-[44px] text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+      : "w-full px-3 py-1.5 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50";
+
+    const menuItems = (
+      <>
         {/* 1. クリップボードに1枚画像としてコピー */}
         <button
           onClick={handleExportCopyClipboard}
           disabled={isExporting}
-          className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+          className={primaryBtnClass}
         >
           <Clipboard className="w-4 h-4 shrink-0 text-accent group-hover:text-white" />
           <span className="truncate font-medium">{t("moodboard.exportCopyClipboard")}</span>
@@ -2136,7 +2438,7 @@ export const MoodboardCanvas: React.FC = () => {
         <button
           onClick={handleExportSavePng}
           disabled={isExporting}
-          className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+          className={primaryBtnClass}
         >
           <Download className="w-4 h-4 shrink-0 text-accent" />
           <span className="truncate font-medium">{t("moodboard.exportSavePng")}</span>
@@ -2158,7 +2460,7 @@ export const MoodboardCanvas: React.FC = () => {
               key={`export-plugin-${def.id}`}
               onClick={() => handleExportOpenInApp(`plugin:${def.id}`, label)}
               disabled={isExporting}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              className={secondaryBtnClass}
             >
               <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
               <span className="truncate">{label}</span>
@@ -2177,7 +2479,7 @@ export const MoodboardCanvas: React.FC = () => {
               )
             }
             disabled={isExporting}
-            className="w-full px-3 py-1.5 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+            className={secondaryBtnClass}
           >
             <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
             <span className="truncate">{item.name}</span>
@@ -2189,7 +2491,7 @@ export const MoodboardCanvas: React.FC = () => {
             handleExportOpenInApp("default", t("moodboard.exportOpenDefaultApp"))
           }
           disabled={isExporting}
-          className="w-full px-3 py-1.5 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+          className={secondaryBtnClass}
         >
           <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
           <span className="truncate">{t("moodboard.exportOpenDefaultApp")}</span>
@@ -2197,7 +2499,11 @@ export const MoodboardCanvas: React.FC = () => {
 
         {/* 4. 背景透過オプションチェックボックス */}
         <div className="my-1 border-t border-border/50" />
-        <label className="px-3 py-1.5 flex items-center gap-2 text-[11px] text-textSecondary hover:text-textPrimary cursor-pointer">
+        <label
+          className={`px-3 flex items-center gap-2 text-textSecondary hover:text-textPrimary cursor-pointer ${
+            isCompact ? "min-h-[44px] py-2.5 text-xs" : "py-1.5 text-[11px]"
+          }`}
+        >
           <input
             type="checkbox"
             checked={exportTransparentBg}
@@ -2206,6 +2512,47 @@ export const MoodboardCanvas: React.FC = () => {
           />
           <span>{t("moodboard.exportTransparentBg")}</span>
         </label>
+      </>
+    );
+
+    if (isCompact) {
+      return (
+        <>
+          {/* 背景バックドロップ（touchEnd / click で閉じてタップ貫通を防止） */}
+          <div
+            {...createBackdropHandlers(exportBackdropTouchStartedRef, () =>
+              setIsExportMenuOpen(false)
+            )}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]"
+          />
+          <div
+            ref={exportPopoverRef}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              top: "calc(3.75rem + var(--sat))",
+              touchAction: "pan-y",
+            }}
+            className="fixed inset-x-3 z-[51] max-w-md mx-auto bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-sm text-textPrimary select-none animate-in fade-in duration-100 max-h-[70dvh] overflow-y-auto overscroll-contain"
+          >
+            {menuItems}
+          </div>
+        </>
+      );
+    }
+
+    return (
+      <div
+        ref={exportPopoverRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="absolute top-full right-0 mt-1.5 w-72 bg-surface border border-border rounded-xl shadow-2xl py-1.5 z-50 text-xs text-textPrimary select-none animate-in fade-in duration-100 max-h-[70vh] overflow-y-auto"
+      >
+        {menuItems}
       </div>
     );
   };
@@ -2306,7 +2653,7 @@ export const MoodboardCanvas: React.FC = () => {
       if (e.key === "Delete" || e.key === "Backspace") {
         if (selectedItemId !== null && !isCropping) {
           e.preventDefault();
-          const target = items.find((it) => it.id === selectedItemId);
+          const target = itemsRef.current.find((it) => it.id === selectedItemId);
           if (target && !target.isLocked) {
             backendApi.deleteBoardItem(selectedItemId).then(() => {
               setItems((prev) => prev.filter((it) => it.id !== selectedItemId));
@@ -2328,13 +2675,20 @@ export const MoodboardCanvas: React.FC = () => {
         }
       }
 
-      // Ctrl + C / Cmd + C で選択中アイテムの画像本体をシステムクリップボードへコピー
+      // Ctrl + C / Cmd + C で選択中アイテムの画像本体（クロップ・反転反映）をシステムクリップボードへコピー
       if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
         if (selectedItemId !== null) {
-          const target = items.find((it) => it.id === selectedItemId);
+          const target = itemsRef.current.find((it) => it.id === selectedItemId);
           if (target) {
             e.preventDefault();
-            copyImageWithToast({ imageId: target.imageId });
+            const eff = getEffectiveItemRect(target);
+            copyImageWithToast({
+              imageId: target.imageId,
+              rev: target.rev,
+              crop: isCropActive(eff.crop) ? eff.crop : undefined,
+              flipH: target.flipH,
+              flipV: target.flipV,
+            });
           }
         }
         return;
@@ -2458,6 +2812,10 @@ export const MoodboardCanvas: React.FC = () => {
 
   const selectedItem = items.find((it) => it.id === selectedItemId);
   const selectedNote = notes.find((n) => n.id === selectedNoteId);
+  const maxZIndex = items.reduce(
+    (max, it) => Math.max(max, it.zIndex),
+    notes.reduce((max, n) => Math.max(max, n.zIndex), 0)
+  );
 
   return (
     <div
@@ -2617,10 +2975,15 @@ export const MoodboardCanvas: React.FC = () => {
       style={{
         backgroundColor: board?.backgroundColor || "#1a1a20",
         cursor: isPanning ? "grabbing" : "grab",
-        touchAction: "none",
       }}
       className="relative w-full h-full overflow-hidden select-none"
     >
+      {/* キャンバス背景タッチパン専用レイヤー（親の touchAction を none にせずオーバーレイのスクロール操作を妨げないため分離） */}
+      <div
+        data-canvas-bg="true"
+        style={{ touchAction: "none" }}
+        className="absolute inset-0 z-0"
+      />
       {/* 外部画像ファイルドラッグ中のドロップガイドオーバーレイ */}
       {isExternalFileDragOver && (
         <div className="absolute inset-3 z-50 pointer-events-none rounded-2xl border-2 border-dashed border-accent bg-accent/10 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-center p-6 animate-in fade-in duration-100">
@@ -2722,7 +3085,7 @@ export const MoodboardCanvas: React.FC = () => {
                   <LayoutGrid className="w-3.5 h-3.5 text-accent" />
                 </button>
 
-                {/* 1枚画像にまとめる（エクスポート＆ドローソフト連携）メニュー */}
+                {/* 1枚画像にまとめる（エクスポート＆ドローソフト連携）メニュー（モバイル時は backdrop-blur-md ツールバー外に描画） */}
                 <div ref={exportMenuRef} className="relative shrink-0">
                   <button
                     onClick={() => setIsExportMenuOpen((prev) => !prev)}
@@ -2736,7 +3099,6 @@ export const MoodboardCanvas: React.FC = () => {
                     <span className="hidden md:inline text-xs">{t("moodboard.exportBtn")}</span>
                     <ChevronDown className="w-3 h-3 opacity-70" />
                   </button>
-                  {renderExportPopoverMenu()}
                 </div>
               </>
             )}
@@ -2941,31 +3303,39 @@ export const MoodboardCanvas: React.FC = () => {
         </>
       )}
 
+      {/* モバイル時エクスポートメニュー（上部ツールバーの backdrop-blur による fixed 座標基準ズレを防ぐため外側に描画） */}
+      {isCompact && renderExportPopoverMenu()}
+
       {/* 3-A. 選択画像アイテム用アクションバー（画面下中央） */}
       {selectedItem && (
         <div
-          className="absolute z-50 flex items-center gap-3 bg-surface/95 backdrop-blur-md px-4 py-2 rounded-xl border border-border/60 shadow-2xl"
+          className={`absolute z-50 flex items-center bg-surface/95 backdrop-blur-md rounded-xl border border-border/60 shadow-2xl max-w-[calc(100vw-1rem-var(--sal)-var(--sar))] overflow-x-auto ${
+            isCompact ? "gap-1.5 px-2.5 py-1.5" : "gap-3 px-4 py-2"
+          }`}
           style={{
             bottom: "calc(1.5rem + var(--sab))",
             left: "50%",
             transform: "translateX(-50%)",
+            touchAction: "pan-x",
           }}
         >
           <button
             onClick={() => setIsCropping((c) => !c)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition ${
+            className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition ${
               isCropping
                 ? "bg-accent text-white shadow-md shadow-accent/30"
                 : "bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textPrimary"
             }`}
           >
-            <Crop className="w-4 h-4" />
-            {isCropping ? t("moodboard.cropBtnActive") : t("moodboard.cropBtnInactive")}
+            <Crop className="w-4 h-4 shrink-0" />
+            <span className="whitespace-nowrap">
+              {isCropping ? t("moodboard.cropBtnActive") : t("moodboard.cropBtnInactive")}
+            </span>
           </button>
 
-          <div className="flex items-center gap-1 bg-surfaceLight/30 px-2 py-1 rounded">
+          <div className="shrink-0 flex items-center gap-1 bg-surfaceLight/30 px-2 py-1 rounded">
             <span
-              className="text-[11px] font-mono text-textSecondary w-10 text-center"
+              className="shrink-0 whitespace-nowrap text-[11px] font-mono text-textSecondary w-10 text-center"
               title={t("moodboard.currentRotationTooltip", { degree: Math.round(selectedItem.rotation) })}
             >
               {Math.round(selectedItem.rotation)}°
@@ -2979,7 +3349,7 @@ export const MoodboardCanvas: React.FC = () => {
                 backendApi.updateBoardItem(selectedItem.id, { rotation: nextRot });
               }}
               title={t("moodboard.rotate90Tooltip")}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
             >
               <RotateCw className="w-3.5 h-3.5" />
             </button>
@@ -2992,7 +3362,7 @@ export const MoodboardCanvas: React.FC = () => {
                   backendApi.updateBoardItem(selectedItem.id, { rotation: 0 });
                 }}
                 title={t("moodboard.rotationResetTooltip")}
-                className="text-[10px] text-accent hover:underline px-1"
+                className="shrink-0 whitespace-nowrap text-[10px] text-accent hover:underline px-1"
               >
                 0°
               </button>
@@ -3001,12 +3371,12 @@ export const MoodboardCanvas: React.FC = () => {
 
           {/* 画像反転コントロール（左右反転・上下反転） */}
           <div
-            className="flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
+            className="shrink-0 flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
             title={t("moodboard.flipGroupTooltip")}
           >
             <button
               onClick={handleToggleFlipH}
-              className={`p-1 rounded transition cursor-pointer ${
+              className={`shrink-0 p-1 rounded transition cursor-pointer ${
                 selectedItem.flipH
                   ? "bg-accent text-white shadow-xs"
                   : "hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary"
@@ -3017,7 +3387,7 @@ export const MoodboardCanvas: React.FC = () => {
             </button>
             <button
               onClick={handleToggleFlipV}
-              className={`p-1 rounded transition cursor-pointer ${
+              className={`shrink-0 p-1 rounded transition cursor-pointer ${
                 selectedItem.flipV
                   ? "bg-accent text-white shadow-xs"
                   : "hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary"
@@ -3031,36 +3401,36 @@ export const MoodboardCanvas: React.FC = () => {
           {/* 画像単体表示ボタン */}
           <button
             onClick={() => openViewer(selectedItem.imageId, null)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs transition cursor-pointer bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary"
+            className="shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 py-1 rounded text-xs transition cursor-pointer bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary"
             title={t("moodboard.viewImageMenu")}
           >
-            <Eye className="w-3.5 h-3.5 text-accent" />
-            <span>{t("moodboard.viewImageMenu")}</span>
+            <Eye className="w-3.5 h-3.5 text-accent shrink-0" />
+            <span className="whitespace-nowrap">{t("moodboard.viewImageMenu")}</span>
           </button>
 
           {/* 詳細情報表示ボタン (I) */}
           <button
             onClick={handleToggleImageDetail}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs transition cursor-pointer ${
+            className={`shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 py-1 rounded text-xs transition cursor-pointer ${
               showImageDetail
                 ? "bg-accent text-white shadow-xs"
                 : "bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary"
             }`}
             title={t("moodboard.imageDetailsTooltip")}
           >
-            <Info className="w-3.5 h-3.5" />
-            <span>{t("moodboard.imageDetailsBtn")}</span>
+            <Info className="w-3.5 h-3.5 shrink-0" />
+            <span className="whitespace-nowrap">{t("moodboard.imageDetailsBtn")}</span>
           </button>
 
           {/* クリッピング中専用: リセットボタン */}
           {isCropping && (
             <button
               onClick={handleResetCrop}
-              className="flex items-center gap-1 bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary px-2.5 py-1 rounded text-xs transition border border-border/40"
+              className="shrink-0 whitespace-nowrap flex items-center gap-1 bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary px-2.5 py-1 rounded text-xs transition border border-border/40"
               title={t("moodboard.resetCropTooltip")}
             >
-              <RotateCcw className="w-3 h-3" />
-              {t("moodboard.resetCropBtn")}
+              <RotateCcw className="w-3 h-3 shrink-0" />
+              <span className="whitespace-nowrap">{t("moodboard.resetCropBtn")}</span>
             </button>
           )}
 
@@ -3073,56 +3443,56 @@ export const MoodboardCanvas: React.FC = () => {
               backendApi.updateBoardItem(selectedItem.id, { isLocked: nextLocked });
             }}
             title={selectedItem.isLocked ? t("moodboard.unlockTooltip") : t("moodboard.lockTooltip")}
-            className="p-1.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
+            className="shrink-0 p-1.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
           >
             {selectedItem.isLocked ? <Lock className="w-4 h-4 text-accent" /> : <Unlock className="w-4 h-4" />}
           </button>
 
-          <div className="h-4 w-px bg-border/40" />
+          <div className="shrink-0 h-4 w-px bg-border/40" />
 
           {/* 上下関係（重なり順 / Z-Index）変更コントロール */}
           <div
-            className="flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
+            className="shrink-0 flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
             title={t("moodboard.layerOrderGroupTooltip")}
           >
             <button
               onClick={handleSendToBack}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.sendToBackTooltip")}
             >
               <ChevronsDown className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={handleSendBackward}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.sendBackwardTooltip")}
             >
               <ChevronDown className="w-3.5 h-3.5" />
             </button>
             <div
-              className="text-[10px] text-textSecondary font-mono px-1.5 select-none flex items-center gap-1"
+              className="shrink-0 whitespace-nowrap text-[10px] text-textSecondary font-mono px-1.5 select-none flex items-center gap-1"
               title={t("moodboard.layerBadgeTooltip", { layer: selectedItem.zIndex })}
             >
-              <Layers className="w-3 h-3 text-accent" />
+              <Layers className="w-3 h-3 text-accent shrink-0" />
               <span>{selectedItem.zIndex}</span>
             </div>
             <button
               onClick={handleBringForward}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.bringForwardTooltip")}
             >
               <ChevronUp className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={handleBringToFront}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.bringToFrontTooltip")}
             >
               <ChevronsUp className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="h-4 w-px bg-border/40" />
+          <div className="shrink-0 h-4 w-px bg-border/40" />
 
           {/* その他メニュー（⋮） */}
           <button
@@ -3137,7 +3507,7 @@ export const MoodboardCanvas: React.FC = () => {
               );
             }}
             title={t("viewer.moreActionsTooltip") || "メニュー"}
-            className="p-1.5 hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary rounded transition cursor-pointer"
+            className="shrink-0 p-1.5 hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary rounded transition cursor-pointer"
           >
             <MoreVertical className="w-4 h-4" />
           </button>
@@ -3151,7 +3521,7 @@ export const MoodboardCanvas: React.FC = () => {
               });
             }}
             title={t("moodboard.deleteItemTooltip")}
-            className="p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 rounded transition"
+            className="shrink-0 p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 rounded transition"
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -3160,7 +3530,17 @@ export const MoodboardCanvas: React.FC = () => {
 
       {/* 3-B. 選択メモ用アクションバー（画面下中央） */}
       {selectedNote && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-surface/95 backdrop-blur-md px-4 py-2 rounded-xl border border-border/60 shadow-2xl">
+        <div
+          className={`absolute z-50 flex items-center bg-surface/95 backdrop-blur-md rounded-xl border border-border/60 shadow-2xl max-w-[calc(100vw-1rem-var(--sal)-var(--sar))] overflow-x-auto ${
+            isCompact ? "gap-1.5 px-2.5 py-1.5" : "gap-3 px-4 py-2"
+          }`}
+          style={{
+            bottom: "calc(1.5rem + var(--sab))",
+            left: "50%",
+            transform: "translateX(-50%)",
+            touchAction: "pan-x",
+          }}
+        >
           {/* テキスト編集トグル */}
           <button
             onMouseDown={(e) => {
@@ -3176,25 +3556,27 @@ export const MoodboardCanvas: React.FC = () => {
                 editingTextRef.current = selectedNote.text;
               }
             }}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
+            className={`shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
               editingNoteId === selectedNote.id
                 ? "bg-accent text-white shadow-xs"
                 : "bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textPrimary"
             }`}
             title={editingNoteId === selectedNote.id ? t("moodboard.editNoteDoneTooltip") : t("moodboard.editNoteStartTooltip")}
           >
-            <Edit3 className="w-3.5 h-3.5" />
-            <span>{editingNoteId === selectedNote.id ? t("moodboard.editNoteDone") : t("moodboard.editNoteStart")}</span>
+            <Edit3 className="w-3.5 h-3.5 shrink-0" />
+            <span className="whitespace-nowrap">
+              {editingNoteId === selectedNote.id ? t("moodboard.editNoteDone") : t("moodboard.editNoteStart")}
+            </span>
           </button>
 
           {/* カラーパレット */}
-          <div className="flex items-center gap-1.5 bg-surfaceLight/30 px-2 py-1 rounded border border-border/40" title={t("moodboard.noteColorTooltip")}>
+          <div className="shrink-0 flex items-center gap-1.5 bg-surfaceLight/30 px-2 py-1 rounded border border-border/40" title={t("moodboard.noteColorTooltip")}>
             {NOTE_COLORS.map((c) => (
               <button
                 key={c.bg}
                 onClick={() => handleChangeNoteColor(selectedNote.id, c.bg)}
                 style={{ backgroundColor: c.bg }}
-                className={`w-4 h-4 rounded-full border transition hover:scale-125 cursor-pointer ${
+                className={`shrink-0 w-4 h-4 rounded-full border transition hover:scale-125 cursor-pointer ${
                   selectedNote.color.toLowerCase() === c.bg.toLowerCase()
                     ? "ring-2 ring-accent ring-offset-1 ring-offset-surface scale-115 border-white/60"
                     : "border-black/20"
@@ -3206,24 +3588,24 @@ export const MoodboardCanvas: React.FC = () => {
 
           {/* 文字サイズ調整 */}
           <div
-            className="flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
+            className="shrink-0 flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
             title={t("moodboard.noteFontSizeTooltip", { size: selectedNote.fontSize || 14 })}
           >
             <button
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => handleChangeNoteFontSize(selectedNote.id, (selectedNote.fontSize || 14) - 2)}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.noteFontSizeDecreaseTooltip")}
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
-            <span className="text-[11px] font-mono text-textSecondary px-1 min-w-[34px] text-center select-none">
+            <span className="shrink-0 whitespace-nowrap text-[11px] font-mono text-textSecondary px-1 min-w-[34px] text-center select-none">
               {selectedNote.fontSize || 14}px
             </span>
             <button
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => handleChangeNoteFontSize(selectedNote.id, (selectedNote.fontSize || 14) + 2)}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.noteFontSizeIncreaseTooltip")}
             >
               <Plus className="w-3.5 h-3.5" />
@@ -3234,48 +3616,48 @@ export const MoodboardCanvas: React.FC = () => {
           <button
             onClick={() => handleToggleNoteLock(selectedNote.id)}
             title={selectedNote.isLocked ? t("moodboard.unlockTooltip") : t("moodboard.lockTooltip")}
-            className="p-1.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+            className="shrink-0 p-1.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
           >
             {selectedNote.isLocked ? <Lock className="w-4 h-4 text-accent" /> : <Unlock className="w-4 h-4" />}
           </button>
 
-          <div className="h-4 w-px bg-border/40" />
+          <div className="shrink-0 h-4 w-px bg-border/40" />
 
           {/* 重なり順変更 */}
           <div
-            className="flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
+            className="shrink-0 flex items-center gap-0.5 bg-surfaceLight/30 px-1 py-0.5 rounded border border-border/40"
             title={t("moodboard.noteLayerOrderGroupTooltip")}
           >
             <button
               onClick={() => handleSendNoteToBack()}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.sendNoteToBackTooltip")}
             >
               <ChevronsDown className="w-3.5 h-3.5" />
             </button>
             <div
-              className="text-[10px] text-textSecondary font-mono px-1.5 select-none flex items-center gap-1"
+              className="shrink-0 whitespace-nowrap text-[10px] text-textSecondary font-mono px-1.5 select-none flex items-center gap-1"
               title={t("moodboard.layerBadgeTooltip", { layer: selectedNote.zIndex })}
             >
-              <Layers className="w-3 h-3 text-accent" />
+              <Layers className="w-3 h-3 text-accent shrink-0" />
               <span>{selectedNote.zIndex}</span>
             </div>
             <button
               onClick={() => handleBringNoteToFront()}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition cursor-pointer"
               title={t("moodboard.bringNoteToFrontTooltip")}
             >
               <ChevronsUp className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="h-4 w-px bg-border/40" />
+          <div className="shrink-0 h-4 w-px bg-border/40" />
 
           {/* 削除ボタン */}
           <button
             onClick={() => handleDeleteNote(selectedNote.id)}
             title={t("moodboard.deleteNoteTooltip")}
-            className="p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 rounded transition cursor-pointer"
+            className="shrink-0 p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 rounded transition cursor-pointer"
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -3289,31 +3671,36 @@ export const MoodboardCanvas: React.FC = () => {
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
           transformOrigin: "0 0",
         }}
-        className="absolute inset-0 pointer-events-none"
+        className="absolute inset-0 z-10 pointer-events-none"
       >
         {items.map((item) => {
           const isSelected = selectedItemId === item.id;
-          const displayWidth = item.width * item.scale;
-          const displayHeight = item.height * item.scale;
-
-          // 非破壊クリッピングの計算
-          // cropX, cropY, cropW, cropH は 0.0〜1.0 の正規化比率
-          const clipLeft = (item.cropX * 100).toFixed(2);
-          const clipTop = (item.cropY * 100).toFixed(2);
-          const clipRight = ((1.0 - (item.cropX + item.cropW)) * 100).toFixed(2);
-          const clipBottom = ((1.0 - (item.cropY + item.cropH)) * 100).toFixed(2);
+          const isCroppingThis = isCropping && isSelected;
+          const eff = getEffectiveItemRect(item);
+          const visualCrop = getVisualCropRect(eff.crop, item.flipH, item.flipV);
 
           // LOD (Level of Detail) 最適化:
           // 選択中、クロップ中、またはキャンバスズーム・実効表示サイズが大きい場合は高精細な元画像（rawSrc）をロード。
           // 多数の画像を俯瞰配置している通常時は高速・軽量なサムネイル（thumbUrl）を表示し、メモリ枯渇と描画遅延を防止。
           const shouldLoadFullRes =
             isSelected ||
-            (isCropping && isSelected) ||
+            isCroppingThis ||
             zoom * item.scale >= 1.2 ||
-            displayWidth * zoom >= 512;
+            eff.fullWidth * zoom >= 512;
           const imgSrc = shouldLoadFullRes
             ? getOriginalImageUrl(item.imageId, item.rev)
             : getThumbnailUrl(item.imageId, item.rev);
+
+          const frameLeft = isCroppingThis ? eff.x - visualCrop.x * eff.fullWidth : eff.x;
+          const frameTop = isCroppingThis ? eff.y - visualCrop.y * eff.fullHeight : eff.y;
+          const frameWidth = isCroppingThis ? eff.fullWidth : eff.width;
+          const frameHeight = isCroppingThis ? eff.fullHeight : eff.height;
+          const frameTransformOrigin = isCroppingThis
+            ? `${(visualCrop.x + visualCrop.w / 2) * 100}% ${(visualCrop.y + visualCrop.h / 2) * 100}%`
+            : "center center";
+          const frameZIndex = isCroppingThis
+            ? Math.max(item.zIndex, maxZIndex + 10)
+            : item.zIndex;
 
           return (
             <div
@@ -3326,12 +3713,13 @@ export const MoodboardCanvas: React.FC = () => {
               }}
               style={{
                 position: "absolute",
-                left: item.x,
-                top: item.y,
-                width: displayWidth,
-                height: displayHeight,
-                zIndex: item.zIndex,
+                left: frameLeft,
+                top: frameTop,
+                width: frameWidth,
+                height: frameHeight,
+                zIndex: frameZIndex,
                 transform: `rotate(${item.rotation}deg)`,
+                transformOrigin: frameTransformOrigin,
                 opacity: item.opacity,
                 cursor: item.isLocked ? "default" : "move",
                 touchAction: "none",
@@ -3342,35 +3730,44 @@ export const MoodboardCanvas: React.FC = () => {
                   : "hover:ring-1 hover:ring-border/80 shadow-md"
               }`}
             >
-              {/* 画像描画コンテナ（非破壊クリッピング適用） */}
-              <div
-                style={{
-                  width: "100%",
-                  height: "100%",
-                  clipPath: isCropping && isSelected
-                    ? "none"
-                    : `inset(${clipTop}% ${clipRight}% ${clipBottom}% ${clipLeft}%)`,
-                }}
-                className="w-full h-full overflow-hidden bg-surface rounded"
-              >
-                <img
-                  src={imgSrc}
-                  alt=""
-                  draggable={false}
-                  decoding="async"
+              {/* 画像描画コンテナ（ファイル保存なし CSS ビューポート切り抜き＋可視領域その場反転） */}
+              <div className="overflow-hidden bg-surface rounded relative w-full h-full">
+                <div
                   style={{
                     transform: `scale(${item.flipH ? -1 : 1}, ${item.flipV ? -1 : 1})`,
-                    opacity: isCropping && isSelected ? 0.45 : 1,
-                    imageRendering: "auto",
                   }}
-                  className="w-full h-full object-cover pointer-events-none transition-opacity"
-                />
+                  className="w-full h-full relative"
+                >
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: isCroppingThis ? 0 : -(eff.crop.x * eff.fullWidth),
+                      top: isCroppingThis ? 0 : -(eff.crop.y * eff.fullHeight),
+                      width: eff.fullWidth,
+                      height: eff.fullHeight,
+                    }}
+                  >
+                    <img
+                      src={imgSrc}
+                      alt=""
+                      draggable={false}
+                      decoding="async"
+                      style={{
+                        maxWidth: "none",
+                        maxHeight: "none",
+                        opacity: isCroppingThis ? 0.45 : 1,
+                        imageRendering: "auto",
+                      }}
+                      className="w-full h-full object-cover pointer-events-none transition-opacity"
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* クリッピング編集モード時のドラッグ矩形選択オーバーレイ */}
-              {isCropping && isSelected && (
+              {isCroppingThis && (
                 <div
-                  onPointerDown={handleCropPointerDown}
+                  onPointerDown={(e) => handleCropPointerDown(e, item)}
                   style={{ touchAction: "none" }}
                   className="absolute inset-0 pointer-events-auto cursor-crosshair bg-black/30"
                   title={t("moodboard.cropAreaTooltip")}
@@ -3381,14 +3778,14 @@ export const MoodboardCanvas: React.FC = () => {
                     <span>{t("moodboard.cropGuideText")}</span>
                   </div>
 
-                  {/* 確定済みの既存クリッピング枠（ドラッグ中でないときに表示） */}
-                  {!cropBoxDrag && (item.cropW < 0.999 || item.cropH < 0.999 || item.cropX > 0.001 || item.cropY > 0.001) && (
+                  {/* 確定済みの既存クリッピング枠（ドラッグ中でないときに visualCrop で表示） */}
+                  {!cropBoxDrag && isCropActive(eff.crop) && (
                     <div
                       style={{
-                        left: `${item.cropX * 100}%`,
-                        top: `${item.cropY * 100}%`,
-                        width: `${item.cropW * 100}%`,
-                        height: `${item.cropH * 100}%`,
+                        left: `${visualCrop.x * 100}%`,
+                        top: `${visualCrop.y * 100}%`,
+                        width: `${visualCrop.w * 100}%`,
+                        height: `${visualCrop.h * 100}%`,
                       }}
                       className="absolute border-2 border-accent bg-accent/15 shadow-sm pointer-events-none"
                     >
@@ -3431,11 +3828,11 @@ export const MoodboardCanvas: React.FC = () => {
                       {rotatingDegree}°
                     </div>
                   )}
-                  {/* 回転ハンドルボタン */}
+                  {/* 回転ハンドルボタン（視覚サイズを維持しつつ擬似要素でタッチ用ヒット領域を拡大） */}
                   <div
                     onPointerDown={(e) => handleRotateHandlePointerDown(e, item)}
                     style={{ touchAction: "none" }}
-                    className="w-5 h-5 bg-white text-accent hover:bg-accent hover:text-white border-2 border-accent rounded-full shadow-md flex items-center justify-center cursor-grab active:cursor-grabbing hover:scale-110 transition-transform"
+                    className="relative w-5 h-5 bg-white text-accent hover:bg-accent hover:text-white border-2 border-accent rounded-full shadow-md flex items-center justify-center cursor-grab active:cursor-grabbing hover:scale-110 transition-transform after:absolute after:-inset-3 after:content-['']"
                   >
                     <RotateCw className="w-3 h-3" />
                   </div>
@@ -3444,12 +3841,12 @@ export const MoodboardCanvas: React.FC = () => {
                 </div>
               )}
 
-              {/* リサイズハンドル（右下） */}
+              {/* リサイズハンドル（右下：視覚サイズを維持しつつ擬似要素でタッチ用ヒット領域を拡大） */}
               {isSelected && !item.isLocked && !isCropping && (
                 <div
                   onPointerDown={(e) => handleResizeHandlePointerDown(e, item)}
                   style={{ touchAction: "none" }}
-                  className="absolute -bottom-2 -right-2 w-4 h-4 bg-accent border-2 border-white rounded-full cursor-se-resize shadow-md hover:scale-125 transition-transform"
+                  className="absolute -bottom-2 -right-2 z-20 w-4 h-4 bg-accent border-2 border-white rounded-full cursor-se-resize shadow-md hover:scale-125 transition-transform after:absolute after:-inset-3 after:content-['']"
                 />
               )}
             </div>
@@ -3565,12 +3962,12 @@ export const MoodboardCanvas: React.FC = () => {
                 )}
               </div>
 
-              {/* リサイズハンドル（右下） */}
+              {/* リサイズハンドル（右下：視覚サイズを維持しつつ擬似要素でタッチ用ヒット領域を拡大） */}
               {isSelected && !note.isLocked && (
                 <div
                   onPointerDown={(e) => handleNoteResizePointerDown(e, note)}
                   style={{ touchAction: "none" }}
-                  className="absolute -bottom-2 -right-2 w-4 h-4 bg-accent border-2 border-white rounded-full cursor-se-resize shadow-md hover:scale-125 transition-transform"
+                  className="absolute -bottom-2 -right-2 z-20 w-4 h-4 bg-accent border-2 border-white rounded-full cursor-se-resize shadow-md hover:scale-125 transition-transform after:absolute after:-inset-3 after:content-['']"
                 />
               )}
             </div>
@@ -3580,34 +3977,41 @@ export const MoodboardCanvas: React.FC = () => {
 
       {/* 5. 画像詳細情報パネル (タイムラインと共通) */}
       {showImageDetail && selectedImageDetail && (
-        <div className="absolute right-4 bottom-24 z-50">
+        <div
+          style={{
+            right: "calc(1rem + var(--sar))",
+            bottom: "calc(5.5rem + var(--sab))",
+            touchAction: "pan-y",
+          }}
+          className="absolute z-50 max-w-[calc(100vw-2rem-var(--sal)-var(--sar))]"
+        >
           <ImageDetailPanel
             detail={selectedImageDetail}
             onClose={() => setShowImageDetail(false)}
-            className="w-80 sm:w-96 max-h-[80vh] overflow-y-auto"
+            className="w-80 sm:w-96 max-w-full max-h-[70dvh] sm:max-h-[80vh] overflow-y-auto"
           />
         </div>
       )}
 
-      {/* 6. メモ専用右クリックコンテキストメニュー */}
+      {/* 6. メモ専用右クリック／長押しコンテキストメニュー */}
       {noteContextMenu && (() => {
         const targetNote = notes.find((n) => n.id === noteContextMenu.noteId);
         if (!targetNote) return null;
-        const left = Math.min(noteContextMenu.x, window.innerWidth - 224);
-        const top = Math.min(noteContextMenu.y, window.innerHeight - 280);
         const currentSize = targetNote.fontSize || 14;
+        const fontSizePresets = [
+          { size: 12, label: "12px", titleKey: "moodboard.noteFontSizeSmall" as const },
+          { size: 14, label: "14px", titleKey: "moodboard.noteFontSizeMedium" as const },
+          { size: 18, label: "18px", titleKey: "moodboard.noteFontSizeLarge" as const },
+          { size: 24, label: "24px", titleKey: "moodboard.noteFontSizeXLarge" as const },
+        ];
 
-        return (
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            style={{ position: "fixed", left, top, zIndex: 9999 }}
-            className="w-52 bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-xs text-textPrimary select-none animate-in fade-in duration-100"
-          >
-            <div className="px-3 py-1 text-[10px] font-semibold text-textSecondary border-b border-border/50 flex items-center gap-1.5 mb-1">
-              <StickyNote className="w-3 h-3 text-accent" />
-              <span>{t("moodboard.noteContextMenuHeader")}</span>
-            </div>
+        const actionBtnClass = isCompact
+          ? "w-full min-h-[44px] px-4 py-2.5 text-left flex items-center gap-3 hover:bg-accent hover:text-white transition cursor-pointer"
+          : "w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer";
+        const iconClass = isCompact ? "w-4 h-4 shrink-0" : "w-3.5 h-3.5 shrink-0";
 
+        const renderMenuBody = () => (
+          <>
             <button
               onClick={() => {
                 setEditingNoteId(targetNote.id);
@@ -3615,23 +4019,22 @@ export const MoodboardCanvas: React.FC = () => {
                 editingTextRef.current = targetNote.text;
                 setNoteContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer"
+              className={actionBtnClass}
             >
-              <Edit3 className="w-3.5 h-3.5 shrink-0" />
+              <Edit3 className={iconClass} />
               <span>{t("moodboard.noteEditAction")}</span>
             </button>
 
             <div className="my-1 border-t border-border/50" />
-            <div className="px-3 py-1 text-[10px] text-textSecondary font-medium">
+            <div
+              className={`${
+                isCompact ? "px-4 py-1.5 text-xs" : "px-3 py-1 text-[10px]"
+              } text-textSecondary font-medium`}
+            >
               {t("moodboard.noteFontSizeTooltip", { size: currentSize })}
             </div>
-            <div className="px-2 pb-1 grid grid-cols-4 gap-1">
-              {[
-                { size: 12, label: "12px", titleKey: "moodboard.noteFontSizeSmall" as const },
-                { size: 14, label: "14px", titleKey: "moodboard.noteFontSizeMedium" as const },
-                { size: 18, label: "18px", titleKey: "moodboard.noteFontSizeLarge" as const },
-                { size: 24, label: "24px", titleKey: "moodboard.noteFontSizeXLarge" as const },
-              ].map((preset) => (
+            <div className={`${isCompact ? "px-4 pb-2 gap-2" : "px-2 pb-1 gap-1"} grid grid-cols-4`}>
+              {fontSizePresets.map((preset) => (
                 <button
                   key={preset.size}
                   onClick={() => {
@@ -3639,7 +4042,9 @@ export const MoodboardCanvas: React.FC = () => {
                     setNoteContextMenu(null);
                   }}
                   title={t(preset.titleKey)}
-                  className={`px-1.5 py-1 rounded text-[11px] font-mono border transition cursor-pointer ${
+                  className={`${
+                    isCompact ? "min-h-[44px] text-xs" : "px-1.5 py-1 text-[11px]"
+                  } rounded font-mono border transition cursor-pointer ${
                     currentSize === preset.size
                       ? "bg-accent text-white border-accent font-semibold"
                       : "bg-surfaceLight/50 text-textSecondary hover:text-textPrimary border-border/60"
@@ -3656,9 +4061,9 @@ export const MoodboardCanvas: React.FC = () => {
                 handleBringNoteToFront(targetNote.id);
                 setNoteContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer"
+              className={actionBtnClass}
             >
-              <ChevronsUp className="w-3.5 h-3.5 shrink-0" />
+              <ChevronsUp className={iconClass} />
               <span>{t("moodboard.bringNoteToFrontTooltip")}</span>
             </button>
             <button
@@ -3666,9 +4071,9 @@ export const MoodboardCanvas: React.FC = () => {
                 handleSendNoteToBack(targetNote.id);
                 setNoteContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer"
+              className={actionBtnClass}
             >
-              <ChevronsDown className="w-3.5 h-3.5 shrink-0" />
+              <ChevronsDown className={iconClass} />
               <span>{t("moodboard.sendNoteToBackTooltip")}</span>
             </button>
             <button
@@ -3676,12 +4081,12 @@ export const MoodboardCanvas: React.FC = () => {
                 handleToggleNoteLock(targetNote.id);
                 setNoteContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer"
+              className={actionBtnClass}
             >
               {targetNote.isLocked ? (
-                <Unlock className="w-3.5 h-3.5 shrink-0" />
+                <Unlock className={iconClass} />
               ) : (
-                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <Lock className={iconClass} />
               )}
               <span>{targetNote.isLocked ? t("moodboard.unlockTooltip") : t("moodboard.lockTooltip")}</span>
             </button>
@@ -3692,11 +4097,97 @@ export const MoodboardCanvas: React.FC = () => {
                 handleDeleteNote(targetNote.id);
                 setNoteContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 transition cursor-pointer"
+              className={`${
+                isCompact
+                  ? "w-full min-h-[44px] px-4 py-2.5 text-left flex items-center gap-3"
+                  : "w-full px-3 py-1.5 text-left flex items-center gap-2"
+              } text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 transition cursor-pointer`}
             >
-              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <Trash2 className={iconClass} />
               <span>{t("moodboard.deleteNoteTooltip")}</span>
             </button>
+          </>
+        );
+
+        // モバイル時は画面下端のボトムシートで表示（touchEnd / click で閉じてイベント貫通を抑止）
+        if (isCompact) {
+          return (
+            <div
+              {...createBackdropHandlers(noteBackdropTouchStartedRef, () =>
+                setNoteContextMenu(null)
+              )}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              className="fixed inset-0 z-[9999] bg-black/50 backdrop-blur-[1px] flex items-end justify-center"
+            >
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  paddingBottom: "max(0.75rem, var(--sab))",
+                  touchAction: "pan-y",
+                }}
+                className="w-full max-w-lg bg-surface border-t border-border rounded-t-2xl shadow-2xl max-h-[70dvh] overflow-y-auto overscroll-contain text-sm text-textPrimary select-none animate-in fade-in duration-100"
+              >
+                {/* ドラッグハンドル装飾・固定ヘッダー */}
+                <div className="sticky top-0 z-10 bg-surface border-b border-border/50 pt-2 pb-1.5 px-4">
+                  <div className="w-10 h-1 rounded-full bg-border mx-auto mb-2" />
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-textSecondary">
+                      <StickyNote className="w-3.5 h-3.5 text-accent" />
+                      <span>{t("moodboard.noteContextMenuHeader")}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNoteContextMenu(null)}
+                      title={t("common.close")}
+                      className="p-2 -mr-2 rounded-full text-textSecondary hover:text-textPrimary hover:bg-surfaceLight/60 transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="py-1.5">{renderMenuBody()}</div>
+              </div>
+            </div>
+          );
+        }
+
+        // デスクトップ時はビューポート・セーフエリア制約を用いて安全に画面内クランプ
+        const metrics = readViewportMetrics();
+        const pos = computeFloatingMenuPosition({
+          anchorX: noteContextMenu.x,
+          anchorY: noteContextMenu.y,
+          menuWidth: noteMenuMeasuredSize?.width ?? 208,
+          menuHeight: noteMenuMeasuredSize?.height ?? 320,
+          viewportWidth: metrics.viewportWidth,
+          viewportHeight: metrics.viewportHeight,
+          safeArea: metrics.safeArea,
+          isCompact: false,
+        });
+
+        return (
+          <div
+            ref={noteMenuRef}
+            onPointerDown={(e) => e.stopPropagation()}
+            style={{
+              position: "fixed",
+              left: pos.x,
+              top: pos.y,
+              maxWidth: pos.maxWidth,
+              maxHeight: pos.maxHeight,
+              zIndex: 9999,
+            }}
+            className="w-52 bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-xs text-textPrimary select-none animate-in fade-in duration-100 overflow-y-auto"
+          >
+            <div className="px-3 py-1 text-[10px] font-semibold text-textSecondary border-b border-border/50 flex items-center gap-1.5 mb-1">
+              <StickyNote className="w-3 h-3 text-accent" />
+              <span>{t("moodboard.noteContextMenuHeader")}</span>
+            </div>
+            {renderMenuBody()}
           </div>
         );
       })()}

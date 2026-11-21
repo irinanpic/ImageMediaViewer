@@ -442,6 +442,8 @@ export const zh: TranslationSchema = {
     migrationCompleted: "已完成数据库迁移 v{version} (user_version = {version})",
   },
   contextMenu: {
+    selectImage: "选择此图片",
+    deselectImage: "取消选择",
     bookmarkImage: "将此图片添加到书签",
     bookmarkAddedToast: "已保存书签“{title}”",
     timelineHeader: "时间线操作",

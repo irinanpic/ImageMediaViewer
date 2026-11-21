@@ -21,6 +21,11 @@ use crate::state::AppState;
 static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(0);
 static WEB_CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 外部Web通信時に使用する標準 Chrome User-Agent 文字列
+pub(crate) const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+pub use crate::similar_search::SimilarSearchUploadResult;
+
 /// ドロップされたローカルファイル候補の情報
 #[derive(Debug, serde::Deserialize)]
 pub struct DroppedFileCandidate {
@@ -1036,7 +1041,7 @@ pub fn register_web_image_to_board_core(
             let agent = ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(10))
                 .build();
-            let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+            let user_agent = CHROME_USER_AGENT;
             let accept_hdr = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
             let referer_candidate = source_url
                 .map(|s| s.trim())
@@ -3200,24 +3205,185 @@ pub async fn install_plugin(
 }
 
 // -----------------------------------------------------------------------------
-// 画像本体のクリップボードコピー & サブフォルダ階層 & タグ管理コマンド
+// 画像本体のクリップボードコピー & 類似画像検索アップロード & サブフォルダ階層 & タグ管理コマンド
 // -----------------------------------------------------------------------------
 
-/// 画像本体をOSのシステムクリップボードへコピーする内部コア処理
+/// 対象画像パス（通常ファイルまたは `!/` を含むアーカイブ仮想パス）が実在するか検証する
 ///
-/// 変更理由: タイムライン・ビューア・ムードボードのすべてにおいて、右クリックメニューおよび
-/// Ctrl+C ショートカットから原寸画像（.clip等のプラグイン形式はプレビューPNG）を
-/// 外部アプリ（CLIP STUDIO PAINT, Photoshop, Webブラウザ等）へ直接貼り付け可能にするため。
-pub fn copy_image_to_clipboard_core(
+/// @param resolved_path 解決済み画像ファイルパス
+/// @param resolved_path_str 解決済み画像ファイルパス文字列
+/// @return 実在すれば Ok(())、存在しなければ AppError::not_found
+fn ensure_image_source_exists(resolved_path: &Path, resolved_path_str: &str) -> Result<(), AppError> {
+    if let Some((archive_path, _)) = crate::plugins::split_archive_virtual_path(resolved_path_str) {
+        if !Path::new(archive_path).exists() {
+            return Err(AppError::not_found(format!(
+                "親アーカイブファイルが存在しません: {}",
+                archive_path
+            )));
+        }
+    } else if !resolved_path.exists() {
+        return Err(AppError::not_found(format!(
+            "画像ファイルが存在しません: {}",
+            resolved_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 画像ファイル（アーカイブ仮想パス `!/`、フォーマットプラグイン、通常画像）をデコードし、
+/// EXIF Orientation を適用して正立状態の image::DynamicImage を返す共通ヘルパー
+///
+/// 変更理由: クリップボードコピー処理と類似画像検索アップロード処理で画像デコードおよび
+/// EXIF Orientation 適用のロジックが重複しないよう共通化（DRY）するため。
+///
+/// @param state アプリケーション共有状態
+/// @param resolved_path 解決済み画像ファイルパス
+/// @param resolved_path_str 解決済み画像ファイルパス文字列（`!/` 仮想パス判定用）
+/// @param orientation EXIF Orientation（1〜8）
+/// @return EXIF Orientation 適用済みの image::DynamicImage
+pub(crate) fn load_oriented_dynamic_image(
+    state: &AppState,
+    resolved_path: &Path,
+    resolved_path_str: &str,
+    orientation: i32,
+) -> Result<image::DynamicImage, AppError> {
+    use std::fs::File;
+    use std::io::BufReader;
+
+    ensure_image_source_exists(resolved_path, resolved_path_str)?;
+
+    let ext = resolved_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+
+    // アーカイブ仮想パス、フォーマットプラグイン対象、通常画像の順でデコード
+    let dyn_img = if let Some((archive_path, inner_path)) =
+        crate::plugins::split_archive_virtual_path(resolved_path_str)
+    {
+        let entry_bytes = state
+            .format_plugins
+            .extract_archive_entry(Path::new(archive_path), inner_path)
+            .map_err(|e| AppError::internal(format!("アーカイブ内画像の抽出に失敗: {}", e)))?;
+        image::load_from_memory(&entry_bytes)
+            .map_err(|e| AppError::internal(format!("アーカイブ内画像のデコードに失敗: {}", e)))?
+    } else if let Some(plugin) = state.format_plugins.get_by_extension(ext) {
+        let (preview_bytes, _) = plugin
+            .extract_original_preview(resolved_path)
+            .map_err(|e| AppError::internal(format!("プラグインプレビュー抽出失敗: {}", e)))?;
+        image::load_from_memory(&preview_bytes)
+            .map_err(|e| AppError::internal(format!("プレビュー画像のデコードに失敗: {}", e)))?
+    } else {
+        let file = File::open(resolved_path)
+            .map_err(|e| AppError::io(format!("画像ファイルを開けません: {}", e)))?;
+        let mut reader = image::ImageReader::new(BufReader::new(file))
+            .with_guessed_format()
+            .map_err(|e| AppError::io(format!("画像フォーマットの判定に失敗: {}", e)))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(20_000);
+        limits.max_image_height = Some(20_000);
+        limits.max_alloc = Some(512 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+            .decode()
+            .map_err(|e| AppError::internal(format!("画像のデコードに失敗: {}", e)))?
+    };
+
+    let orientation_u32 = u32::try_from(orientation).unwrap_or(1);
+    Ok(crate::pipeline::thumbnail::apply_orientation(
+        dyn_img,
+        orientation_u32,
+    ))
+}
+
+/// 共有・クリップボード用の一時ファイル保存先ディレクトリ（`imv_share_cache`）を解決・作成する
+///
+/// 変更理由: Android の FileProvider（file_paths.xml の `<cache-path>`）で参照可能な
+/// 書き込み可能キャッシュ領域にクリップボード・類似検索用の一時画像を確実に書き出すため。
+///
+/// @param app Tauri AppHandle（取得可能な場合）
+/// @param state_cache_dir フォールバック用の AppState キャッシュディレクトリ（オプション）
+/// @return 作成済みの `imv_share_cache` ディレクトリパス
+#[cfg(target_os = "android")]
+pub(crate) fn resolve_share_cache_dir(
+    app: Option<&AppHandle>,
+    state_cache_dir: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    use tauri::Manager;
+    let base_dir = app
+        .and_then(|a| a.path().app_cache_dir().ok())
+        .or_else(|| state_cache_dir.map(|p| p.to_path_buf()))
+        .or_else(|| {
+            app.and_then(|a| a.try_state::<Arc<AppState>>().map(|s| s.cache_dir.clone()))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let share_dir = base_dir.join("imv_share_cache");
+    std::fs::create_dir_all(&share_dir)
+        .map_err(|e| AppError::io(format!("共有キャッシュディレクトリの作成に失敗: {}", e)))?;
+    Ok(share_dir)
+}
+
+/// デコード済みの DynamicImage を RGBA8 に変換してデスクトップ環境システムクリップボードへ書き込む共通ヘルパー
+///
+/// 変更理由: 画像ファイルコピーと合成PNGコピーで arboard クリップボード書き込み処理の重複を排除（DRY）するため。
+///
+/// @param dyn_img クリップボードへ書き込む DynamicImage
+/// @return 成功時は書き込んだ画像サイズ `(width, height)`、失敗時は AppError
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn write_dynamic_image_to_desktop_clipboard(
+    dyn_img: image::DynamicImage,
+) -> Result<(u32, u32), AppError> {
+    use std::borrow::Cow;
+
+    let rgba = dyn_img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw_bytes = rgba.into_raw();
+
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+        AppError::internal(format!("システムクリップボードの初期化に失敗: {}", e))
+    })?;
+
+    let img_data = arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: Cow::Owned(raw_bytes),
+    };
+
+    clipboard.set_image(img_data).map_err(|e| {
+        AppError::internal(format!("クリップボードへの画像書き込みに失敗: {}", e))
+    })?;
+
+    Ok((width, height))
+}
+
+/// 画像本体をOSのシステムクリップボードへコピーする内部コア処理（クロップ・反転＋AppHandle 指定版）
+///
+/// 変更理由: ムードボード上の非破壊クリッピング・左右/上下反転状態を維持したまま、
+/// ディスクへ一時保存することなく（デスクトップはオンザフライで RGBA 書き込み、Android は単一キャッシュ上書き）
+/// システムクリップボードへコピー可能にするため。
+///
+/// @param app Tauri AppHandle（デスクトップ環境では未使用、Android では推奨）
+/// @param state アプリケーション共有状態
+/// @param image_id 対象画像ID（オプション）
+/// @param file_path 対象画像ファイルパス（オプション）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を行うかどうか
+/// @param flip_v 上下反転を行うかどうか
+/// @return 成功時は Ok(())、失敗時は AppError
+pub fn copy_image_to_clipboard_with_transform(
+    #[allow(unused_variables)] app: Option<&AppHandle>,
     state: &Arc<AppState>,
     image_id: Option<i64>,
     file_path: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: bool,
+    flip_v: bool,
 ) -> Result<(), AppError> {
     let (resolved_path, orientation) = if let Some(id) = image_id {
         let conn = state.db.reader()?;
         let src = crate::db::repo::get_thumb_source(&conn, id)?
             .ok_or_else(|| AppError::not_found("指定された画像が見つかりません"))?;
-        (PathBuf::from(src.file_path), src.orientation)
+        (PathBuf::from(src.file_path), src.orientation as i32)
     } else if let Some(p) = file_path {
         let trimmed = p.trim();
         if trimmed.is_empty() {
@@ -3231,154 +3397,199 @@ pub fn copy_image_to_clipboard_core(
     };
 
     let resolved_path_str = resolved_path.to_string_lossy().to_string();
-    if let Some((archive_path, _)) = crate::plugins::split_archive_virtual_path(&resolved_path_str) {
-        if !Path::new(archive_path).exists() {
-            return Err(AppError::not_found(format!(
-                "親アーカイブファイルが存在しません: {}",
-                archive_path
-            )));
-        }
-    } else if !resolved_path.exists() {
-        return Err(AppError::not_found(format!(
-            "画像ファイルが存在しません: {}",
-            resolved_path.display()
-        )));
-    }
+    ensure_image_source_exists(&resolved_path, &resolved_path_str)?;
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        use std::borrow::Cow;
-        use std::fs::File;
-        use std::io::BufReader;
-
-        let ext = resolved_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-
-        // 1. アーカイブ仮想パスの場合はメモリ上に直接抽出し、プラグイン形式または標準画像としてデコード
-        let dyn_img = if let Some((archive_path, inner_path)) =
-            crate::plugins::split_archive_virtual_path(&resolved_path_str)
-        {
-            let entry_bytes = state
-                .format_plugins
-                .extract_archive_entry(Path::new(archive_path), inner_path)
-                .map_err(|e| AppError::internal(format!("アーカイブ内画像の抽出に失敗: {}", e)))?;
-            image::load_from_memory(&entry_bytes)
-                .map_err(|e| AppError::internal(format!("アーカイブ内画像のデコードに失敗: {}", e)))?
-        } else if let Some(plugin) = state.format_plugins.get_by_extension(ext) {
-            let (preview_bytes, _) = plugin
-                .extract_original_preview(&resolved_path)
-                .map_err(|e| AppError::internal(format!("プラグインプレビュー抽出失敗: {}", e)))?;
-            image::load_from_memory(&preview_bytes)
-                .map_err(|e| AppError::internal(format!("プレビュー画像のデコードに失敗: {}", e)))?
-        } else {
-            let file = File::open(&resolved_path)
-                .map_err(|e| AppError::io(format!("画像ファイルを開けません: {}", e)))?;
-            let mut reader = image::ImageReader::new(BufReader::new(file))
-                .with_guessed_format()
-                .map_err(|e| AppError::io(format!("画像フォーマットの判定に失敗: {}", e)))?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(20_000);
-            limits.max_image_height = Some(20_000);
-            limits.max_alloc = Some(512 * 1024 * 1024);
-            reader.limits(limits);
-            reader
-                .decode()
-                .map_err(|e| AppError::internal(format!("画像のデコードに失敗: {}", e)))?
-        };
-
-        let oriented = crate::pipeline::thumbnail::apply_orientation(dyn_img, orientation);
-        let rgba = oriented.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        let raw_bytes = rgba.into_raw();
-
-        let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-            AppError::internal(format!("システムクリップボードの初期化に失敗: {}", e))
-        })?;
-
-        let img_data = arboard::ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: Cow::Owned(raw_bytes),
-        };
-
-        clipboard.set_image(img_data).map_err(|e| {
-            AppError::internal(format!("クリップボードへの画像書き込みに失敗: {}", e))
-        })?;
+        let oriented = load_oriented_dynamic_image(
+            state,
+            &resolved_path,
+            &resolved_path_str,
+            orientation,
+        )?;
+        let transformed = crate::similar_search::apply_image_crop_and_flip(
+            oriented,
+            crop.as_ref(),
+            flip_h,
+            flip_v,
+        );
+        let (width, height) = write_dynamic_image_to_desktop_clipboard(transformed)?;
 
         info!(
-            "Copied image to clipboard: path={:?} ({}x{})",
-            resolved_path, width, height
+            "Copied image to clipboard: path={:?} ({}x{}, cropped={}, flip_h={}, flip_v={})",
+            resolved_path,
+            width,
+            height,
+            crop.as_ref()
+                .map_or(false, crate::similar_search::is_effective_crop),
+            flip_h,
+            flip_v
         );
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     {
-        let _ = orientation;
+        let fallback_app = if app.is_none() {
+            state.app_handle.read().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
+        let app_handle = app.or(fallback_app.as_ref()).ok_or_else(|| {
+            AppError::internal("Android クリップボードコピー用の AppHandle を取得できません")
+        })?;
+
+        let is_archive = crate::plugins::split_archive_virtual_path(&resolved_path_str).is_some();
+        let ext = resolved_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let is_plugin_format = state.format_plugins.get_by_extension(ext).is_some();
+        let needs_transform =
+            crop.as_ref()
+                .map_or(false, crate::similar_search::is_effective_crop)
+                || flip_h
+                || flip_v;
+
+        // アーカイブ内画像・プラグイン独自形式・回転補正・クロップ/反転が必要な画像は変換後PNGへ単一キャッシュ上書きして共有
+        if is_archive || is_plugin_format || orientation != 1 || needs_transform {
+            let oriented = load_oriented_dynamic_image(
+                state,
+                &resolved_path,
+                &resolved_path_str,
+                orientation,
+            )?;
+            let transformed = crate::similar_search::apply_image_crop_and_flip(
+                oriented,
+                crop.as_ref(),
+                flip_h,
+                flip_v,
+            );
+            let share_dir = resolve_share_cache_dir(Some(app_handle), Some(&state.cache_dir))?;
+            let temp_png = share_dir.join("clipboard_image.png");
+            transformed
+                .save_with_format(&temp_png, image::ImageFormat::Png)
+                .map_err(|e| AppError::io(format!("一時PNG画像の保存に失敗: {}", e)))?;
+            let temp_png_str = temp_png.to_string_lossy().to_string();
+            crate::android_native::copy_image(app_handle, &temp_png_str)?;
+        } else {
+            crate::android_native::copy_image(app_handle, &resolved_path_str)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (orientation, crop, flip_h, flip_v);
         Err(AppError::invalid_argument(
             "モバイル環境ではシステムクリップボードへの直接画像コピーはサポートされていません",
         ))
     }
 }
 
-/// 指定した画像本体（RGBAピクセルデータ）をOSのシステムクリップボードへコピーするコマンド
+/// 画像本体をOSのシステムクリップボードへコピーする内部コア処理（AppHandle 指定版）
 ///
-/// 変更理由: 仕様書§2.3の `id` 引数および既存の `imageId`/`filePath` 引数の両方に対応し後方互換性を維持するため。
+/// 変更理由: 既存の `copy_image_to_clipboard_core` および既存呼び出し元のシグネチャ互換性を維持しつつ、
+/// 変換指定版の `copy_image_to_clipboard_with_transform` へ委譲してロジックを単一化するため。
 ///
+/// @param app Tauri AppHandle（デスクトップ環境では未使用、Android では推奨）
+/// @param state アプリケーション共有状態
+/// @param image_id 対象画像ID（オプション）
+/// @param file_path 対象画像ファイルパス（オプション）
+/// @return 成功時は Ok(())、失敗時は AppError
+pub fn copy_image_to_clipboard_with_app(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    image_id: Option<i64>,
+    file_path: Option<String>,
+) -> Result<(), AppError> {
+    copy_image_to_clipboard_with_transform(app, state, image_id, file_path, None, false, false)
+}
+
+/// 画像本体をOSのシステムクリップボードへコピーする内部コア処理
+///
+/// 変更理由: タイムライン・ビューア・ムードボードのすべてにおいて、右クリックメニューおよび
+/// Ctrl+C ショートカットから原寸画像（.clip等のプラグイン形式はプレビューPNG）を
+/// 外部アプリ（CLIP STUDIO PAINT, Photoshop, Webブラウザ等）へ直接貼り付け可能にするため。
+///
+/// @param state アプリケーション共有状態
+/// @param image_id 対象画像ID（オプション）
+/// @param file_path 対象画像ファイルパス（オプション）
+/// @return 成功時は Ok(())、失敗時は AppError
+pub fn copy_image_to_clipboard_core(
+    state: &Arc<AppState>,
+    image_id: Option<i64>,
+    file_path: Option<String>,
+) -> Result<(), AppError> {
+    copy_image_to_clipboard_with_transform(None, state, image_id, file_path, None, false, false)
+}
+
+/// 指定した画像本体（RGBAピクセルデータ、AndroidではFileProvider URI）をOSのシステムクリップボードへコピーするコマンド
+///
+/// 変更理由: 仕様書§2.3の `id` 引数および既存の `imageId`/`filePath` 引数の両方に対応し後方互換性を維持しつつ、
+/// ムードボードの非破壊クロップ矩形・左右/上下反転指定を受け取って反映できるようにするため。
+///
+/// @param app Tauri AppHandle
 /// @param state アプリケーション共有状態
 /// @param id 対象画像ID（オプション）
 /// @param image_id 対象画像ID（オプション、後方互換用）
 /// @param file_path 対象画像ファイルパス（オプション）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を行うかどうか（オプション、未指定時は false）
+/// @param flip_v 上下反転を行うかどうか（オプション、未指定時は false）
+/// @return 成功時は Ok(())、失敗時は AppError
 #[command]
 pub async fn copy_image_to_clipboard(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: Option<i64>,
     image_id: Option<i64>,
     file_path: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
 ) -> Result<(), AppError> {
     let target_id = id.or(image_id);
+    let do_flip_h = flip_h.unwrap_or(false);
+    let do_flip_v = flip_v.unwrap_or(false);
     let state_clone = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        copy_image_to_clipboard_core(&state_clone, target_id, file_path)
+        copy_image_to_clipboard_with_transform(
+            Some(&app),
+            &state_clone,
+            target_id,
+            file_path,
+            crop,
+            do_flip_h,
+            do_flip_v,
+        )
     })
     .await
     .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))?
 }
 
-/// PNGバイト列をデコードしてOSのシステムクリップボードへコピーする内部コア処理
+/// PNGバイト列をOSのシステムクリップボードへコピーする内部コア処理（AppHandle 指定版）
 ///
-/// 変更理由: ムードボードの1枚画像統合レンダリング結果（PNGバイト列）をOSクリップボードへ直接書き込み、
-/// ペイントソフトやSNSへそのまま貼り付けられるようにするため。
-pub fn copy_png_bytes_to_clipboard_core(png_bytes: &[u8]) -> Result<(), AppError> {
+/// 変更理由: 既存 `copy_png_bytes_to_clipboard_core` のシグネチャ互換性を保ちつつ、
+/// Android 環境ではキャッシュディレクトリ (`imv_share_cache/clipboard_board.png`) へ書き出して
+/// FileProvider URI 経由でクリップボードへセットできるようにするため。
+///
+/// @param app Tauri AppHandle（デスクトップ環境では未使用、Android では必須）
+/// @param png_bytes PNG画像のバイト列
+/// @return 成功時は Ok(())、失敗時は AppError
+pub fn copy_png_bytes_to_clipboard_with_app(
+    #[allow(unused_variables)] app: Option<&AppHandle>,
+    png_bytes: &[u8],
+) -> Result<(), AppError> {
     if png_bytes.is_empty() {
         return Err(AppError::invalid_argument("PNGデータが空です"));
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        use std::borrow::Cow;
-
         let dyn_img = image::load_from_memory(png_bytes)
             .map_err(|e| AppError::internal(format!("PNG画像のデコードに失敗: {}", e)))?;
-        let rgba = dyn_img.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        let raw_bytes = rgba.into_raw();
-
-        let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-            AppError::internal(format!("システムクリップボードの初期化に失敗: {}", e))
-        })?;
-
-        let img_data = arboard::ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: Cow::Owned(raw_bytes),
-        };
-
-        clipboard.set_image(img_data).map_err(|e| {
-            AppError::internal(format!("クリップボードへの画像書き込みに失敗: {}", e))
-        })?;
+        let (width, height) = write_dynamic_image_to_desktop_clipboard(dyn_img)?;
 
         info!(
             "Copied synthesized PNG bytes to clipboard ({}x{})",
@@ -3387,7 +3598,21 @@ pub fn copy_png_bytes_to_clipboard_core(png_bytes: &[u8]) -> Result<(), AppError
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    {
+        let app_handle = app.ok_or_else(|| {
+            AppError::internal("Android クリップボードコピー用の AppHandle を取得できません")
+        })?;
+        let share_dir = resolve_share_cache_dir(Some(app_handle), None)?;
+        let temp_png = share_dir.join("clipboard_board.png");
+        std::fs::write(&temp_png, png_bytes)
+            .map_err(|e| AppError::io(format!("一時PNGファイルの保存に失敗: {}", e)))?;
+        let temp_png_str = temp_png.to_string_lossy().to_string();
+        crate::android_native::copy_image(app_handle, &temp_png_str)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
     {
         Err(AppError::invalid_argument(
             "モバイル環境ではシステムクリップボードへの直接画像コピーはサポートされていません",
@@ -3395,14 +3620,78 @@ pub fn copy_png_bytes_to_clipboard_core(png_bytes: &[u8]) -> Result<(), AppError
     }
 }
 
+/// PNGバイト列をデコードしてOSのシステムクリップボードへコピーする内部コア処理
+///
+/// 変更理由: ムードボードの1枚画像統合レンダリング結果（PNGバイト列）をOSクリップボードへ直接書き込み、
+/// ペイントソフトやSNSへそのまま貼り付けられるようにするため。
+///
+/// @param png_bytes PNG画像のバイト列
+/// @return 成功時は Ok(())、失敗時は AppError
+pub fn copy_png_bytes_to_clipboard_core(png_bytes: &[u8]) -> Result<(), AppError> {
+    copy_png_bytes_to_clipboard_with_app(None, png_bytes)
+}
+
 /// フロントエンドで合成したPNGバイト列をOSのシステムクリップボードへコピーするコマンド
 ///
+/// @param app Tauri AppHandle
 /// @param png_bytes PNG画像のバイト配列
+/// @return 成功時は Ok(())、失敗時は AppError
 #[command]
-pub async fn copy_png_bytes_to_clipboard(png_bytes: Vec<u8>) -> Result<(), AppError> {
-    tauri::async_runtime::spawn_blocking(move || copy_png_bytes_to_clipboard_core(&png_bytes))
-        .await
-        .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))?
+pub async fn copy_png_bytes_to_clipboard(
+    app: AppHandle,
+    png_bytes: Vec<u8>,
+) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_png_bytes_to_clipboard_with_app(Some(&app), &png_bytes)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))?
+}
+
+/// 類似画像検索用に画像を処理し、一時HTML自動POSTフォーム・直接アップロード・Android共有等で検索を実行するコマンド
+///
+/// 変更理由: 一時HTML自動POSTフォーム送信（Google Lens / Bing / SauceNAO）、強化版直接POST（Yandex等）、
+/// および Android ネイティブ共有の統合実装を `crate::similar_search` へ委譲し、
+/// エンジン表示名とロケールに加えてムードボード上の非破壊クロップ・左右/上下反転を受け取って
+/// オンザフライ変換後に検索を実行できるようにするため。
+///
+/// @param app Tauri AppHandle
+/// @param state アプリケーション共有状態
+/// @param id 対象画像ID
+/// @param engine_id 検索エンジン識別子（"google_lens", "yandex", "bing", "saucenao" 等）
+/// @param paste_url フォールバックやエンジン判定に使用する検索URL（オプション）
+/// @param engine_name 検索エンジン表示名（一時HTML UI表示用、オプション）
+/// @param locale アプリケーション現在の言語コード（例: "ja", "en", "zh"、オプション）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を行うかどうか（オプション、未指定時は false）
+/// @param flip_v 上下反転を行うかどうか（オプション、未指定時は false）
+/// @return 実行方式・結果URL・診断情報を含む SimilarSearchUploadResult
+#[command]
+pub async fn upload_image_for_similar_search(
+    #[allow(unused_variables)] app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+    engine_id: String,
+    paste_url: Option<String>,
+    engine_name: Option<String>,
+    locale: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+) -> Result<SimilarSearchUploadResult, AppError> {
+    crate::similar_search::execute_similar_search_upload(
+        app,
+        Arc::clone(&state),
+        id,
+        engine_id,
+        paste_url,
+        engine_name,
+        locale,
+        crop,
+        flip_h.unwrap_or(false),
+        flip_v.unwrap_or(false),
+    )
+    .await
 }
 
 /// ファイル名として安全な文字列にサニタイズするヘルパー
@@ -4196,6 +4485,61 @@ mod tests {
         assert!(crate::db::repo::get_watched_folders(&conn).unwrap().is_empty());
 
         state.thumb_pipeline.shutdown();
+    }
+
+    #[test]
+    fn test_load_oriented_dynamic_image_applies_orientation_and_checks_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("catalog.db");
+        let data_dir = temp.path().join("data");
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = crate::db::Database::open(&db_path).expect("DB初期化失敗");
+        let thumb_store = Arc::new(
+            crate::db::ThumbnailStore::open_in_memory().expect("サムネストア初期化失敗"),
+        );
+        let pipeline = crate::pipeline::ThumbnailPipeline::new(
+            db.clone(),
+            Arc::clone(&thumb_store),
+            cache_dir.clone(),
+        );
+        let plugins = Arc::new(crate::plugins::FormatPluginRegistry::new(&[], &data_dir));
+        let state = AppState::new(
+            db,
+            thumb_store,
+            data_dir,
+            cache_dir,
+            pipeline,
+            plugins,
+        );
+
+        let img_path = temp.path().join("sample_40x20.png");
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(40, 20));
+        img.save(&img_path).expect("テストPNG保存失敗");
+        let img_path_str = img_path.to_string_lossy().to_string();
+
+        // Orientation=6 (90度回転) により 40x20 -> 20x40 になること
+        let oriented = load_oriented_dynamic_image(&state, &img_path, &img_path_str, 6)
+            .expect("Orientation適用デコード失敗");
+        assert_eq!(oriented.width(), 20);
+        assert_eq!(oriented.height(), 40);
+
+        // 存在しないファイルは NotFound エラーになること
+        let missing = temp.path().join("missing.png");
+        let missing_str = missing.to_string_lossy().to_string();
+        let err = load_oriented_dynamic_image(&state, &missing, &missing_str, 1)
+            .expect_err("存在しないファイルが成功してしまった");
+        assert_eq!(err.code, crate::error::AppErrorCode::NotFound);
+
+        state.thumb_pipeline.shutdown();
+    }
+
+    #[test]
+    fn test_copy_png_bytes_to_clipboard_core_rejects_empty() {
+        let err = copy_png_bytes_to_clipboard_core(&[]).expect_err("空PNGが成功してしまった");
+        assert_eq!(err.code, crate::error::AppErrorCode::InvalidArgument);
     }
 }
 

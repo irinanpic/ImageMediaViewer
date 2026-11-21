@@ -946,7 +946,7 @@ fn handle_http_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
                         json_response(&serde_json::json!({
                             "alive": true,
                             "status": "ok",
-                            "version": "0.1.0"
+                            "version": env!("CARGO_PKG_VERSION")
                         }), 200)
                     },
 

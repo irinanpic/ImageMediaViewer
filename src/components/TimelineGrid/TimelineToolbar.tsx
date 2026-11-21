@@ -70,6 +70,7 @@ export const TimelineToolbar: React.FC = () => {
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [searchInput, setSearchInput] = useState(filterState.query ?? "");
   const filterPopoverRef = useRef<HTMLDivElement>(null);
+  const filterBackdropTouchRef = useRef(false);
 
   // 外部（フィルタ一括解除など）で filterState.query が変更された場合に入力欄へ同期
   useEffect(() => {
@@ -87,7 +88,7 @@ export const TimelineToolbar: React.FC = () => {
     return () => clearTimeout(timer);
   }, [searchInput, filterState.query, updateFilterState]);
 
-  // フィルタポップオーバー外クリックで閉じる
+  // フィルタポップオーバー外クリックまたはEscapeキーで閉じる
   useEffect(() => {
     if (!isFilterOpen) return;
     const handlePointerDown = (e: MouseEvent | TouchEvent) => {
@@ -98,11 +99,18 @@ export const TimelineToolbar: React.FC = () => {
         setIsFilterOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsFilterOpen(false);
+      }
+    };
     window.addEventListener("mousedown", handlePointerDown);
     window.addEventListener("touchstart", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("mousedown", handlePointerDown);
       window.removeEventListener("touchstart", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
     };
   }, [isFilterOpen]);
 
@@ -330,8 +338,66 @@ export const TimelineToolbar: React.FC = () => {
           </button>
 
           {isFilterOpen && (
-            <div className="absolute left-0 top-full mt-1.5 w-80 max-w-[90vw] bg-surface/95 backdrop-blur-md border border-border rounded-xl shadow-2xl p-3.5 z-50 space-y-3.5 animate-in fade-in zoom-in-95 duration-100">
-              {/* 1. 拡張子フィルタ */}
+            <>
+              {isCompact && (
+                <div
+                  className="fixed inset-0 z-[45] bg-black/50 backdrop-blur-[1px] animate-in fade-in duration-100"
+                  onPointerDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onTouchStart={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    filterBackdropTouchRef.current = true;
+                    e.stopPropagation();
+                  }}
+                  onTouchEnd={(e) => {
+                    if (e.target !== e.currentTarget || !filterBackdropTouchRef.current) return;
+                    filterBackdropTouchRef.current = false;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsFilterOpen(false);
+                  }}
+                  onTouchCancel={() => {
+                    filterBackdropTouchRef.current = false;
+                  }}
+                  onClick={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsFilterOpen(false);
+                  }}
+                />
+              )}
+              <div
+                style={isCompact ? { top: "calc(3.5rem + var(--sat))" } : undefined}
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                className={`${
+                  isCompact
+                    ? "fixed inset-x-3 max-h-[75dvh] overflow-y-auto overscroll-contain"
+                    : "absolute left-0 top-full mt-1.5 w-80 max-w-[90vw]"
+                } bg-surface/95 backdrop-blur-md border border-border rounded-xl shadow-2xl p-3.5 z-50 space-y-3.5 animate-in fade-in zoom-in-95 duration-100`}
+              >
+                {isCompact && (
+                  <div className="flex items-center justify-between pb-2 border-b border-border/50">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-textPrimary">
+                      <Filter className="w-3.5 h-3.5 text-accent" />
+                      {t("timeline.filterBtn")}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsFilterOpen(false)}
+                      aria-label={t("common.close")}
+                      className="p-1 rounded hover:bg-surfaceLight text-textSecondary hover:text-textPrimary transition"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                {/* 1. 拡張子フィルタ */}
               <div className="space-y-1.5">
                 <div className="text-[11px] font-semibold text-textSecondary">
                   {t("timeline.filterSectionFormats")}
@@ -453,7 +519,8 @@ export const TimelineToolbar: React.FC = () => {
                   </div>
                 )}
               </div>
-            </div>
+              </div>
+            </>
           )}
         </div>
 

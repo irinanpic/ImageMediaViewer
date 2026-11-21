@@ -442,6 +442,8 @@ export const ja: TranslationSchema = {
     migrationCompleted: "マイグレーション v{version} の適用完了 (user_version = {version})",
   },
   contextMenu: {
+    selectImage: "この画像を選択",
+    deselectImage: "選択を解除",
     bookmarkImage: "この画像にしおりを挟む",
     bookmarkAddedToast: "「{title}」をしおりに保存しました",
     timelineHeader: "タイムライン操作",

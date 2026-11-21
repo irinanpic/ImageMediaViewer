@@ -456,7 +456,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-surface border border-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden text-textPrimary"
+        className="bg-surface border border-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[85dvh] flex flex-col overflow-hidden text-textPrimary"
       >
         {/* ヘッダー */}
         <div className="px-6 pt-4 pb-3 border-b border-border/60 flex items-center justify-between">
@@ -486,14 +486,14 @@ export const ContextMenuSettingsModal: React.FC = () => {
         </div>
 
         {/* タブバー */}
-        <div className="px-6 flex items-center gap-2 border-b border-border/60 bg-surfaceLight/20">
+        <div className="px-6 flex items-center gap-2 border-b border-border/60 bg-surfaceLight/20 overflow-x-auto whitespace-nowrap shrink-0">
           <button
             onClick={() => {
               setActiveTab("plugins");
               setErrorMsg(null);
               setSuccessMsg(null);
             }}
-            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 shrink-0 ${
               activeTab === "plugins"
                 ? "border-accent text-accent"
                 : "border-transparent text-textSecondary hover:text-textPrimary"
@@ -511,7 +511,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
               setErrorMsg(null);
               setSuccessMsg(null);
             }}
-            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 shrink-0 ${
               activeTab === "search"
                 ? "border-accent text-accent"
                 : "border-transparent text-textSecondary hover:text-textPrimary"
@@ -529,7 +529,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
               setErrorMsg(null);
               setSuccessMsg(null);
             }}
-            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 shrink-0 ${
               activeTab === "custom"
                 ? "border-accent text-accent"
                 : "border-transparent text-textSecondary hover:text-textPrimary"
@@ -797,9 +797,9 @@ export const ContextMenuSettingsModal: React.FC = () => {
               </select>
               <p className="text-[11px] text-textSecondary leading-relaxed">
                 {L(
-                  "Web由来画像（sourceUrlあり）はURL指定で直接検索し、ローカル画像はクリップボードへ自動コピーしたうえで検索ページを開きます（ブラウザ上で Ctrl+V で貼り付け検索）。",
-                  "Web-dropped images with a source URL open via URL template directly; local images are automatically copied to your clipboard so you can press Ctrl+V on the opened search page.",
-                  "来自网页且带有来源 URL 的图片将直接通过 URL 模板搜索；本地图片会自动复制到剪贴板并打开搜索页（在浏览器中按 Ctrl+V 粘贴搜索）。"
+                  "公開されている直リンク画像URLはURL指定で直接検索し、ローカル画像やWeb記事ページ由来の画像は Google Lens / Bing / SauceNAO / Yandex でブラウザ自動送信または直接通信により自動検索します。未対応エンジンや送信失敗時は、クリップボードへ画像をコピーした状態で検索ページを開くため、ブラウザ上で Ctrl+V を押して貼り付け検索できます。",
+                  "Direct public image URLs are searched via URL template; local images and web page images are automatically searched on Google Lens, Bing, SauceNAO, or Yandex via browser auto-submit or direct upload. If an engine is unsupported or automatic search fails, the image is copied to your clipboard so you can press Ctrl+V in your browser to search.",
+                  "公开的图片直链 URL 将直接通过 URL 模板搜索；本地图片及来自网页文章的图片会通过浏览器自动提交或直接上传在 Google Lens / Bing / SauceNAO / Yandex 自动搜索。遇到不支持的引擎或自动搜索失败时，系统会先将图片复制到剪贴板并打开搜索页，随后可在浏览器中按 Ctrl+V 粘贴搜索。"
                 )}
               </p>
             </div>
