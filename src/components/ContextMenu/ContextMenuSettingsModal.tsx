@@ -16,6 +16,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "../../store";
 import { selectLocalizedText, useTranslation } from "../../locales";
 import { backendApi } from "../../lib/ipc";
+import { isMobileEnvironment, isTauriEnvironment } from "../../lib/thumbUrl";
 import {
   DEFAULT_IMAGE_SEARCH_ENGINES,
   type CustomContextMenuItem,
@@ -55,8 +56,8 @@ export const ContextMenuSettingsModal: React.FC = () => {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [hasAllFilesAccess, setHasAllFilesAccess] = useState<boolean>(true);
 
-  const isMobileEnv =
-    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const isMobileEnv = isMobileEnvironment();
+  const isTauriEnv = isTauriEnvironment();
 
   const fetchPlugins = useCallback(async () => {
     setIsLoadingPlugins(true);
@@ -88,14 +89,14 @@ export const ContextMenuSettingsModal: React.FC = () => {
       setErrorMsg(null);
       setSuccessMsg(null);
       fetchPlugins();
-      if (isMobileEnv) {
+      if (isMobileEnv && isTauriEnv) {
         backendApi
           .checkAllFilesAccess()
           .then((granted) => setHasAllFilesAccess(granted))
           .catch(() => {});
       }
     }
-  }, [isOpen, appSettings, fetchPlugins, isMobileEnv]);
+  }, [isOpen, appSettings, fetchPlugins, isMobileEnv, isTauriEnv]);
 
   // Escapeキー押下でモーダルを閉じる
   useEffect(() => {
@@ -113,6 +114,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
   if (!isOpen) return null;
 
   const handleRequestAllFilesAccess = async () => {
+    if (!isTauriEnv || !isMobileEnv) return;
     try {
       const granted = await backendApi.requestAllFilesAccess();
       setHasAllFilesAccess(granted);
@@ -124,21 +126,14 @@ export const ContextMenuSettingsModal: React.FC = () => {
   /**
    * タイムライン一覧でのアーカイブスタックカード表示のON/OFF切り替え
    *
+   * 変更理由: `setShowArchiveStacksInTimeline` が内部で設定反映と `saveAppSettings` 永続化を一括実行するため、
+   * 呼び出し元での重複 `updateAppSettings`（二重保存およびプラグイン一覧再読込）を排除する。
+   *
    * @param nextEnabled 有効化フラグ
+   * @return なし
    */
-  const handleToggleArchiveStacks = async (nextEnabled: boolean) => {
+  const handleToggleArchiveStacks = (nextEnabled: boolean) => {
     setShowArchiveStacksInTimeline(nextEnabled);
-    if (appSettings) {
-      try {
-        const updated = {
-          ...appSettings,
-          show_archive_stacks_in_timeline: nextEnabled,
-        };
-        await updateAppSettings(updated);
-      } catch (err) {
-        console.warn("アーカイブスタック設定の保存に失敗:", err);
-      }
-    }
   };
 
   /**
@@ -197,6 +192,16 @@ export const ContextMenuSettingsModal: React.FC = () => {
 
   // ZIPファイルまたは plugin.json からプラグインをインポート
   const handleImportPluginFile = async () => {
+    if (!isTauriEnv) {
+      setErrorMsg(
+        L(
+          "プラグインの導入はデスクトップ/モバイルアプリ環境でのみ利用可能です。",
+          "Plugin installation is only available in the native app environment.",
+          "插件导入仅在原生应用环境中可用。"
+        )
+      );
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -241,6 +246,16 @@ export const ContextMenuSettingsModal: React.FC = () => {
 
   // フォルダからプラグインをインポート
   const handleImportPluginFolder = async () => {
+    if (!isTauriEnv || isMobileEnv) {
+      setErrorMsg(
+        L(
+          "フォルダからのプラグイン導入はデスクトップ環境でのみ利用可能です。",
+          "Importing a plugin folder is only available on desktop.",
+          "从文件夹导入插件仅支持桌面端。"
+        )
+      );
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -275,6 +290,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
 
   // プラグインフォルダをエクスプローラーで開く
   const handleOpenPluginsFolder = async () => {
+    if (!isTauriEnv || isMobileEnv) return;
     try {
       await backendApi.openPluginsFolder();
     } catch (err) {
@@ -559,7 +575,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
         {activeTab === "plugins" && (
           <div className="p-6 overflow-y-auto flex-1 space-y-4">
             {/* Android 環境での独自形式 (.clip 等) スキャン権限案内 */}
-            {isMobileEnv && (
+            {isMobileEnv && isTauriEnv && (
               <div className="p-3 rounded-lg bg-surfaceLight/50 border border-border/80 flex flex-col gap-2">
                 <p className="text-[11px] text-textSecondary leading-relaxed">
                   {L(
@@ -634,34 +650,38 @@ export const ContextMenuSettingsModal: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={handleImportPluginFile}
-                  disabled={isLoadingPlugins}
+                  disabled={!isTauriEnv || isLoadingPlugins}
                   className="px-3 py-1.5 bg-accent hover:bg-accent/90 text-white text-xs font-medium rounded-lg transition flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   <FileArchive className="w-3.5 h-3.5" />
                   {L("ZIPから追加...", "Import from ZIP...", "从 ZIP 导入...")}
                 </button>
-                <button
-                  onClick={handleImportPluginFolder}
-                  disabled={isLoadingPlugins}
-                  className="px-3 py-1.5 bg-surface hover:bg-surfaceLight border border-border text-textPrimary text-xs font-medium rounded-lg transition flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-accent" />
-                  {L("フォルダから追加...", "Import from Folder...", "从文件夹导入...")}
-                </button>
+                {isTauriEnv && !isMobileEnv && (
+                  <button
+                    onClick={handleImportPluginFolder}
+                    disabled={isLoadingPlugins}
+                    className="px-3 py-1.5 bg-surface hover:bg-surfaceLight border border-border text-textPrimary text-xs font-medium rounded-lg transition flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-accent" />
+                    {L("フォルダから追加...", "Import from Folder...", "从文件夹导入...")}
+                  </button>
+                )}
               </div>
               <div className="flex items-center gap-1.5">
-                <button
-                  onClick={handleOpenPluginsFolder}
-                  title={L(
-                    "ユーザーのプラグイン配置フォルダを開く",
-                    "Open user plugins directory in file manager",
-                    "在文件管理器中打开用户插件目录"
-                  )}
-                  className="px-2.5 py-1.5 bg-surface hover:bg-surfaceLight border border-border/80 text-textSecondary hover:text-textPrimary text-xs rounded-lg transition flex items-center gap-1"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  {L("プラグインフォルダを開く", "Open Folder", "打开插件文件夹")}
-                </button>
+                {isTauriEnv && !isMobileEnv && (
+                  <button
+                    onClick={handleOpenPluginsFolder}
+                    title={L(
+                      "ユーザーのプラグイン配置フォルダを開く",
+                      "Open user plugins directory in file manager",
+                      "在文件管理器中打开用户插件目录"
+                    )}
+                    className="px-2.5 py-1.5 bg-surface hover:bg-surfaceLight border border-border/80 text-textSecondary hover:text-textPrimary text-xs rounded-lg transition flex items-center gap-1"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    {L("プラグインフォルダを開く", "Open Folder", "打开插件文件夹")}
+                  </button>
+                )}
                 <button
                   onClick={handleReloadPlugins}
                   disabled={isLoadingPlugins}

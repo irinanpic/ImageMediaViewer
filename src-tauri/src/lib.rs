@@ -17,7 +17,6 @@ pub mod android_native;
 pub mod tray;
 pub mod webview_drop;
 
-use std::sync::atomic::AtomicBool;
 #[allow(unused_imports)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -81,7 +80,7 @@ pub fn run() {
 
     std::fs::create_dir_all(&app_data_dir).ok();
     std::fs::create_dir_all(&app_cache_dir).ok();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     crate::similar_search::cleanup_expired_search_forms(&app_cache_dir);
 
     // 旧データディレクトリ（com.imagemediaviewer.app）からの自動移行
@@ -119,7 +118,6 @@ pub fn run() {
 
     // アプリケーション設定（常駐フラグ等）の読み込み
     let app_settings = crate::settings::load_settings(&app_data_dir);
-    let stay_in_tray = Arc::new(AtomicBool::new(app_settings.stay_in_tray));
 
     info!(
         "ImageMediaViewer initialization started (Logs: {:?}, Resident: {})",
@@ -151,6 +149,8 @@ pub fn run() {
     let app_state = Arc::new(AppState::new(db, thumb_store, app_data_dir.clone(), app_cache_dir, thumb_pipeline, format_plugins));
     app_state.thumb_pipeline.set_app_state(Arc::downgrade(&app_state));
     app_state.init_thumb_progress();
+    // 変更理由: AppState 内の stay_in_tray をトレイ・設定保存コマンド・閉じるイベントで単一ソースとして共有する
+    let stay_in_tray = Arc::clone(&app_state.stay_in_tray);
 
     // アイドルウォッチャーをバックグラウンド起動
     crate::scanner::start_idle_watcher(app_state.clone());
@@ -160,6 +160,7 @@ pub fn run() {
     let state_for_tray = Arc::clone(&app_state);
     let stay_for_tray = Arc::clone(&stay_in_tray);
     let stay_for_window = Arc::clone(&stay_in_tray);
+    let state_for_window = Arc::clone(&app_state);
     let app_data_dir_clone = app_data_dir.clone();
 
     #[allow(unused_mut)]
@@ -185,6 +186,30 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.on_window_event(move |window, event| {
+        let save_geometry = |is_maximized: bool, width: u32, height: u32, x: Option<i32>, y: Option<i32>| {
+            // 変更理由: 最大化時のサイズ・位置で元の非最大化ジオメトリを上書きしてしまうと
+            // 次回最大化解除時にウィンドウが画面全体サイズから戻らなくなるのを防ぐ。
+            let next_state = if is_maximized {
+                let prev = commands::get_window_state_sync().unwrap_or_default();
+                crate::models::WindowState {
+                    width: prev.width,
+                    height: prev.height,
+                    x: prev.x,
+                    y: prev.y,
+                    is_maximized: true,
+                }
+            } else {
+                crate::models::WindowState {
+                    width,
+                    height,
+                    x,
+                    y,
+                    is_maximized: false,
+                }
+            };
+            let _ = commands::save_window_state_sync(&next_state);
+        };
+
         match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 // 変更理由: アプリ終了時に画面サイズ・位置・最大化状態を同期保存し、次回起動時に正確に復元できるようにする
@@ -194,14 +219,7 @@ pub fn run() {
                     window.outer_position(),
                 ) {
                     if size.width > 200 && size.height > 200 {
-                        let state = crate::models::WindowState {
-                            width: size.width,
-                            height: size.height,
-                            x: Some(pos.x),
-                            y: Some(pos.y),
-                            is_maximized,
-                        };
-                        let _ = commands::save_window_state_sync(&state);
+                        save_geometry(is_maximized, size.width, size.height, Some(pos.x), Some(pos.y));
                     }
                 }
 
@@ -211,26 +229,20 @@ pub fn run() {
                     let _ = window.hide();
                     info!("Hidden main window and transitioned to system tray");
                 } else {
-                    // 常駐 OFF: アプリケーション全体を終了する
+                    // 常駐 OFF: パイプラインを停止しアプリケーション全体を終了する
                     info!("Resident setting is OFF; Terminating application on window close");
+                    state_for_window.thumb_pipeline.shutdown();
                     window.app_handle().exit(0);
                 }
             }
             tauri::WindowEvent::Resized(size) => {
-                // ウィンドウリサイズ時にも最新サイズを記録
+                // ウィンドウリサイズ時にも最新サイズを記録（最大化中は非最大化サイズを保持）
                 if size.width > 200 && size.height > 200 {
                     if let (Ok(is_maximized), Ok(pos)) = (
                         window.is_maximized(),
                         window.outer_position(),
                     ) {
-                        let state = crate::models::WindowState {
-                            width: size.width,
-                            height: size.height,
-                            x: Some(pos.x),
-                            y: Some(pos.y),
-                            is_maximized,
-                        };
-                        let _ = commands::save_window_state_sync(&state);
+                        save_geometry(is_maximized, size.width, size.height, Some(pos.x), Some(pos.y));
                     }
                 }
             }
@@ -239,7 +251,7 @@ pub fn run() {
     });
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let _ = stay_for_window; // モバイル環境での未使用警告抑制
+    let _ = (&stay_for_window, &state_for_window); // モバイル環境での未使用警告抑制
 
     let builder = builder
         .setup(move |app| {
@@ -347,6 +359,12 @@ pub fn run() {
             commands::create_board_note,
             commands::update_board_note,
             commands::delete_board_note,
+            commands::get_board_groups,
+            commands::create_board_group,
+            commands::update_board_group,
+            commands::delete_board_group,
+            commands::set_board_items_group,
+            commands::batch_update_board_layout,
             commands::get_bookmarks,
             commands::create_bookmark,
             commands::delete_bookmark,
@@ -385,7 +403,15 @@ pub fn run() {
             commands::update_images_tags,
         ]);
 
-    builder
-        .run(tauri::generate_context!())
-        .expect("Tauri アプリケーション実行中にエラーが発生しました");
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("Tauri アプリケーション初期化中にエラーが発生しました");
+
+    app.run(move |app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(st) = app_handle.try_state::<Arc<AppState>>() {
+                st.thumb_pipeline.shutdown();
+            }
+        }
+    });
 }

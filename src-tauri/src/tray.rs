@@ -59,6 +59,16 @@ pub fn update_tray_locale(app: &AppHandle, locale: &str) {
     }
 }
 
+/// タスクトレイメニューの「常駐する」チェック状態をアプリ設定と同期更新する
+///
+/// @param app Tauri アプリケーションハンドル
+/// @param stay_in_tray 常駐フラグ
+pub fn update_tray_stay_in_tray(app: &AppHandle, stay_in_tray: bool) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let _ = handles.stay_in_tray.set_checked(stay_in_tray);
+    }
+}
+
 /// タスクトレイ（システムトレイ）アイコンおよびメニューを初期化
 ///
 /// 変更理由: メインウィンドウ終了時の常駐切替（「常駐する」メニュー）および
@@ -157,11 +167,19 @@ pub fn setup_system_tray(
                     info!("Rescan requested from tray menu");
                     if let Ok(conn) = state_clone.db.reader() {
                         if let Ok(folders) = crate::db::repo::get_watched_folders(&conn) {
-                            // 変更理由: 1つのワーカースレッドで全フォルダを順次走査し、DBロック競合とCPU過熱を防ぐ
+                            // 変更理由: 1つのワーカースレッドで全フォルダを順次走査し、
+                            // AppHandle を渡して完了時の `catalog-changed` 通知も確実に発行する。
                             let s = Arc::clone(&state_clone);
+                            let app_for_scan = app_handle.clone();
                             std::thread::spawn(move || {
                                 for folder in folders {
-                                    let _ = crate::scanner::scan_folder_core(None, Arc::clone(&s), folder.id, folder.path, false);
+                                    let _ = crate::scanner::scan_folder_core(
+                                        Some(&app_for_scan),
+                                        Arc::clone(&s),
+                                        folder.id,
+                                        folder.path,
+                                        false,
+                                    );
                                 }
                             });
                         }
@@ -178,6 +196,7 @@ pub fn setup_system_tray(
                 }
                 "quit" => {
                     info!("Exit requested from tray menu. Terminating application.");
+                    state_clone.thumb_pipeline.shutdown();
                     app_handle.exit(0);
                 }
                 _ => {}

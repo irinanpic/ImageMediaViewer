@@ -165,7 +165,7 @@ fn default_output_format() -> String {
 /// プラグインが提供するコンテキストメニューアクション定義
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct PluginActionDefinition {
     /// アクション一意識別子 (例: "action.open_clip_studio")
     pub id: String,
@@ -198,7 +198,7 @@ pub struct PluginActionDefinition {
 /// ON/OFF切り替えや配置パスの確認を直感的に行えるようにするため。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct InstalledPluginInfo {
     /// プラグイン一意識別子
     pub id: String,
@@ -223,7 +223,7 @@ pub struct InstalledPluginInfo {
 /// プラグインアクションのプロセス起動定義
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct PluginActionCommand {
     /// Windows向け実行パス候補（先頭から存在確認して実行）
     #[serde(default)]

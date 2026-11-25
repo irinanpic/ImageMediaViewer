@@ -95,6 +95,55 @@ const MAX_LOOKUP_CACHE_ITEMS: usize = if cfg!(target_os = "android") {
     20_000
 };
 
+/// 2世代バケット方式の軽量メタデータキャッシュ
+///
+/// 変更理由: 単一 HashMap が満杯になるたびに `clear()` すると、直後のスクロール時に
+/// 画面内の全画像が一斉に SQLite へフォールバックするキャッシュストームが発生するため、
+/// `current` / `prev` の2世代バケットをスワップして直近ホットセットを維持しつつ上限を制限する。
+struct TwoGenLookupCache {
+    current: HashMap<i64, ThumbSource>,
+    prev: HashMap<i64, ThumbSource>,
+    cap_per_bucket: usize,
+}
+
+impl TwoGenLookupCache {
+    /// 指定した合計上限を2分割して世代バケットを構築する
+    fn new(total_cap: usize) -> Self {
+        let cap_per_bucket = (total_cap / 2).max(1);
+        Self {
+            current: HashMap::with_capacity(cap_per_bucket),
+            prev: HashMap::new(),
+            cap_per_bucket,
+        }
+    }
+
+    /// 両世代バケットからメタデータを検索する（読み取りロックのみで完結）
+    fn get(&self, id: &i64) -> Option<&ThumbSource> {
+        self.current.get(id).or_else(|| self.prev.get(id))
+    }
+
+    /// 現行バケットへ登録する（上限到達時は prev を破棄し current を prev へ世代交代）
+    fn insert(&mut self, id: i64, src: ThumbSource) {
+        if self.current.contains_key(&id) {
+            self.current.insert(id, src);
+            return;
+        }
+        self.prev.remove(&id);
+        if self.current.len() >= self.cap_per_bucket {
+            let mut old_prev = std::mem::take(&mut self.prev);
+            old_prev.clear();
+            self.prev = std::mem::replace(&mut self.current, old_prev);
+        }
+        self.current.insert(id, src);
+    }
+
+    /// 両世代バケットを明示的にクリアする
+    fn clear(&mut self) {
+        self.current.clear();
+        self.prev.clear();
+    }
+}
+
 /// アプリケーション全体で共有されるグローバル状態
 ///
 /// 変更理由: DB接続、キャッシュパス、サムネイル生成パイプラインに加え、
@@ -115,6 +164,8 @@ pub struct AppState {
     pub catalog_version: AtomicI64,
     /// 走査キャンセル用フラグ
     pub is_scan_cancelled: Arc<AtomicBool>,
+    /// ウィンドウ閉鎖時にバックグラウンドトレイへ常駐するかの設定（設定保存・トレイ・閉じるイベントで共有）
+    pub stay_in_tray: Arc<AtomicBool>,
     /// サムネイル進捗カウンタ（総数、完了数、失敗数）
     pub thumb_total: AtomicU64,
     pub thumb_done: AtomicU64,
@@ -125,8 +176,8 @@ pub struct AppState {
     last_thumb_progress_emit: Mutex<Option<Instant>>,
     /// タイムラインサマリのインメモリキャッシュ ((folder_id, sort, filter_key, version) -> TimelineSummary)
     timeline_summary_cache: RwLock<HashMap<(Option<i64>, TimelineSort, String, i64), TimelineSummary>>,
-    /// 画像ID -> ThumbSource のインメモリハッシュキャッシュ（SQLiteクエリのバイパス用）
-    thumb_lookup_cache: RwLock<HashMap<i64, ThumbSource>>,
+    /// 画像ID -> ThumbSource の2世代バケットキャッシュ（SQLiteクエリのバイパス用）
+    thumb_lookup_cache: RwLock<TwoGenLookupCache>,
     /// サムネイル WebP バイナリの LRU メモリキャッシュ（ディスクI/Oのバイパス用）
     thumb_binary_cache: Mutex<ThumbBinaryLruCache>,
     /// 画像フォーマット拡張プラグインレジストリ
@@ -146,6 +197,7 @@ impl AppState {
             let conn = db.writer();
             crate::db::repo::get_catalog_version(&conn).unwrap_or(1)
         };
+        let stay_in_tray_val = crate::settings::load_settings(&data_dir).stay_in_tray;
 
         // デスクトップ環境: 2048枚（約60〜80MB）/ モバイル環境: 512枚（約15〜20MB）
         let max_binary_cache_items = if cfg!(target_os = "android") {
@@ -162,13 +214,14 @@ impl AppState {
             thumb_pipeline,
             catalog_version: AtomicI64::new(version),
             is_scan_cancelled: Arc::new(AtomicBool::new(false)),
+            stay_in_tray: Arc::new(AtomicBool::new(stay_in_tray_val)),
             thumb_total: AtomicU64::new(0),
             thumb_done: AtomicU64::new(0),
             thumb_failed: AtomicU64::new(0),
             app_handle: RwLock::new(None),
             last_thumb_progress_emit: Mutex::new(None),
             timeline_summary_cache: RwLock::new(HashMap::new()),
-            thumb_lookup_cache: RwLock::new(HashMap::new()),
+            thumb_lookup_cache: RwLock::new(TwoGenLookupCache::new(MAX_LOOKUP_CACHE_ITEMS)),
             thumb_binary_cache: Mutex::new(ThumbBinaryLruCache::new(max_binary_cache_items)),
             format_plugins,
         }
@@ -305,13 +358,36 @@ impl AppState {
         }
     }
 
+    /// インメモリ検索キャッシュのみから `ThumbSource` を取得する（DBアクセスなし・高速パス）
+    ///
+    /// 変更理由: `handle_thumb_protocol` でメモリキャッシュヒット時に `spawn_blocking` の
+    /// スレッドホップを行わず同期パスで即座に WebP レスポンスを返却するため。
+    ///
+    /// @param id 画像ID
+    /// @return キャッシュ上に存在すれば `Some(ThumbSource)`
+    pub fn try_get_thumb_source_memory(&self, id: i64) -> Option<ThumbSource> {
+        self.thumb_lookup_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&id).cloned())
+    }
+
+    /// ビューポート通知等のタイミングで複数画像の `ThumbSource` を一括キャッシュ登録する
+    ///
+    /// @param sources 事前取得したメタデータ群
+    pub fn warm_thumb_lookup_cache(&self, sources: impl IntoIterator<Item = ThumbSource>) {
+        if let Ok(mut cache) = self.thumb_lookup_cache.write() {
+            for src in sources {
+                cache.insert(src.id, src);
+            }
+        }
+    }
+
     /// 画像IDからサムネイル生成情報（ThumbSource）を取得する
     pub fn get_thumb_source_cached(&self, id: i64) -> Option<ThumbSource> {
         // 1. まず読み取りロックでメモリキャッシュを検索
-        if let Ok(cache) = self.thumb_lookup_cache.read() {
-            if let Some(src) = cache.get(&id) {
-                return Some(src.clone());
-            }
+        if let Some(src) = self.try_get_thumb_source_memory(id) {
+            return Some(src);
         }
 
         // 2. キャッシュミス時は SQLite から取得
@@ -320,11 +396,8 @@ impl AppState {
             Err(_) => None,
         }?;
 
-        // 3. 書き込みロックでキャッシュに追加（上限超過時はクリアしてメモリ無制限膨張を防止）
+        // 3. 書き込みロックで 2世代バケットキャッシュに追加
         if let Ok(mut cache) = self.thumb_lookup_cache.write() {
-            if cache.len() >= MAX_LOOKUP_CACHE_ITEMS {
-                cache.clear();
-            }
             cache.insert(id, src.clone());
         }
 
@@ -334,9 +407,6 @@ impl AppState {
     /// 実アクセス時にファイル更新が検知された際、インメモリメタデータキャッシュを最新情報で上書きする
     pub fn update_cached_thumb_source(&self, src: ThumbSource) {
         if let Ok(mut cache) = self.thumb_lookup_cache.write() {
-            if cache.len() >= MAX_LOOKUP_CACHE_ITEMS && !cache.contains_key(&src.id) {
-                cache.clear();
-            }
             cache.insert(src.id, src);
         }
     }
@@ -390,5 +460,36 @@ mod tests {
         // remove の検証
         cache.remove("h3");
         assert!(cache.get("h3").is_none());
+    }
+
+    #[test]
+    fn test_two_gen_lookup_cache_preserves_hot_bucket() {
+        let make_src = |id: i64| ThumbSource {
+            id,
+            file_path: format!("p/{}.png", id),
+            file_size: 10,
+            file_mtime: 1,
+            quick_hash: format!("h{}", id),
+            orientation: 1,
+            width: Some(10),
+            height: Some(10),
+            thumb_status: 1,
+        };
+        let mut cache = TwoGenLookupCache::new(4); // cap_per_bucket = 2
+        cache.insert(1, make_src(1));
+        cache.insert(2, make_src(2));
+        // current=[1,2], prev=[] -> 3を挿入すると current=[3], prev=[1,2]
+        cache.insert(3, make_src(3));
+        assert!(cache.get(&1).is_some(), "世代交代後も直前世代の1が即座に維持されること");
+        assert!(cache.get(&2).is_some());
+        assert!(cache.get(&3).is_some());
+
+        // さらに 4, 5 を挿入すると prev=[3,4], current=[5] となり古い 1, 2 のみ押し出されること
+        cache.insert(4, make_src(4));
+        cache.insert(5, make_src(5));
+        assert!(cache.get(&3).is_some());
+        assert!(cache.get(&4).is_some());
+        assert!(cache.get(&5).is_some());
+        assert!(cache.get(&1).is_none());
     }
 }

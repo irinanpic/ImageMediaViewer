@@ -7,4 +7,8 @@ export type BoardItem = { id: number, boardId: number, imageId: number, x: numbe
 /**
  * Web等から取得した元の画像URL（Webドロップ由来の場合）
  */
-sourceUrl: string | null, };
+sourceUrl: string | null, 
+/**
+ * 所属グループID（グループ未所属時は null / undefined）
+ */
+groupId?: number | null, };

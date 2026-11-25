@@ -195,4 +195,30 @@ describe("SharedPageCacheManager (共有LRUキャッシュマネージャー)", 
     // Map の内部キー順（LRU順：2 -> 0）が崩れていないこと
     expect(manager.getCachedPageIndices()).toEqual([2, 0]);
   });
+
+  it("peek が LRU 順序を変更せず、retainPagesAndDropOthers が非表示ページのみ破棄すること", () => {
+    const manager = new SharedPageCacheManager();
+    manager.syncScope(1, "folder");
+
+    manager.set(0, [{ id: 1, takenAt: 100, width: 100, height: 100, rev: 1 }]);
+    manager.set(1, [{ id: 2, takenAt: 100, width: 100, height: 100, rev: 1 }]);
+    manager.set(2, [{ id: 3, takenAt: 100, width: 100, height: 100, rev: 1 }]);
+
+    // peek(0) を呼んでもキー順 [0, 1, 2] は変わらない
+    expect(manager.peek(0)?.[0].id).toBe(1);
+    expect(manager.getCachedPageIndices()).toEqual([0, 1, 2]);
+
+    // ページ1のみ可視として残し、0と2を破棄する
+    const retained = manager.retainPagesAndDropOthers(new Set([1]));
+    expect(retained).toEqual([1]);
+    expect(manager.has(0)).toBe(false);
+    expect(manager.has(1)).toBe(true);
+    expect(manager.has(2)).toBe(false);
+
+    // スコープ変更時にスコープトークンが更新されること
+    const tokenBefore = manager.getScopeToken();
+    manager.syncScope(2, "folder");
+    expect(manager.isScopeActive(tokenBefore)).toBe(false);
+    expect(manager.getScopeToken()).toBe(tokenBefore + 1);
+  });
 });

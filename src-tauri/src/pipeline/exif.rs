@@ -137,12 +137,7 @@ pub fn extract_metadata_from_file(path: &Path, file: &mut File, mtime_secs: i64)
         (ts, 0)
     } else {
         // mtime をローカル壁時計時刻としてUTCに揃える
-        let local_dt: DateTime<Local> = DateTime::from_timestamp(mtime_secs, 0)
-            .map(|utc| utc.with_timezone(&Local))
-            .unwrap_or_else(Local::now);
-        let naive = local_dt.naive_local();
-        let normalized_epoch = Utc.from_utc_datetime(&naive).timestamp();
-        (normalized_epoch, 1)
+        (normalize_mtime_to_local_wall_clock(mtime_secs), 1)
     };
 
     ExtractedMetadata {
@@ -155,6 +150,21 @@ pub fn extract_metadata_from_file(path: &Path, file: &mut File, mtime_secs: i64)
     }
 }
 
+/// ファイルの更新日時（UTC UNIX秒）をローカルタイムゾーンの壁時計時刻とみなしたUNIX秒へ変換する
+///
+/// 変更理由: Exif撮影日時（ローカル壁時計時刻をUTC扱いしたエポック秒）とファイル更新日時フォールバックの
+/// タイムライン時系列基準を統一するため、本体および各プラグインから共通利用する。
+///
+/// @param mtime_secs ファイル更新日時のUTC UNIX秒
+/// @return ローカル壁時計時刻をUTCとみなしたUNIXエポック秒
+pub fn normalize_mtime_to_local_wall_clock(mtime_secs: i64) -> i64 {
+    let local_dt: DateTime<Local> = DateTime::from_timestamp(mtime_secs, 0)
+        .map(|utc| utc.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+    let naive = local_dt.naive_local();
+    Utc.from_utc_datetime(&naive).timestamp()
+}
+
 /// ファイルのメタデータを抽出する
 ///
 /// @param path 画像ファイルパス
@@ -164,13 +174,8 @@ pub fn extract_metadata(path: &Path, mtime_secs: i64) -> ExtractedMetadata {
     if let Ok(mut file) = File::open(path) {
         extract_metadata_from_file(path, &mut file, mtime_secs)
     } else {
-        let local_dt: DateTime<Local> = DateTime::from_timestamp(mtime_secs, 0)
-            .map(|utc| utc.with_timezone(&Local))
-            .unwrap_or_else(Local::now);
-        let naive = local_dt.naive_local();
-        let normalized_epoch = Utc.from_utc_datetime(&naive).timestamp();
         ExtractedMetadata {
-            taken_at: normalized_epoch,
+            taken_at: normalize_mtime_to_local_wall_clock(mtime_secs),
             taken_at_source: 1,
             width: None,
             height: None,

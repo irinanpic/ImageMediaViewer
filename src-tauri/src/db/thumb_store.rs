@@ -3,8 +3,18 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OpenFlags, Result};
 use tracing::info;
 
+use super::{ReaderPermit, ReaderSemaphore};
+
 /// サムネイル専用DBの読み取り接続プールの最大保持数
 const THUMB_READER_POOL_MAX: usize = 16;
+
+/// Android とデスクトップ環境で最適な `mmap_size` 設定を分離する
+///
+/// 変更理由: Android 端末では 256MB の仮想メモリ空間 mmap がメモリ逼迫を招きやすいため 64MB に抑制する。
+#[cfg(target_os = "android")]
+const THUMB_MMAP_PRAGMA: &str = "PRAGMA mmap_size = 67108864;";
+#[cfg(not(target_os = "android"))]
+const THUMB_MMAP_PRAGMA: &str = "PRAGMA mmap_size = 268435456;";
 
 /// サムネイル専用 SQLite データベース（thumbnails.db）管理ストア
 ///
@@ -16,12 +26,14 @@ pub struct ThumbnailStore {
     db_path: PathBuf,
     writer: Arc<Mutex<Connection>>,
     reader_pool: Arc<Mutex<Vec<Connection>>>,
+    reader_sem: Arc<ReaderSemaphore>,
 }
 
 /// プールから貸し出された読み取り接続。Drop時に自動でプールへ返却される。
 pub struct PooledThumbReader {
     conn: Option<Connection>,
     pool: Arc<Mutex<Vec<Connection>>>,
+    _permit: ReaderPermit,
 }
 
 impl std::ops::Deref for PooledThumbReader {
@@ -54,21 +66,26 @@ impl ThumbnailStore {
     /// @return 成功時 Ok(())
     fn configure_connection(conn: &Connection, is_writer: bool) -> Result<()> {
         if is_writer {
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
+            // 変更理由: page_size=8192 と auto_vacuum=INCREMENTAL は WAL 化やテーブル作成より前に設定する必要がある
+            let pragmas = format!(
+                "PRAGMA page_size = 8192;
+                 PRAGMA auto_vacuum = INCREMENTAL;
+                 PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA page_size = 8192;
                  PRAGMA cache_size = -32768;
-                 PRAGMA mmap_size = 268435456;
-                 PRAGMA auto_vacuum = INCREMENTAL;",
-            )?;
+                 {}",
+                THUMB_MMAP_PRAGMA
+            );
+            conn.execute_batch(&pragmas)?;
         } else {
-            conn.execute_batch(
+            let pragmas = format!(
                 "PRAGMA busy_timeout = 5000;
                  PRAGMA cache_size = -16384;
-                 PRAGMA mmap_size = 268435456;",
-            )?;
+                 {}",
+                THUMB_MMAP_PRAGMA
+            );
+            conn.execute_batch(&pragmas)?;
         }
         Ok(())
     }
@@ -105,6 +122,7 @@ impl ThumbnailStore {
             db_path,
             writer: Arc::new(Mutex::new(write_conn)),
             reader_pool: Arc::new(Mutex::new(Vec::new())),
+            reader_sem: Arc::new(ReaderSemaphore::new(THUMB_READER_POOL_MAX)),
         })
     }
 
@@ -142,6 +160,7 @@ impl ThumbnailStore {
             db_path: PathBuf::from(uri),
             writer: Arc::new(Mutex::new(write_conn)),
             reader_pool: Arc::new(Mutex::new(Vec::new())),
+            reader_sem: Arc::new(ReaderSemaphore::new(THUMB_READER_POOL_MAX)),
         })
     }
 
@@ -149,6 +168,7 @@ impl ThumbnailStore {
     ///
     /// @return 読み取り専用接続（Drop時にプールへ自動返却）
     pub fn reader(&self) -> Result<PooledThumbReader> {
+        let permit = self.reader_sem.acquire();
         let pooled = self.reader_pool.lock().ok().and_then(|mut p| p.pop());
         let conn = match pooled {
             Some(c) => c,
@@ -157,6 +177,7 @@ impl ThumbnailStore {
         Ok(PooledThumbReader {
             conn: Some(conn),
             pool: Arc::clone(&self.reader_pool),
+            _permit: permit,
         })
     }
 
@@ -383,5 +404,31 @@ mod tests {
         let deleted = store.delete_batch(&["hash2".to_string(), "hash3".to_string()]).unwrap();
         assert_eq!(deleted, 2);
         assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_real_file_thumb_store_pragma_order_and_semaphore() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThumbnailStore::open(dir.path()).expect("実ファイル ThumbStore オープン失敗");
+
+        {
+            let writer = store.writer.lock().unwrap();
+            let page_size: i64 = writer.pragma_query_value(None, "page_size", |r| r.get(0)).unwrap();
+            assert_eq!(page_size, 8192, "page_size=8192 が WAL 化前に反映されていること");
+
+            let auto_vacuum: i64 = writer.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).unwrap();
+            assert_eq!(auto_vacuum, 2, "auto_vacuum=INCREMENTAL(2) が反映されていること");
+
+            let journal_mode: String = writer.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        }
+
+        let mut readers = Vec::new();
+        for _ in 0..THUMB_READER_POOL_MAX {
+            readers.push(store.reader().expect("サムネ reader 最大16本取得成功"));
+        }
+        readers.clear();
+        let r = store.reader().expect("解放後の再取得成功");
+        drop(r);
     }
 }

@@ -18,6 +18,7 @@ export const BookmarkPopover: React.FC = () => {
   const [customTitle, setCustomTitle] = useState("");
   const popoverRef = useRef<HTMLDivElement>(null);
   const backdropTouchStartedRef = useRef(false);
+  const wasOpenRef = useRef(false);
 
   const bookmarks = useAppStore((state) => state.bookmarks);
   const addBookmark = useAppStore((state) => state.addBookmark);
@@ -29,6 +30,9 @@ export const BookmarkPopover: React.FC = () => {
   const timelineSort = useAppStore((state) => state.timelineSort);
   const fetchBookmarks = useAppStore((state) => state.fetchBookmarks);
 
+  const currentVisibleInfoRef = useRef(currentVisibleInfo);
+  currentVisibleInfoRef.current = currentVisibleInfo;
+
   // 現在選択中のフォルダ名を取得
   const currentFolder = selectedFolderId ? folders.find((f) => f.id === selectedFolderId) : null;
   const currentFolderName = currentFolder
@@ -36,25 +40,26 @@ export const BookmarkPopover: React.FC = () => {
     : t("bookmark.all");
 
   // 現在位置に基づくデフォルトタイトルの自動生成
-  const generateDefaultTitle = () => {
-    if (!currentVisibleInfo) return t("bookmark.defaultTitleFallback");
-    const day = currentVisibleInfo.dayLabel || t("timeline.timelinePosition");
-    if (typeof currentVisibleInfo.imageIndex === "number") {
+  const generateDefaultTitle = (info = currentVisibleInfoRef.current) => {
+    if (!info) return t("bookmark.defaultTitleFallback");
+    const day = info.dayLabel || t("timeline.timelinePosition");
+    if (typeof info.imageIndex === "number") {
       return t("bookmark.defaultTitleWithIndex", {
         day,
-        index: (currentVisibleInfo.imageIndex + 1).toLocaleString(),
+        index: (info.imageIndex + 1).toLocaleString(),
       });
     }
     return t("bookmark.defaultTitleDay", { day });
   };
 
-  // ポップオーバーを開いた際にデフォルトタイトルを入力欄にセット & 最新しおり一覧を同期
+  // ポップオーバーを開いた瞬間のみデフォルトタイトルを入力欄にセット & 最新しおり一覧を同期（入力中の上書き防止）
   useEffect(() => {
-    if (isOpen) {
-      setCustomTitle(generateDefaultTitle());
+    if (isOpen && !wasOpenRef.current) {
+      setCustomTitle(generateDefaultTitle(currentVisibleInfoRef.current));
       fetchBookmarks();
     }
-  }, [isOpen, currentVisibleInfo, fetchBookmarks]);
+    wasOpenRef.current = isOpen;
+  }, [isOpen, fetchBookmarks]);
 
   // 外側クリック・タッチタップでポップオーバーを閉じる
   useEffect(() => {

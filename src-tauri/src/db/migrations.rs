@@ -358,5 +358,83 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<()> {
         info!("Completed migration v11 (user_version = 11)");
     }
 
+    if current_version < 12 {
+        info!("Applying migration v12...");
+        let tx = conn.transaction()?;
+
+        // 1. ムードボードグループ管理テーブルおよび board_items.group_id 外部キー追加
+        // 変更理由: ムードボード上で複数アイテムを論理グループとして一括移動・色分け・ロック・Z順制御するため
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS board_groups (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+                name       TEXT NOT NULL DEFAULT '',
+                color      TEXT NOT NULL DEFAULT 'slate',
+                z_index    INTEGER NOT NULL DEFAULT 0,
+                is_locked  INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_board_groups_board_id ON board_groups(board_id);
+
+            ALTER TABLE board_items ADD COLUMN group_id INTEGER REFERENCES board_groups(id) ON DELETE SET NULL;
+            CREATE INDEX IF NOT EXISTS idx_board_items_group_id ON board_items(group_id);
+
+            ALTER TABLE images ADD COLUMN is_archive_entry INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE images ADD COLUMN taken_day INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE images ADD COLUMN natural_sort_key TEXT NOT NULL DEFAULT '';",
+        )?;
+
+        // 2. 既存 images レコードへ is_archive_entry / taken_day / natural_sort_key をバックフィル
+        // 変更理由: GLOB '*!/*'・SQL関数・文字コード表非依存の部分インデックスを既存データでも即座に有効化するため
+        {
+            let mut select_stmt = tx.prepare("SELECT id, file_path, taken_at FROM images;")?;
+            let rows: Vec<(i64, String, i64)> = select_stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            drop(select_stmt);
+
+            let mut update_stmt = tx.prepare(
+                "UPDATE images SET is_archive_entry = ?1, taken_day = ?2, natural_sort_key = ?3 WHERE id = ?4;",
+            )?;
+            for (id, file_path, taken_at) in rows {
+                let is_archive_entry: i64 = if file_path.contains("!/") { 1 } else { 0 };
+                let taken_day: i64 = taken_at.div_euclid(86400);
+                let natural_key = crate::plugins::compute_natural_sort_key(&file_path);
+                update_stmt.execute(rusqlite::params![is_archive_entry, taken_day, natural_key, id])?;
+            }
+        }
+
+        // 3. タイムライン高速化用部分インデックスおよび自然順ソート用インデックスを作成
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_images_active_taken_at
+                ON images (taken_at DESC, id DESC)
+                WHERE folder_id > 0 AND is_archive_entry = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_images_active_folder_taken_at
+                ON images (folder_id ASC, taken_at DESC, id DESC)
+                WHERE folder_id > 0 AND is_archive_entry = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_images_active_taken_day
+                ON images (taken_day DESC)
+                WHERE folder_id > 0 AND is_archive_entry = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_images_active_natural_sort_key
+                ON images (natural_sort_key ASC, id ASC)
+                WHERE folder_id > 0 AND is_archive_entry = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_images_active_file_path
+                ON images (file_path ASC)
+                WHERE folder_id > 0 AND is_archive_entry = 0;
+
+            CREATE INDEX IF NOT EXISTS idx_images_folder_natural_sort_key
+                ON images (folder_id ASC, natural_sort_key ASC, id ASC);",
+        )?;
+
+        tx.pragma_update(None, "user_version", 12)?;
+        tx.commit()?;
+        info!("Completed migration v12 (user_version = 12)");
+    }
+
     Ok(())
 }

@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Board, BoardItem, BoardNote } from "../../types/board";
+import type { Board, BoardGroup, BoardItem, BoardNote } from "../../types/board";
+import {
+  GROUP_COLOR_PALETTE,
+  GROUP_HEADER_HEIGHT,
+  GROUP_PADDING_BOTTOM,
+  GROUP_PADDING_TOP,
+  GROUP_PADDING_X,
+} from "../moodboardGroup";
 import {
   calculateMoodboardExportLayout,
   renderMoodboardToPngBytes,
@@ -338,5 +345,156 @@ describe("moodboardExporter", () => {
     // dx = -80 - 0.5*400 = -280, dy = -50 - 0.25*200 = -100, dw = 400, dh = 200
     const drawCall = calls.find((c) => c.op === "drawImage");
     expect(drawCall?.args.slice(5)).toEqual([-280, -100, 400, 200]);
+  });
+
+  it("calculateMoodboardExportLayout がグループ枠のパディングとヘッダー高さを含めて AABB を算出すること", () => {
+    const group: BoardGroup = {
+      id: 7,
+      boardId: 1,
+      name: "ポーズ資料",
+      color: "sage",
+      zIndex: 0,
+      isLocked: false,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const item = createDummyItem({
+      id: 1,
+      x: 100,
+      y: 100,
+      width: 200,
+      height: 100,
+      groupId: 7,
+    });
+
+    const layout = calculateMoodboardExportLayout({
+      items: [item],
+      notes: [],
+      groups: [group],
+      padding: 0,
+    });
+
+    expect(layout.minX).toBeCloseTo(100 - GROUP_PADDING_X);
+    expect(layout.minY).toBeCloseTo(100 - GROUP_HEADER_HEIGHT - GROUP_PADDING_TOP);
+    expect(layout.maxX).toBeCloseTo(300 + GROUP_PADDING_X);
+    expect(layout.maxY).toBeCloseTo(200 + GROUP_PADDING_BOTTOM);
+  });
+
+  it("renderMoodboardToPngBytes がグループ枠・低彩度カラー・タイトルを所属メンバー背面に描画すること", async () => {
+    const calls: Array<{ op: string; args: unknown[] }> = [];
+    const fillStyles: string[] = [];
+    let currentFillStyle = "";
+
+    const mockCtx = {
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: "low",
+      set fillStyle(val: string) {
+        currentFillStyle = val;
+        fillStyles.push(val);
+      },
+      get fillStyle() {
+        return currentFillStyle;
+      },
+      strokeStyle: "",
+      lineWidth: 1,
+      textBaseline: "alphabetic",
+      font: "",
+      globalAlpha: 1,
+      save: () => calls.push({ op: "save", args: [] }),
+      restore: () => calls.push({ op: "restore", args: [] }),
+      fillRect: (...args: unknown[]) => calls.push({ op: "fillRect", args }),
+      scale: (...args: unknown[]) => calls.push({ op: "scale", args }),
+      translate: (...args: unknown[]) => calls.push({ op: "translate", args }),
+      rotate: (...args: unknown[]) => calls.push({ op: "rotate", args }),
+      beginPath: () => calls.push({ op: "beginPath", args: [] }),
+      moveTo: (...args: unknown[]) => calls.push({ op: "moveTo", args }),
+      lineTo: (...args: unknown[]) => calls.push({ op: "lineTo", args }),
+      quadraticCurveTo: (...args: unknown[]) => calls.push({ op: "quadraticCurveTo", args }),
+      closePath: () => calls.push({ op: "closePath", args: [] }),
+      fill: () => calls.push({ op: "fill", args: [] }),
+      stroke: () => calls.push({ op: "stroke", args: [] }),
+      fillText: (...args: unknown[]) => calls.push({ op: "fillText", args }),
+      rect: (...args: unknown[]) => calls.push({ op: "rect", args }),
+      clip: () => calls.push({ op: "clip", args: [] }),
+      drawImage: (...args: unknown[]) => calls.push({ op: "drawImage", args }),
+    } as unknown as CanvasRenderingContext2D;
+
+    const mockCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => mockCtx,
+      toBlob: (cb: (b: Blob | null) => void) => {
+        cb(new Blob([new Uint8Array([1, 2, 3, 4])]));
+      },
+    };
+
+    vi.stubGlobal("document", { createElement: () => mockCanvas });
+
+    class MockImage {
+      crossOrigin = "";
+      naturalWidth = 200;
+      naturalHeight = 100;
+      width = 200;
+      height = 100;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", MockImage);
+
+    const board: Board = {
+      id: 1,
+      name: "Test",
+      backgroundColor: "#111111",
+      panX: 0,
+      panY: 0,
+      zoom: 1,
+      itemCount: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const group: BoardGroup = {
+      id: 9,
+      boardId: 1,
+      name: "背景資料",
+      color: "steelBlue",
+      zIndex: 10, // zIndexがアイテムより大きくても背面計算されること
+      isLocked: false,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const item = createDummyItem({
+      id: 1,
+      x: 50,
+      y: 50,
+      width: 200,
+      height: 100,
+      zIndex: 2,
+      groupId: 9,
+    });
+
+    await renderMoodboardToPngBytes({
+      board,
+      items: [item],
+      notes: [],
+      groups: [group],
+      padding: 0,
+      transparentBg: true,
+    });
+
+    // グループタイトル描画が画像の drawImage より先に行われていること（背面描画）
+    const fillTextIdx = calls.findIndex((c) => c.op === "fillText" && c.args[0] === "背景資料");
+    const drawImageIdx = calls.findIndex((c) => c.op === "drawImage");
+    expect(fillTextIdx).toBeGreaterThan(-1);
+    expect(drawImageIdx).toBeGreaterThan(fillTextIdx);
+
+    // 低彩度カラーパレット（steelBlue）が使用されていること
+    expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.fill);
+    expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.headerBg);
+    expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.headerText);
   });
 });

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { computeFloatingMenuPosition, readViewportMetrics } from "../menuPosition";
+import {
+  computeFloatingMenuPosition,
+  computeSubmenuPosition,
+  readViewportMetrics,
+} from "../menuPosition";
 
 describe("menuPosition (フローティングメニュー配置計算ユーティリティ)", () => {
   afterEach(() => {
@@ -197,6 +201,156 @@ describe("menuPosition (フローティングメニュー配置計算ユーテ�
         anchorY: 50,
         menuWidth: 220,
         menuHeight: 300,
+        viewportWidth: 120,
+        viewportHeight: 100,
+      });
+      expect(tiny.maxWidth).toBe(160);
+      expect(tiny.maxHeight).toBe(120);
+      expect(tiny.x).toBe(12);
+      expect(tiny.y).toBe(12);
+      expect(tiny.needsScroll).toBe(true);
+    });
+  });
+
+  describe("computeSubmenuPosition", () => {
+    it("右展開 (preferredPlacement='right') で右側に十分余白がある場合、anchorRect.right + gap へ配置されること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 100, right: 320, top: 150, bottom: 182 },
+        submenuWidth: 200,
+        submenuHeight: 180,
+        preferredPlacement: "right",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // availLeft=12, availRight=1268, gap=4 -> 320 + 4 = 324
+      expect(res.placement).toBe("right");
+      expect(res.x).toBe(324);
+      expect(res.y).toBe(150);
+      expect(res.maxWidth).toBe(1256);
+      expect(res.maxHeight).toBe(696);
+      expect(res.needsScroll).toBe(false);
+    });
+
+    it("左展開 (preferredPlacement='left') で左側に十分余白がある場合、anchorRect.left - gap - effW へ配置されること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 900, right: 1120, top: 200, bottom: 232 },
+        submenuWidth: 210,
+        submenuHeight: 160,
+        preferredPlacement: "left",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // 900 - 4 - 210 = 686
+      expect(res.placement).toBe("left");
+      expect(res.x).toBe(686);
+      expect(res.y).toBe(200);
+      expect(res.needsScroll).toBe(false);
+    });
+
+    it("右端付近で preferredPlacement='right' でも右余白が不足し左側に収まる場合、自動で 'left' に反転すること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 920, right: 1140, top: 180, bottom: 212 },
+        submenuWidth: 200,
+        submenuHeight: 180,
+        preferredPlacement: "right",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // availRight=1268, rightSpace=128 < 204; availLeft=12, leftSpace=908 >= 204
+      expect(res.placement).toBe("left");
+      expect(res.x).toBe(920 - 4 - 200); // 716
+      expect(res.y).toBe(180);
+    });
+
+    it("左端付近で preferredPlacement='left' でも左余白が不足し右側に収まる場合、自動で 'right' に反転すること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 100, right: 320, top: 180, bottom: 212 },
+        submenuWidth: 200,
+        submenuHeight: 180,
+        preferredPlacement: "left",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // availLeft=12, leftSpace=88 < 204; availRight=1268, rightSpace=948 >= 204
+      expect(res.placement).toBe("right");
+      expect(res.x).toBe(324);
+      expect(res.y).toBe(180);
+    });
+
+    it("左右どちらも余白が不足する場合は利用可能幅が広い側を選び画面内にクランプされること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 120, right: 340, top: 100, bottom: 132 },
+        submenuWidth: 220,
+        submenuHeight: 180,
+        preferredPlacement: "left",
+        viewportWidth: 500,
+        viewportHeight: 720,
+      });
+      // availLeft=12, availRight=488 -> leftSpace=108, rightSpace=148 -> right側を選択し 340+4=344 を maxAllowedX(488-220=268) にクランプ
+      expect(res.placement).toBe("right");
+      expect(res.x).toBe(268);
+      expect(res.y).toBe(100);
+    });
+
+    it("画面下端付近ではサブメニューが availBottom - effH へ上方向クランプされること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 100, right: 320, top: 620, bottom: 652 },
+        submenuWidth: 200,
+        submenuHeight: 240,
+        preferredPlacement: "right",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // availBottom = 708 -> 708 - 240 = 468
+      expect(res.placement).toBe("right");
+      expect(res.x).toBe(324);
+      expect(res.y).toBe(468);
+      expect(res.needsScroll).toBe(false);
+    });
+
+    it("長大サブメニューでは needsScroll=true となり maxHeight 以内にクランプされること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 100, right: 320, top: 300, bottom: 332 },
+        submenuWidth: 200,
+        submenuHeight: 900,
+        preferredPlacement: "right",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      });
+      // availTop=12, availBottom=708 -> maxHeight=696
+      expect(res.maxHeight).toBe(696);
+      expect(res.needsScroll).toBe(true);
+      expect(res.y).toBe(12);
+    });
+
+    it("セーフエリア指定時に safeArea + padding の内側へ配置・クランプされること", () => {
+      const res = computeSubmenuPosition({
+        anchorRect: { left: 200, right: 420, top: 20, bottom: 52 },
+        submenuWidth: 200,
+        submenuHeight: 160,
+        preferredPlacement: "right",
+        viewportWidth: 800,
+        viewportHeight: 600,
+        safeArea: { top: 44, right: 20, bottom: 34, left: 16 },
+        padding: 12,
+        gap: 6,
+      });
+      // availLeft=28, availTop=56, availRight=768, availBottom=554
+      // maxWidth=740, maxHeight=498, x=420+6=426, y=max(56, 20)=56
+      expect(res.placement).toBe("right");
+      expect(res.x).toBe(426);
+      expect(res.y).toBe(56);
+      expect(res.maxWidth).toBe(740);
+      expect(res.maxHeight).toBe(498);
+      expect(res.needsScroll).toBe(false);
+    });
+
+    it("極小ビューポートでも下限サイズ (160x120) と安全な座標を保つこと", () => {
+      const tiny = computeSubmenuPosition({
+        anchorRect: { left: 30, right: 90, top: 40, bottom: 72 },
+        submenuWidth: 200,
+        submenuHeight: 240,
+        preferredPlacement: "right",
         viewportWidth: 120,
         viewportHeight: 100,
       });

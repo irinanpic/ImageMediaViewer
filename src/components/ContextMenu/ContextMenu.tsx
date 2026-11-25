@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowUpDown,
   Bookmark as BookmarkIcon,
@@ -17,10 +18,12 @@ import {
   FlipVertical,
   FolderOpen,
   Image as ImageIcon,
+  Layers,
   LayoutGrid,
   Lock,
   Palette,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -49,8 +52,10 @@ import {
 } from "../../utils/boardCrop";
 import {
   computeFloatingMenuPosition,
+  computeSubmenuPosition,
   readViewportMetrics,
   type FloatingMenuPositionResult,
+  type SubmenuPositionResult,
 } from "../../utils/menuPosition";
 import type { ImageDetail } from "../../types/generated/ImageDetail";
 import type { TimelineSort } from "../../types/generated/TimelineSort";
@@ -70,6 +75,26 @@ const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   Play,
   Search,
 };
+
+/** グループカラー識別子からプレビュー用ドット色へのフォールバックマップ */
+const GROUP_DOT_COLOR_MAP: Record<string, string> = {
+  slate: "#94a3b8",
+  warmGray: "#a8a29e",
+  sage: "#84a98c",
+  steelBlue: "#7aa2c4",
+  mauve: "#b497bd",
+  sand: "#c2b280",
+};
+
+/**
+ * グループカラー識別子またはCSSカラー文字列から表示用のドット色文字列を解決する
+ *
+ * @param color グループカラー識別子またはCSS色文字列
+ * @return CSS backgroundColor に適用可能な色文字列
+ */
+function resolveGroupDotColor(color: string): string {
+  return GROUP_DOT_COLOR_MAP[color] || color || "#94a3b8";
+}
 
 /** 初期フローティングメニュー位置状態 */
 const INITIAL_MENU_POSITION: FloatingMenuPositionResult = {
@@ -114,12 +139,16 @@ export const ContextMenu: React.FC = () => {
 
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRowRef = useRef<HTMLDivElement>(null);
+  const groupRowRef = useRef<HTMLDivElement>(null);
+  const activeSubmenuRef = useRef<HTMLDivElement>(null);
   const submenuCloseTimerRef = useRef<number | null>(null);
   const backdropTouchStartedRef = useRef<boolean>(false);
 
   const [detail, setDetail] = useState<ImageDetail | undefined>(undefined);
   const [menuPosition, setMenuPosition] = useState<FloatingMenuPositionResult>(INITIAL_MENU_POSITION);
+  const [submenuPosition, setSubmenuPosition] = useState<SubmenuPositionResult | null>(null);
   const [isSearchSubmenuOpen, setIsSearchSubmenuOpen] = useState<boolean>(false);
+  const [isGroupSubmenuOpen, setIsGroupSubmenuOpen] = useState<boolean>(false);
 
   // サブメニュー遅延クローズタイマーの解除
   const clearSubmenuCloseTimer = () => {
@@ -139,6 +168,8 @@ export const ContextMenu: React.FC = () => {
   // 画像詳細情報を非同期取得（拡張子判定や実ファイルパス解決用）
   useEffect(() => {
     setIsSearchSubmenuOpen(false);
+    setIsGroupSubmenuOpen(false);
+    setSubmenuPosition(null);
     backdropTouchStartedRef.current = false;
     clearSubmenuCloseTimer();
 
@@ -163,6 +194,7 @@ export const ContextMenu: React.FC = () => {
   }, [contextMenu.isOpen, contextMenu.record?.id]);
 
   // デスクトップ表示時の画面端クランプ・最大寸法・サブメニュー方向算出（detail取得や寸法変化に即時追従）
+  // 変更理由: 横展開サブメニューは Portal で document.body へ描画するため、開閉状態は依存配列から除外し親メニューの座標・寸法を不変に保つ。
   useLayoutEffect(() => {
     if (!contextMenu.isOpen || isCompact) return;
 
@@ -222,8 +254,127 @@ export const ContextMenu: React.FC = () => {
     contextMenu.record,
     detail,
     isCompact,
-    isSearchSubmenuOpen,
   ]);
+
+  const activeSubmenuKind: "group" | "search" | null =
+    !contextMenu.isOpen ||
+    !contextMenu.record ||
+    isCompact ||
+    menuPosition.submenuPlacement === "inline"
+      ? null
+      : isGroupSubmenuOpen
+      ? "group"
+      : isSearchSubmenuOpen
+      ? "search"
+      : null;
+
+  // 横展開サブメニュー（Portal）の位置算出・親メニュー内部スクロール追従・可視枠外自動クローズ
+  // 変更理由: backdrop-blur-md / overflow-y-auto を持つ親メニューの影響を受けずに実測寸法ベースで正確配置するため。
+  useLayoutEffect(() => {
+    if (!activeSubmenuKind) {
+      setSubmenuPosition((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    const updateSubmenuPosition = () => {
+      const rowEl = activeSubmenuKind === "group" ? groupRowRef.current : searchRowRef.current;
+      const submenuEl = activeSubmenuRef.current;
+      if (!rowEl || !submenuEl) return;
+
+      const menuEl = menuRef.current;
+      const rowRect = rowEl.getBoundingClientRect();
+      if (menuEl) {
+        const menuRect = menuEl.getBoundingClientRect();
+        if (
+          menuRect.bottom > menuRect.top &&
+          (rowRect.bottom <= menuRect.top || rowRect.top >= menuRect.bottom)
+        ) {
+          setIsSearchSubmenuOpen(false);
+          setIsGroupSubmenuOpen(false);
+          setSubmenuPosition(null);
+          return;
+        }
+      }
+
+      const metrics = readViewportMetrics();
+      const borderH = Math.max(0, submenuEl.offsetHeight - submenuEl.clientHeight);
+      const measuredWidth = submenuEl.offsetWidth || 200;
+      const measuredHeight =
+        Math.max(submenuEl.offsetHeight, submenuEl.scrollHeight + borderH) || 120;
+
+      const next = computeSubmenuPosition({
+        anchorRect: {
+          left: rowRect.left,
+          right: rowRect.right,
+          top: rowRect.top,
+          bottom: rowRect.bottom,
+        },
+        submenuWidth: measuredWidth,
+        submenuHeight: measuredHeight,
+        preferredPlacement: menuPosition.submenuPlacement === "left" ? "left" : "right",
+        viewportWidth: metrics.viewportWidth,
+        viewportHeight: metrics.viewportHeight,
+        safeArea: metrics.safeArea,
+      });
+
+      setSubmenuPosition((prev) => {
+        if (
+          prev &&
+          prev.x === next.x &&
+          prev.y === next.y &&
+          prev.maxWidth === next.maxWidth &&
+          prev.maxHeight === next.maxHeight &&
+          prev.needsScroll === next.needsScroll &&
+          prev.placement === next.placement
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    updateSubmenuPosition();
+
+    const menuEl = menuRef.current;
+    menuEl?.addEventListener("scroll", updateSubmenuPosition, { passive: true });
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && activeSubmenuRef.current) {
+      observer = new ResizeObserver(() => {
+        updateSubmenuPosition();
+      });
+      observer.observe(activeSubmenuRef.current);
+    }
+
+    return () => {
+      menuEl?.removeEventListener("scroll", updateSubmenuPosition);
+      observer?.disconnect();
+    };
+  }, [
+    activeSubmenuKind,
+    menuPosition.x,
+    menuPosition.y,
+    menuPosition.submenuPlacement,
+    detail,
+    contextMenu.record,
+    appSettings,
+  ]);
+
+  /**
+   * イベントターゲットが親メニューまたは Portal 描画されたサブメニューの内部にあるか判定する
+   *
+   * 変更理由: document.body 直下へ Portal 描画したサブメニュー内のクリックやスクロールで
+   * メニュー全体が誤って閉じないようにするため。
+   *
+   * @param target 判定対象のイベントターゲット
+   * @return メニューツリー内のノードであれば true
+   */
+  const isInsideMenuTree = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Node)) return false;
+    return Boolean(
+      menuRef.current?.contains(target) || activeSubmenuRef.current?.contains(target)
+    );
+  };
 
   // 外部クリック、ウィンドウリサイズ、スクロール、Escapeキーで自動クローズ
   useEffect(() => {
@@ -245,14 +396,14 @@ export const ContextMenu: React.FC = () => {
     }
 
     const handlePointerDown = (e: MouseEvent | TouchEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (!isInsideMenuTree(e.target)) {
         closeContextMenu();
       }
     };
 
     const handleScroll = (e: Event) => {
-      // メニュー本体の内部スクロール（長大メニュー）では閉じない
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+      // メニュー本体またはポータル側サブメニューの内部スクロールでは閉じない
+      if (isInsideMenuTree(e.target)) {
         return;
       }
       closeContextMenu();
@@ -283,8 +434,8 @@ export const ContextMenu: React.FC = () => {
 
   const currentFolderName = selectedFolderId
     ? folders.find((f) => f.id === selectedFolderId)?.path?.split(/[\\/]/).pop() ||
-      t("bookmark.allImages")
-    : t("bookmark.allImages");
+      t("bookmark.all")
+    : t("bookmark.all");
 
   // メニュー種別に応じたボタン共通クラス
   const itemBtnPadding = isCompact ? "min-h-[44px] py-2.5 px-4 text-sm" : "px-3 py-1.5";
@@ -594,49 +745,48 @@ export const ContextMenu: React.FC = () => {
     : menuPosition.submenuPlacement;
   const enableHoverSubmenu = !isCompact && effectiveSubmenuPlacement !== "inline";
 
-  const openSubmenuWithCancel = () => {
+  const openSearchSubmenuWithCancel = () => {
     clearSubmenuCloseTimer();
+    setIsGroupSubmenuOpen(false);
+    if (!isSearchSubmenuOpen) {
+      setSubmenuPosition(null);
+    }
     setIsSearchSubmenuOpen(true);
+  };
+
+  const openGroupSubmenuWithCancel = () => {
+    clearSubmenuCloseTimer();
+    setIsSearchSubmenuOpen(false);
+    if (!isGroupSubmenuOpen) {
+      setSubmenuPosition(null);
+    }
+    setIsGroupSubmenuOpen(true);
   };
 
   const scheduleCloseSubmenu = () => {
     clearSubmenuCloseTimer();
     submenuCloseTimerRef.current = window.setTimeout(() => {
       setIsSearchSubmenuOpen(false);
-    }, 120);
+      setIsGroupSubmenuOpen(false);
+      setSubmenuPosition(null);
+    }, 180);
   };
 
-  // デスクトップ横展開サブメニューの表示座標算出（親の overflow-y-auto による切り取りを回避するため fixed 配置）
-  const computeFixedSubmenuStyle = (engineCount: number): React.CSSProperties | undefined => {
-    if (effectiveSubmenuPlacement === "inline") return undefined;
-    const rowEl = searchRowRef.current;
-    if (!rowEl) return undefined;
-
-    const rect = rowEl.getBoundingClientRect();
-    const metrics = readViewportMetrics();
-    const submenuWidth = 200;
-    const estimatedSubmenuHeight = Math.min(360, engineCount * 34 + 34);
-    const anchorX =
-      effectiveSubmenuPlacement === "left" ? rect.left - submenuWidth - 4 : rect.right + 4;
-    const clamped = computeFloatingMenuPosition({
-      anchorX,
-      anchorY: rect.top,
-      menuWidth: submenuWidth,
-      menuHeight: estimatedSubmenuHeight,
-      viewportWidth: metrics.viewportWidth,
-      viewportHeight: metrics.viewportHeight,
-      safeArea: metrics.safeArea,
-      isCompact: false,
-    });
-
-    return {
-      position: "fixed",
-      left: `${clamped.x}px`,
-      top: `${clamped.y}px`,
-      maxWidth: `${clamped.maxWidth}px`,
-      maxHeight: `${clamped.maxHeight}px`,
-    };
-  };
+  // 初回計測前は画面外かつ不可視でマウントして左上チラつきを防止し、実測後に確定座標を適用
+  const portalSubmenuStyle: React.CSSProperties = submenuPosition
+    ? {
+        position: "fixed",
+        left: `${submenuPosition.x}px`,
+        top: `${submenuPosition.y}px`,
+        maxWidth: `${submenuPosition.maxWidth}px`,
+        maxHeight: `${submenuPosition.maxHeight}px`,
+      }
+    : {
+        position: "fixed",
+        left: "-9999px",
+        top: "-9999px",
+        visibility: "hidden",
+      };
 
   const itemTitle = detail?.filePath
     ? detail.filePath.split(/[\\/]/).pop() || `Image #${contextMenu.record.id}`
@@ -791,6 +941,154 @@ export const ContextMenu: React.FC = () => {
                 : L("位置をロック", "Lock Position", "锁定位置")}
             </span>
           </button>
+
+          {/* グループ操作（既存グループへの追加、新規グループ作成、グループ解除） */}
+          {(boardCtx.onAddToGroup ||
+            boardCtx.onCreateGroupFromItem ||
+            (boardCtx.groupId != null && boardCtx.onRemoveFromGroup)) && (() => {
+            const availableGroups = boardCtx.availableGroups ?? [];
+            const isInlineGroupSubmenu = effectiveSubmenuPlacement === "inline";
+
+            const renderGroupSubmenuItems = (btnPadding: string) => (
+              <>
+                {availableGroups.length === 0 ? (
+                  <div className="px-3 py-1.5 text-xs text-textSecondary/70 italic">
+                    {t("moodboard.noGroupsAvailable")}
+                  </div>
+                ) : (
+                  availableGroups.map((group) => {
+                    const isCurrentGroup = boardCtx.groupId === group.id;
+                    return (
+                      <button
+                        key={group.id}
+                        role="menuitem"
+                        disabled={isCurrentGroup}
+                        onClick={() => {
+                          closeContextMenu();
+                          boardCtx.onAddToGroup?.(group.id);
+                        }}
+                        className={`w-full text-left ${btnPadding} flex items-center justify-between gap-2 transition-colors ${
+                          isCurrentGroup
+                            ? "text-accent bg-accent/10 cursor-default"
+                            : "hover:bg-accent/20 hover:text-accent text-textPrimary"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0 flex-1">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                            style={{ backgroundColor: resolveGroupDotColor(group.color) }}
+                          />
+                          <span className="truncate font-medium">
+                            {group.name || t("moodboard.defaultGroupName")}
+                          </span>
+                        </span>
+                        {isCurrentGroup && <Check className="w-3.5 h-3.5 text-accent shrink-0" />}
+                      </button>
+                    );
+                  })
+                )}
+                {boardCtx.onCreateGroupFromItem && (
+                  <>
+                    <div className="h-px bg-border/40 my-1" />
+                    <button
+                      role="menuitem"
+                      onClick={() => {
+                        closeContextMenu();
+                        boardCtx.onCreateGroupFromItem?.();
+                      }}
+                      className={`w-full text-left ${btnPadding} flex items-center gap-2 hover:bg-accent/20 hover:text-accent text-accent transition-colors font-medium`}
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{t("moodboard.newGroupFromItemMenu")}</span>
+                    </button>
+                  </>
+                )}
+              </>
+            );
+
+            return (
+              <>
+                {(boardCtx.onAddToGroup || boardCtx.onCreateGroupFromItem) && (
+                  <div
+                    ref={groupRowRef}
+                    className="relative"
+                    onMouseLeave={enableHoverSubmenu ? scheduleCloseSubmenu : undefined}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-expanded={isGroupSubmenuOpen}
+                      onMouseEnter={enableHoverSubmenu ? openGroupSubmenuWithCancel : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearSubmenuCloseTimer();
+                        setIsSearchSubmenuOpen(false);
+                        setSubmenuPosition(null);
+                        setIsGroupSubmenuOpen((prev) => !prev);
+                      }}
+                      className={`w-full text-left ${itemBtnPadding} flex items-center justify-between gap-2 hover:bg-accent/20 hover:text-accent text-textPrimary transition-colors`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <Layers className="w-4 h-4 flex-shrink-0 text-accent" />
+                        <span className="truncate">{t("moodboard.addToGroupMenu")}</span>
+                      </span>
+                      {isInlineGroupSubmenu ? (
+                        <ChevronDown
+                          className={`w-4 h-4 shrink-0 transition-transform duration-150 ${
+                            isGroupSubmenuOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 shrink-0 text-textSecondary" />
+                      )}
+                    </button>
+
+                    {isGroupSubmenuOpen && isInlineGroupSubmenu && (
+                      <div
+                        role="menu"
+                        className="bg-background/50 border-y border-border/40 py-1 animate-in fade-in duration-100"
+                      >
+                        {renderGroupSubmenuItems(subItemBtnPadding)}
+                      </div>
+                    )}
+
+                    {isGroupSubmenuOpen &&
+                      !isCompact &&
+                      effectiveSubmenuPlacement !== "inline" &&
+                      typeof document !== "undefined" &&
+                      createPortal(
+                        <div
+                          ref={activeSubmenuRef}
+                          role="menu"
+                          style={portalSubmenuStyle}
+                          onMouseEnter={enableHoverSubmenu ? openGroupSubmenuWithCancel : undefined}
+                          onMouseLeave={enableHoverSubmenu ? scheduleCloseSubmenu : undefined}
+                          className="z-[60] min-w-[200px] bg-surface/95 backdrop-blur-md border border-border shadow-2xl rounded-lg py-1 text-xs text-textPrimary overflow-y-auto animate-in fade-in duration-100"
+                        >
+                          {renderGroupSubmenuItems("px-3 py-1.5")}
+                        </div>,
+                        document.body
+                      )}
+                  </div>
+                )}
+
+                {boardCtx.groupId != null && boardCtx.onRemoveFromGroup && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      closeContextMenu();
+                      boardCtx.onRemoveFromGroup?.();
+                    }}
+                    className={`w-full text-left ${itemBtnPadding} flex items-center gap-2.5 hover:bg-amber-500/20 text-amber-300 hover:text-amber-200 transition-colors`}
+                  >
+                    <XCircle className="w-4 h-4 flex-shrink-0" />
+                    <span className="truncate flex-1">{t("moodboard.removeFromGroupMenu")}</span>
+                  </button>
+                )}
+              </>
+            );
+          })()}
+
           {!boardCtx.isLocked && (
             <button
               role="menuitem"
@@ -878,10 +1176,6 @@ export const ContextMenu: React.FC = () => {
           }
 
           const isInlineSubmenu = effectiveSubmenuPlacement === "inline";
-          const fixedSubmenuStyle =
-            isSearchSubmenuOpen && !isInlineSubmenu
-              ? computeFixedSubmenuStyle(enabledEngines.length)
-              : undefined;
 
           return (
             <div
@@ -923,10 +1217,12 @@ export const ContextMenu: React.FC = () => {
                     "选择搜索引擎"
                   )}
                   aria-expanded={isSearchSubmenuOpen}
-                  onMouseEnter={enableHoverSubmenu ? openSubmenuWithCancel : undefined}
+                  onMouseEnter={enableHoverSubmenu ? openSearchSubmenuWithCancel : undefined}
                   onClick={(e) => {
                     e.stopPropagation();
                     clearSubmenuCloseTimer();
+                    setIsGroupSubmenuOpen(false);
+                    setSubmenuPosition(null);
                     setIsSearchSubmenuOpen((prev) => !prev);
                   }}
                   className={`${
@@ -989,44 +1285,44 @@ export const ContextMenu: React.FC = () => {
                 </div>
               )}
 
-              {isSearchSubmenuOpen && !isInlineSubmenu && (
-                <div
-                  role="menu"
-                  style={fixedSubmenuStyle}
-                  onMouseEnter={enableHoverSubmenu ? openSubmenuWithCancel : undefined}
-                  onMouseLeave={enableHoverSubmenu ? scheduleCloseSubmenu : undefined}
-                  className={`z-50 min-w-[195px] bg-surface/95 backdrop-blur-md border border-border shadow-2xl rounded-lg py-1 text-xs text-textPrimary overflow-y-auto animate-in fade-in duration-100 ${
-                    fixedSubmenuStyle
-                      ? ""
-                      : `absolute top-0 ${
-                          effectiveSubmenuPlacement === "left" ? "right-full mr-1" : "left-full ml-1"
-                        }`
-                  }`}
-                >
-                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-textSecondary/80 border-b border-border/40 mb-0.5">
-                    {L("検索エンジンを選択", "Search Engine", "选择搜索引擎")}
-                  </div>
-                  {enabledEngines.map((engine) => {
-                    const isDefault = engine.id === defaultEngine.id;
-                    return (
-                      <button
-                        key={engine.id}
-                        role="menuitem"
-                        onClick={() => handleSearchWithEngine(engine)}
-                        className="w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-accent/20 hover:text-accent transition-colors"
-                      >
-                        <span className="truncate font-medium">{engine.name}</span>
-                        {isDefault && (
-                          <span className="flex items-center gap-0.5 text-[10px] text-accent shrink-0">
-                            <Check className="w-3 h-3" />
-                            {L("既定", "Default", "默认")}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              {isSearchSubmenuOpen &&
+                !isCompact &&
+                effectiveSubmenuPlacement !== "inline" &&
+                typeof document !== "undefined" &&
+                createPortal(
+                  <div
+                    ref={activeSubmenuRef}
+                    role="menu"
+                    style={portalSubmenuStyle}
+                    onMouseEnter={enableHoverSubmenu ? openSearchSubmenuWithCancel : undefined}
+                    onMouseLeave={enableHoverSubmenu ? scheduleCloseSubmenu : undefined}
+                    className="z-[60] min-w-[195px] bg-surface/95 backdrop-blur-md border border-border shadow-2xl rounded-lg py-1 text-xs text-textPrimary overflow-y-auto animate-in fade-in duration-100"
+                  >
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-textSecondary/80 border-b border-border/40 mb-0.5">
+                      {L("検索エンジンを選択", "Search Engine", "选择搜索引擎")}
+                    </div>
+                    {enabledEngines.map((engine) => {
+                      const isDefault = engine.id === defaultEngine.id;
+                      return (
+                        <button
+                          key={engine.id}
+                          role="menuitem"
+                          onClick={() => handleSearchWithEngine(engine)}
+                          className="w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-accent/20 hover:text-accent transition-colors"
+                        >
+                          <span className="truncate font-medium">{engine.name}</span>
+                          {isDefault && (
+                            <span className="flex items-center gap-0.5 text-[10px] text-accent shrink-0">
+                              <Check className="w-3 h-3" />
+                              {L("既定", "Default", "默认")}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>,
+                  document.body
+                )}
             </div>
           );
         }

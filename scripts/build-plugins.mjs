@@ -107,25 +107,51 @@ export function discoverPluginProjects(filterName = null) {
 export const plugins = discoverPluginProjects();
 
 /**
- * Android SDK パスを自動探索する
+ * Android SDK パスを自動探索する（Windows / macOS / Linux 対応）
  *
  * @returns {string | null} 検出された Android SDK の絶対パス
  */
 export function findAndroidHome() {
-  if (process.env.ANDROID_HOME && fs.existsSync(process.env.ANDROID_HOME)) {
-    return process.env.ANDROID_HOME;
+  for (const envVar of ["ANDROID_HOME", "ANDROID_SDK_ROOT"]) {
+    const val = process.env[envVar];
+    if (val && fs.existsSync(val)) {
+      return val;
+    }
   }
-  const localAppData = process.env.LOCALAPPDATA;
-  if (localAppData) {
-    const candidate = path.join(localAppData, "Android", "Sdk");
-    if (fs.existsSync(candidate)) return candidate;
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const candidates = [];
+  if (process.platform === "win32") {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, "Android", "Sdk"));
+    }
+    if (home) candidates.push(path.join(home, "Android", "Sdk"));
+  } else if (process.platform === "darwin") {
+    if (home) {
+      candidates.push(path.join(home, "Library", "Android", "Sdk"));
+      candidates.push(path.join(home, "Android", "Sdk"));
+    }
+    candidates.push("/usr/local/share/android-sdk", "/opt/homebrew/share/android-sdk");
+  } else {
+    if (home) candidates.push(path.join(home, "Android", "Sdk"));
+    candidates.push("/opt/android-sdk", "/usr/lib/android-sdk");
   }
-  const home = process.env.HOME || process.env.USERPROFILE;
-  if (home) {
-    const candidate = path.join(home, "Android", "Sdk");
+  for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+/**
+ * プラグインの Cargo ビルド出力ルート（`CARGO_TARGET_DIR` 環境変数を優先）を解決する
+ *
+ * @param {object} plugin プラグイン定義オブジェクト
+ * @returns {string} target ルートディレクトリの絶対パス
+ */
+function resolvePluginCargoTargetRoot(plugin) {
+  if (process.env.CARGO_TARGET_DIR && process.env.CARGO_TARGET_DIR.trim() !== "") {
+    return path.resolve(process.env.CARGO_TARGET_DIR);
+  }
+  return path.join(plugin.srcDir, "target");
 }
 
 /**
@@ -206,8 +232,8 @@ export function buildDesktopPlugins({ pluginName = null, createPackage = false }
       console.log(`[Copy] plugin.json -> ${destManifest}`);
     }
 
-    // 2. ビルド済みバイナリのコピー
-    const releaseTargetDir = path.join(plugin.srcDir, "target", "release");
+    // 2. ビルド済みバイナリのコピー（CARGO_TARGET_DIR を尊重）
+    const releaseTargetDir = path.join(resolvePluginCargoTargetRoot(plugin), "release");
     const artifactsToCopy = plugin.artifacts[platform] || [];
 
     for (const artifact of artifactsToCopy) {
@@ -257,8 +283,8 @@ export function packageStandalonePlugin(plugin, platform) {
     }
   }
 
-  // ビルド済みバイナリをステージングへコピー
-  const releaseTargetDir = path.join(plugin.srcDir, "target", "release");
+  // ビルド済みバイナリをステージングへコピー（CARGO_TARGET_DIR を尊重）
+  const releaseTargetDir = path.join(resolvePluginCargoTargetRoot(plugin), "release");
   const artifacts = plugin.artifacts[platform] || [];
   for (const artifact of artifacts) {
     const src = path.join(releaseTargetDir, artifact);
@@ -273,21 +299,53 @@ export function packageStandalonePlugin(plugin, platform) {
     fs.unlinkSync(zipFilePath);
   }
 
+  const stagingParent = path.join(distDir, "_staging");
   try {
-    execSync(`tar -a -cf "${zipFilePath}" -C "${path.join(distDir, "_staging")}" "${plugin.name}"`, {
-      stdio: "inherit",
-    });
-    console.log(`[Package] Standalone plugin archive created: ${zipFilePath}`);
-  } catch (_) {
     if (process.platform === "win32") {
-      execSync(
-        `powershell -NoProfile -NonInteractive -Command "Compress-Archive -Path '${stagingRoot}' -DestinationPath '${zipFilePath}' -Force"`,
-        { stdio: "inherit" }
-      );
-      console.log(`[Package] Standalone plugin archive created (PowerShell): ${zipFilePath}`);
+      try {
+        execFileSync("tar", ["-a", "-cf", zipFilePath, "-C", stagingParent, plugin.name], {
+          stdio: "inherit",
+        });
+        console.log(`[Package] Standalone plugin archive created: ${zipFilePath}`);
+      } catch (tarErr) {
+        console.warn(`[Package] tar での圧縮に失敗したため PowerShell Compress-Archive へフォールバックします: ${tarErr.message}`);
+        execFileSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `Compress-Archive -Path '${stagingRoot.replace(/'/g, "''")}' -DestinationPath '${zipFilePath.replace(/'/g, "''")}' -Force`,
+          ],
+          { stdio: "inherit" }
+        );
+        console.log(`[Package] Standalone plugin archive created (PowerShell): ${zipFilePath}`);
+      }
+    } else {
+      // macOS / Linux では標準 zip を優先し、未導入時は ditto / python3 zipfile へフォールバック
+      try {
+        execFileSync("zip", ["-r", "-q", zipFilePath, plugin.name], {
+          cwd: stagingParent,
+          stdio: "inherit",
+        });
+        console.log(`[Package] Standalone plugin archive created (zip): ${zipFilePath}`);
+      } catch (zipErr) {
+        if (process.platform === "darwin") {
+          execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", plugin.name, zipFilePath], {
+            cwd: stagingParent,
+            stdio: "inherit",
+          });
+          console.log(`[Package] Standalone plugin archive created (ditto): ${zipFilePath}`);
+        } else {
+          throw new Error(`ZIPアーカイブ作成に失敗しました (${zipFilePath}): ${zipErr.message}`);
+        }
+      }
+    }
+    if (!fs.existsSync(zipFilePath)) {
+      throw new Error(`ZIPアーカイブが出力されませんでした: ${zipFilePath}`);
     }
   } finally {
-    fs.rmSync(path.join(distDir, "_staging"), { recursive: true, force: true });
+    fs.rmSync(stagingParent, { recursive: true, force: true });
   }
 
   return zipFilePath;
@@ -344,7 +402,20 @@ export function buildAndroidPlugins({
   if (prebuiltHosts.length === 0) {
     throw new Error(`NDK LLVM prebuilt ホストディレクトリが見つかりません: ${prebuiltBase}`);
   }
-  const llvmBin = path.join(prebuiltBase, prebuiltHosts[0], "bin");
+  // 実行中の OS / CPU アーキテクチャに合致する NDK ツールチェインホストディレクトリを優先選択する
+  const preferredHostTags =
+    process.platform === "win32"
+      ? ["windows-x86_64", "windows"]
+      : process.platform === "darwin"
+      ? process.arch === "arm64"
+        ? ["darwin-arm64", "darwin-x86_64"]
+        : ["darwin-x86_64", "darwin-arm64"]
+      : process.arch === "arm64"
+      ? ["linux-aarch64", "linux-x86_64"]
+      : ["linux-x86_64", "linux-aarch64"];
+  const selectedHost =
+    preferredHostTags.find((tag) => prebuiltHosts.includes(tag)) || prebuiltHosts[0];
+  const llvmBin = path.join(prebuiltBase, selectedHost, "bin");
 
   const isWin = process.platform === "win32";
   const clangCmd = path.join(llvmBin, `${toolPrefix}${minSdk}-clang${isWin ? ".cmd" : ""}`);
@@ -389,7 +460,7 @@ export function buildAndroidPlugins({
 
     const buildType = isRelease ? "release" : "debug";
     const artifactName = plugin.androidArtifact || `libimv_${plugin.name}.so`;
-    const srcSo = path.join(plugin.srcDir, "target", rustTarget, buildType, artifactName);
+    const srcSo = path.join(resolvePluginCargoTargetRoot(plugin), rustTarget, buildType, artifactName);
 
     if (!fs.existsSync(srcSo)) {
       console.warn(`[WARN] Compiled plugin library not found: ${srcSo}`);

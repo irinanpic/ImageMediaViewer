@@ -74,6 +74,16 @@ export interface BoardItemContextMenuProps {
   onResetCrop?: () => void;
   /** 画像の元WebページURL（取得済みの場合） */
   sourceUrl?: string | null;
+  /** 現在の所属グループID（未所属時は null または undefined） */
+  groupId?: number | null;
+  /** ボード上で利用可能な既存グループ一覧 */
+  availableGroups?: Array<{ id: number; name: string; color: string }>;
+  /** 既存グループへアイテムを追加するコールバック */
+  onAddToGroup?: (groupId: number) => void;
+  /** このアイテムから新規グループを作成するコールバック */
+  onCreateGroupFromItem?: () => void;
+  /** グループから外すコールバック */
+  onRemoveFromGroup?: () => void;
 }
 
 interface AppStoreState {
@@ -85,11 +95,18 @@ interface AppStoreState {
   totalImages: number;
   buckets: DayBucket[];
   catalogVersion: number;
+  /** 現在の buckets/totalImages が対応している条件識別キー（非同期サマリ同期判定用） */
+  catalogScopeKey: string | null;
   selectedFolderId: number | null;
   folders: WatchedFolder[];
   timelineSort: TimelineSort;
   filterState: TimelineFilter;
-  setCatalogSummary: (total: number, buckets: DayBucket[], version: number) => void;
+  setCatalogSummary: (
+    total: number,
+    buckets: DayBucket[],
+    version: number,
+    scopeKey?: string
+  ) => void;
   setSelectedFolderId: (folderId: number | null) => void;
   setFolders: (folders: WatchedFolder[]) => void;
   reorderFolders: (startIndex: number, endIndex: number) => void;
@@ -155,6 +172,8 @@ interface AppStoreState {
   selectedCellIndex: number | null;
   setSelectedCellIndex: (index: number | null) => void;
   selectedImageIds: number[];
+  /** 選択状態判定を O(1) で行うための同期済みセット */
+  selectedImageIdSet: ReadonlySet<number>;
   setSelectedImageIds: (ids: number[]) => void;
   toggleSelectImageId: (id: number) => void;
   clearSelectedImageIds: () => void;
@@ -194,6 +213,8 @@ interface AppStoreState {
     timestamp: number;
   } | null;
   jumpToBookmark: (bookmark: Bookmark) => void;
+  /** 完了したしおりジャンプ要求をクリアする */
+  clearTargetScroll: () => void;
   currentVisibleInfo: {
     scrollTop: number;
     rowIndex: number;
@@ -238,6 +259,25 @@ interface AppStoreState {
   updateAppSettings: (settings: AppSettings) => Promise<void>;
 }
 
+const BOOKMARKS_MIGRATED_KEY = "imv_bookmarks_migrated";
+const pendingDeletedBookmarkIds = new Set<string>();
+let bookmarkMutationSeq = 0;
+
+/**
+ * しおり用の一意な識別子を生成するヘルパー
+ *
+ * 変更理由: 非セキュアコンテキストや一部WebViewで `crypto.randomUUID()` が未定義の場合でも
+ * 例外を出さず安全に一意IDを発行できるようにするため。
+ *
+ * @return 生成された一意ID文字列
+ */
+function generateBookmarkId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `bm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export const useAppStore = create<AppStoreState>((set) => ({
   // 多言語（i18n）初期状態
   locale: (() => {
@@ -264,12 +304,18 @@ export const useAppStore = create<AppStoreState>((set) => ({
   totalImages: 0,
   buckets: [],
   catalogVersion: 1,
+  catalogScopeKey: null,
   selectedFolderId: null,
   folders: [],
   timelineSort: "folder",
   filterState: { ...DEFAULT_TIMELINE_FILTER },
-  setCatalogSummary: (total, buckets, version) =>
-    set({ totalImages: total, buckets, catalogVersion: version }),
+  setCatalogSummary: (total, buckets, version, scopeKey) =>
+    set((state) => ({
+      totalImages: total,
+      buckets,
+      catalogVersion: version,
+      catalogScopeKey: scopeKey !== undefined ? scopeKey : state.catalogScopeKey,
+    })),
   setSelectedFolderId: (selectedFolderId) =>
     set((state) => ({
       selectedFolderId,
@@ -337,11 +383,12 @@ export const useAppStore = create<AppStoreState>((set) => ({
   closeTagEditModal: () =>
     set({ isTagEditModalOpen: false, tagEditTargetImageIds: [] }),
   setFolders: (folders) => {
+    const nextFolders = [...folders];
     try {
       const savedOrder = JSON.parse(localStorage.getItem("imv_folder_order") || "[]") as number[];
       if (Array.isArray(savedOrder) && savedOrder.length > 0) {
         const orderMap = new Map(savedOrder.map((id, idx) => [id, idx]));
-        folders.sort((a, b) => {
+        nextFolders.sort((a, b) => {
           const idxA = orderMap.has(a.id) ? orderMap.get(a.id)! : 9999;
           const idxB = orderMap.has(b.id) ? orderMap.get(b.id)! : 9999;
           return idxA - idxB;
@@ -350,7 +397,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
     } catch {
       // localStorageパース失敗時はそのまま
     }
-    set({ folders });
+    set({ folders: nextFolders });
   },
   reorderFolders: (startIndex, endIndex) =>
     set((state) => {
@@ -373,11 +420,12 @@ export const useAppStore = create<AppStoreState>((set) => ({
   boards: [],
   activeBoardId: null,
   setBoards: (boards) => {
+    const nextBoards = [...boards];
     try {
       const savedOrder = JSON.parse(localStorage.getItem("imv_board_order") || "[]") as number[];
       if (Array.isArray(savedOrder) && savedOrder.length > 0) {
         const orderMap = new Map(savedOrder.map((id, idx) => [id, idx]));
-        boards.sort((a, b) => {
+        nextBoards.sort((a, b) => {
           const idxA = orderMap.has(a.id) ? orderMap.get(a.id)! : 9999;
           const idxB = orderMap.has(b.id) ? orderMap.get(b.id)! : 9999;
           return idxA - idxB;
@@ -386,7 +434,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
     } catch {
       // localStorageパース失敗時はそのまま
     }
-    set({ boards });
+    set({ boards: nextBoards });
   },
   reorderBoards: (startIndex, endIndex) =>
     set((state) => {
@@ -487,16 +535,19 @@ export const useAppStore = create<AppStoreState>((set) => ({
   selectedCellIndex: null,
   setSelectedCellIndex: (selectedCellIndex) => set({ selectedCellIndex }),
   selectedImageIds: [],
-  setSelectedImageIds: (selectedImageIds) => set({ selectedImageIds }),
+  selectedImageIdSet: new Set<number>(),
+  setSelectedImageIds: (selectedImageIds) =>
+    set({ selectedImageIds, selectedImageIdSet: new Set(selectedImageIds) }),
   toggleSelectImageId: (id) =>
     set((state) => {
-      const exists = state.selectedImageIds.includes(id);
+      const exists = state.selectedImageIdSet.has(id);
       const next = exists
         ? state.selectedImageIds.filter((item) => item !== id)
         : [...state.selectedImageIds, id];
-      return { selectedImageIds: next };
+      return { selectedImageIds: next, selectedImageIdSet: new Set(next) };
     }),
-  clearSelectedImageIds: () => set({ selectedImageIds: [] }),
+  clearSelectedImageIds: () =>
+    set({ selectedImageIds: [], selectedImageIdSet: new Set<number>() }),
   isSidebarOpen: !isMobileEnvironment(),
   toggleSidebar: () => set((state) => ({ isSidebarOpen: !state.isSidebarOpen })),
   setSidebarOpen: (isSidebarOpen) => set({ isSidebarOpen }),
@@ -548,7 +599,9 @@ export const useAppStore = create<AppStoreState>((set) => ({
     }
   })(),
   setBookmarks: (bookmarks) => {
+    bookmarkMutationSeq += 1;
     try {
+      localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
       localStorage.setItem("imv_bookmarks", JSON.stringify(bookmarks));
     } catch {
       // 保存失敗時は何もしない
@@ -556,57 +609,103 @@ export const useAppStore = create<AppStoreState>((set) => ({
     set({ bookmarks });
   },
   fetchBookmarks: async () => {
+    const startSeq = bookmarkMutationSeq;
     try {
       const remoteBookmarks = await backendApi.getBookmarks();
-      if (remoteBookmarks && Array.isArray(remoteBookmarks)) {
-        if (remoteBookmarks.length > 0) {
-          // DBにしおりが存在する場合、それを正として反映
-          try {
-            localStorage.setItem("imv_bookmarks", JSON.stringify(remoteBookmarks));
-          } catch {}
-          set({ bookmarks: remoteBookmarks });
-        } else {
-          // DBが空の場合、localStorageに既存のしおりがあればマイグレーションとしてDBへ一括保存
-          let localSaved: Bookmark[] = [];
-          try {
-            const saved = localStorage.getItem("imv_bookmarks");
-            if (saved) localSaved = JSON.parse(saved);
-          } catch {}
+      if (!remoteBookmarks || !Array.isArray(remoteBookmarks)) return;
 
-          if (localSaved.length > 0) {
-            for (const b of localSaved) {
-              await backendApi.createBookmark({
-                id: b.id,
-                title: b.title,
-                folderId: b.folderId,
-                folderName: b.folderName,
-                sort: b.sort,
-                scrollTop: b.scrollTop,
-                rowIndex: b.rowIndex,
-                imageIndex: b.imageIndex,
-                imageId: b.imageId ?? null,
-                filePath: b.filePath ?? null,
-                dayLabel: b.dayLabel,
-                createdAt: b.createdAt,
-              });
-            }
-            set({ bookmarks: localSaved });
+      // 削除進行中および取得待機中に削除されたIDを除外して復活を防止
+      const filteredRemote = remoteBookmarks.filter(
+        (b) => !pendingDeletedBookmarkIds.has(b.id)
+      );
+
+      // 非同期取得中にローカルで追加・削除が発生した場合は上書きを中止
+      if (bookmarkMutationSeq !== startSeq) {
+        return;
+      }
+
+      if (filteredRemote.length > 0) {
+        // DBにしおりが存在する場合、それを正として反映し移行済みマークを付与
+        try {
+          localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
+          localStorage.setItem("imv_bookmarks", JSON.stringify(filteredRemote));
+        } catch {}
+        set({ bookmarks: filteredRemote });
+        return;
+      }
+
+      // DBが空の場合: 既に初回移行済みなら「全件削除済み」とみなしローカルキャッシュを空へ同期
+      let isMigrated = false;
+      try {
+        isMigrated = localStorage.getItem(BOOKMARKS_MIGRATED_KEY) === "1";
+      } catch {}
+
+      if (isMigrated) {
+        try {
+          localStorage.setItem("imv_bookmarks", "[]");
+        } catch {}
+        set({ bookmarks: [] });
+        return;
+      }
+
+      // 初回移行時のみ localStorage の既存しおりをDBへマイグレーション
+      let localSaved: Bookmark[] = [];
+      try {
+        const saved = localStorage.getItem("imv_bookmarks");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            localSaved = parsed.filter((b) => !pendingDeletedBookmarkIds.has(b.id));
           }
         }
+      } catch {}
+
+      if (localSaved.length > 0) {
+        for (const b of localSaved) {
+          if (bookmarkMutationSeq !== startSeq) return;
+          await backendApi.createBookmark({
+            id: b.id,
+            title: b.title,
+            folderId: b.folderId,
+            folderName: b.folderName,
+            sort: b.sort,
+            scrollTop: b.scrollTop,
+            rowIndex: b.rowIndex,
+            imageIndex: b.imageIndex,
+            imageId: b.imageId ?? null,
+            filePath: b.filePath ?? null,
+            dayLabel: b.dayLabel,
+            createdAt: b.createdAt,
+          });
+        }
+        try {
+          localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
+        } catch {}
+        if (bookmarkMutationSeq === startSeq) {
+          set({ bookmarks: localSaved });
+        }
+      } else {
+        try {
+          localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
+          localStorage.setItem("imv_bookmarks", "[]");
+        } catch {}
+        set({ bookmarks: [] });
       }
     } catch (err) {
       console.warn("しおりのDB取得に失敗しました（ローカルキャッシュを使用）:", err);
     }
   },
   addBookmark: (bookmarkData) => {
+    bookmarkMutationSeq += 1;
     const newBookmark: Bookmark = {
       ...bookmarkData,
-      id: crypto.randomUUID(),
+      id: generateBookmarkId(),
       createdAt: Date.now(),
     };
     set((state) => {
       const nextBookmarks = [newBookmark, ...state.bookmarks];
       try {
+        localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
         localStorage.setItem("imv_bookmarks", JSON.stringify(nextBookmarks));
       } catch {}
       return { bookmarks: nextBookmarks };
@@ -631,18 +730,26 @@ export const useAppStore = create<AppStoreState>((set) => ({
     });
   },
   removeBookmark: (id) => {
+    bookmarkMutationSeq += 1;
+    pendingDeletedBookmarkIds.add(id);
     set((state) => {
       const nextBookmarks = state.bookmarks.filter((b) => b.id !== id);
       try {
+        localStorage.setItem(BOOKMARKS_MIGRATED_KEY, "1");
         localStorage.setItem("imv_bookmarks", JSON.stringify(nextBookmarks));
       } catch {}
       return { bookmarks: nextBookmarks };
     });
 
-    // バックエンドSQLiteから非同期削除
-    backendApi.deleteBookmark(id).catch((err) => {
-      console.error("しおりのDB削除に失敗しました:", err);
-    });
+    // バックエンドSQLiteから非同期削除（完了後にペンディング集合を解放）
+    backendApi
+      .deleteBookmark(id)
+      .catch((err) => {
+        console.error("しおりのDB削除に失敗しました:", err);
+      })
+      .finally(() => {
+        pendingDeletedBookmarkIds.delete(id);
+      });
   },
   targetScroll: null,
   jumpToBookmark: (bookmark) =>
@@ -664,11 +771,15 @@ export const useAppStore = create<AppStoreState>((set) => ({
       if (bookmark.sort !== state.timelineSort) {
         updates.timelineSort = bookmark.sort;
       }
+      if (state.filterState.subFolderPath !== null) {
+        updates.filterState = { ...state.filterState, subFolderPath: null };
+      }
       if (state.currentView !== "timeline") {
         updates.currentView = "timeline";
       }
       return updates;
     }),
+  clearTargetScroll: () => set({ targetScroll: null }),
   currentVisibleInfo: null,
   setCurrentVisibleInfo: (info) => set({ currentVisibleInfo: info }),
 

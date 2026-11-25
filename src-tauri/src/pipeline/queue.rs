@@ -127,6 +127,29 @@ pub struct ThumbnailPipeline {
     max_low_concurrency: usize,
     completed_count: AtomicU64,
     app_state: std::sync::RwLock<Option<std::sync::Weak<crate::state::AppState>>>,
+    /// High/Mid 完了通知（40msバッチ集約）用バッファおよび通知条件変数
+    ready_batch: Mutex<Vec<i64>>,
+    ready_cvar: Condvar,
+}
+
+/// プラットフォームに応じたサムネイル生成パイプラインの（メモリ予算バイト数, ワーカースレッド数）を算出する
+///
+/// 変更理由: Android 端末での OOM・発熱・ストレージスレッド競合を防ぐため、
+/// モバイル環境ではメモリ予算を 128MB、ワーカー上限を 4 本に抑制する。
+///
+/// @param num_cpus 利用可能論理CPU数
+/// @param is_android Android ビルドかどうか
+/// @return `(max_memory_budget_bytes, worker_count)`
+pub(crate) fn pipeline_resource_limits(num_cpus: usize, is_android: bool) -> (usize, usize) {
+    if is_android {
+        let max_budget = 128 * 1024 * 1024; // 128MB 予算
+        let worker_count = num_cpus.saturating_sub(1).clamp(2, 4);
+        (max_budget, worker_count)
+    } else {
+        let max_budget = 384 * 1024 * 1024; // 384MB 予算
+        let worker_count = num_cpus.saturating_sub(1).clamp(2, 8);
+        (max_budget, worker_count)
+    }
 }
 
 /// メモリ予算の自動返却を保証するRAIIガード
@@ -173,13 +196,11 @@ impl ThumbnailPipeline {
         thumb_store: Arc<ThumbnailStore>,
         cache_dir: PathBuf,
     ) -> Arc<Self> {
-        let max_budget = 384 * 1024 * 1024; // 384MB 予算
-
-        // コア数に基づくワーカー数: コア数-1（最低2、最大8）
         let num_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let worker_count = num_cpus.saturating_sub(1).clamp(2, 8);
+        let (max_budget, worker_count) =
+            pipeline_resource_limits(num_cpus, cfg!(target_os = "android"));
         // バックグラウンド補充はワーカーの半分まで（表示要求用に常に空きを残す）
         let max_low = (worker_count / 2).max(1);
 
@@ -204,11 +225,15 @@ impl ThumbnailPipeline {
             max_low_concurrency: max_low,
             completed_count: AtomicU64::new(0),
             app_state: std::sync::RwLock::new(None),
+            ready_batch: Mutex::new(Vec::new()),
+            ready_cvar: Condvar::new(),
         });
 
         info!(
-            "Thumbnail worker threads started: {} threads (Background limit: {})",
-            worker_count, max_low
+            "Thumbnail worker threads started: {} threads (Background limit: {}, Budget: {}MB)",
+            worker_count,
+            max_low,
+            max_budget / (1024 * 1024)
         );
         for i in 0..worker_count {
             let p = Arc::clone(&pipeline);
@@ -218,7 +243,64 @@ impl ThumbnailPipeline {
                 .expect("サムネイルワーカースレッド起動失敗");
         }
 
+        let emitter_pipeline = Arc::clone(&pipeline);
+        thread::Builder::new()
+            .name("thumb-ready-emitter".to_string())
+            .spawn(move || emitter_pipeline.ready_emitter_loop())
+            .expect("thumb-ready 通知スレッド起動失敗");
+
         pipeline
+    }
+
+    /// 完了した High/Mid サムネイルの `image_id` を 40ms バッチ通知キューへ追加する
+    fn enqueue_thumb_ready(&self, image_id: i64) {
+        if let Ok(mut batch) = self.ready_batch.lock() {
+            let was_empty = batch.is_empty();
+            batch.push(image_id);
+            if was_empty {
+                self.ready_cvar.notify_one();
+            }
+        }
+    }
+
+    /// 40ms バッチで `thumb-ready` イベントをフロントエンドへ送信するディスパッチャループ
+    ///
+    /// 変更理由: 高速スクロールや大量同時完了時に1枚ずつ IPC `emit` して UI イベントループを
+    /// 圧迫するのを防ぎ、40ms ウィンドウ内の完了ID配列をまとめて通知する。
+    fn ready_emitter_loop(&self) {
+        use tauri::Emitter;
+        loop {
+            let has_items = {
+                let mut batch = self.ready_batch.lock().unwrap();
+                while batch.is_empty() && self.running.load(AtomicOrdering::SeqCst) {
+                    batch = self.ready_cvar.wait(batch).unwrap();
+                }
+                !batch.is_empty()
+            };
+
+            if !has_items {
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(40));
+
+            let mut ids: Vec<i64> = {
+                let mut batch = self.ready_batch.lock().unwrap();
+                std::mem::take(&mut *batch)
+            };
+
+            if !ids.is_empty() {
+                ids.sort_unstable();
+                ids.dedup();
+                if let Some(state) = self.get_app_state() {
+                    if let Ok(guard) = state.app_handle.read() {
+                        if let Some(ref app) = *guard {
+                            let _ = app.emit("thumb-ready", &ids);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// サムネイルキャッシュのディレクトリ
@@ -366,14 +448,22 @@ impl ThumbnailPipeline {
             w.send(false);
         }
 
-        // 過去の未処理ジョブを一掃破棄（現画面・周辺に含まれるジョブのみ温存）
+        // 過去の未処理ジョブを一掃破棄（現画面・周辺に含まれるジョブのみ温存し、最良優先度・世代のみ保持）
         if !state.heap.is_empty() {
             let old_heap = std::mem::take(&mut state.heap);
             state.queued.clear();
             for job in old_heap.into_vec() {
                 if valid_ids.contains(&job.image_id) {
-                    state.queued.insert(job.image_id, (job.priority, job.generation));
-                    state.heap.push(job);
+                    let candidate = (job.priority, job.generation);
+                    let dominated = state
+                        .queued
+                        .get(&job.image_id)
+                        .map(|&existing| existing >= candidate)
+                        .unwrap_or(false);
+                    if !dominated {
+                        state.queued.insert(job.image_id, candidate);
+                        state.heap.push(job);
+                    }
                 }
             }
         }
@@ -386,8 +476,12 @@ impl ThumbnailPipeline {
             self.push_locked(&mut state, ThumbSourceRef::from(src), JobPriority::High, generation);
         }
 
+        let has_work = !state.heap.is_empty();
         drop(state);
-        self.condvar.notify_all();
+        // 変更理由: 全件生成済み等で実質投入ジョブが空のときは全ワーカーを不要に起床させない
+        if has_work {
+            self.condvar.notify_all();
+        }
         generation
     }
 
@@ -436,11 +530,6 @@ impl ThumbnailPipeline {
         width: Option<u32>,
         height: Option<u32>,
     ) -> bool {
-        let dest = get_thumbnail_path(&self.cache_dir, &quick_hash);
-        if dest.exists() {
-            return true;
-        }
-
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let path_str = file_path.to_string_lossy();
@@ -655,8 +744,12 @@ impl ThumbnailPipeline {
             .iter()
             .map(|(h, b, _)| (h.as_str(), b.as_slice()))
             .collect();
+        // 変更理由: thumbnails.db への BLOB 書き込み失敗時に thumb_status = 1 へ更新すると
+        // 実体が存在しないまま「生成完了」とみなされて永遠に再生成されなくなるため即座に中断する。
         if let Err(e) = self.thumb_store.put_batch(&entries) {
             warn!("Failed to batch store thumbnail BLOBs: {}", e);
+            batch.clear();
+            return;
         }
         let success_ids: Vec<i64> = batch.iter().map(|(_, _, id)| *id).collect();
         let mut conn = self.db.writer();
@@ -826,11 +919,11 @@ impl ThumbnailPipeline {
                 is_active: is_low,
             };
 
-            let (is_success, status_transitioned) = if is_low {
+            let (is_success, status_transitioned, waiters_notified) = if is_low {
                 if is_already_done {
                     let conn = self.db.writer();
                     let transitioned = crate::db::repo::update_thumb_status(&conn, job.image_id, 1).unwrap_or(false);
-                    (true, transitioned)
+                    (true, transitioned, false)
                 } else {
                     match self.generate_thumbnail_bytes_with_budget(&job) {
                         Ok(bytes) => {
@@ -839,26 +932,26 @@ impl ThumbnailPipeline {
                                 self.flush_low_batch(&mut low_batch);
                                 last_flush_time = Instant::now();
                             }
-                            (true, false)
+                            (true, false, false)
                         }
                         Err(e) => {
                             warn!("Failed to generate thumbnail: id={}, path={}: {}", job.image_id, job.file_path.display(), e);
                             let conn = self.db.writer();
                             let transitioned = crate::db::repo::update_thumb_status(&conn, job.image_id, 2).unwrap_or(false);
-                            (false, transitioned)
+                            (false, transitioned, false)
                         }
                     }
                 }
             } else {
-                // High / Mid の表示優先リクエスト時は保留中のLowバッチを先にフラッシュし、即時処理
-                self.flush_low_batch(&mut low_batch);
-                last_flush_time = Instant::now();
+                // High / Mid 優先時は保留中Lowバッチの同期フラッシュ待機を行わず即座に処理開始する
                 if is_already_done {
+                    self.release_waiters_and_notify_ready(job.image_id, true);
                     let conn = self.db.writer();
                     let transitioned = crate::db::repo::update_thumb_status(&conn, job.image_id, 1).unwrap_or(false);
-                    (true, transitioned)
+                    (true, transitioned, true)
                 } else {
-                    self.process_job(&job)
+                    let (ok, trans) = self.process_high_mid_job(&job);
+                    (ok, trans, true)
                 }
             };
 
@@ -866,37 +959,37 @@ impl ThumbnailPipeline {
 
             // 実際にステータスが遷移（0/2 -> 1 または 0/1 -> 2）した場合のみ AppState カウンタに反映
             if status_transitioned {
-                if let Ok(guard) = self.app_state.read() {
-                    if let Some(weak) = guard.as_ref() {
-                        if let Some(state) = weak.upgrade() {
-                            if is_success {
-                                state.thumb_done.fetch_add(1, AtomicOrdering::Relaxed);
-                            } else {
-                                state.thumb_failed.fetch_add(1, AtomicOrdering::Relaxed);
-                            }
-                            state.emit_thumb_progress_throttled();
+                if let Some(state) = self.get_app_state() {
+                    if is_success {
+                        state.thumb_done.fetch_add(1, AtomicOrdering::Relaxed);
+                    } else {
+                        state.thumb_failed.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    state.emit_thumb_progress_throttled();
+                }
+            }
+
+            {
+                let mut state = self.queue_state.lock().unwrap();
+                state.in_progress.remove(&job.image_id);
+                if let Some(waiters) = state.waiters.remove(&job.image_id) {
+                    if waiters_notified || !is_low {
+                        // 既にメモリキャッシュ準備済み、または即時通知対象のためそのまま解放
+                        for waiter in waiters {
+                            waiter.send(is_success);
+                        }
+                    } else {
+                        // Low バッチに積まれていたものを待っていた場合のみ直前にフラッシュ
+                        if !low_batch.is_empty() {
+                            drop(state);
+                            self.flush_low_batch(&mut low_batch);
+                        }
+                        for waiter in waiters {
+                            waiter.send(is_success);
                         }
                     }
                 }
             }
-
-            let mut state = self.queue_state.lock().unwrap();
-            state.in_progress.remove(&job.image_id);
-            if let Some(waiters) = state.waiters.remove(&job.image_id) {
-                // 変更理由: 画面上のオンデマンド表示待機者（waiters）に通知する前に、
-                // 保留中のLowバッチを確実にフラッシュして thumbnails.db へコミットする。
-                // これにより、起床後の handle_thumb_protocol がサムネイルを見つけられず
-                // 404 NOT_FOUND となるレースコンディションを根本防止する。
-                if !low_batch.is_empty() {
-                    drop(state);
-                    self.flush_low_batch(&mut low_batch);
-                    state = self.queue_state.lock().unwrap();
-                }
-                for waiter in waiters {
-                    waiter.send(is_success);
-                }
-            }
-            drop(state);
             // バックグラウンド枠が空いた可能性があるため他ワーカーを起こす
             self.condvar.notify_one();
 
@@ -912,25 +1005,68 @@ impl ThumbnailPipeline {
         info!("Stopped thumbnail worker {}", worker_id);
     }
 
-    /// 1件のサムネイルを生成しDBのステータスを更新する（High / Mid 用即時書き込み）
-    /// @return (is_success, status_transitioned)
-    fn process_job(&self, job: &ThumbnailJob) -> (bool, bool) {
+    /// 待機中リクエストを即座に解放し、必要に応じて 40ms バッチの `thumb-ready` 通知キューへ積む
+    fn release_waiters_and_notify_ready(&self, image_id: i64, is_success: bool) {
+        let waiters = {
+            let mut state = self.queue_state.lock().unwrap();
+            state.waiters.remove(&image_id)
+        };
+        if let Some(waiters) = waiters {
+            for w in waiters {
+                w.send(is_success);
+            }
+        }
+        if is_success {
+            self.enqueue_thumb_ready(image_id);
+        }
+    }
+
+    /// 1件のサムネイルを生成し、メモリキャッシュ投入＆画面待機解放を最優先で行ってから DB 永続化する（High / Mid 用）
+    ///
+    /// 変更理由:
+    /// 1. `put_thumbnail_bytes` + `waiter.send(true)` を SQLite 書き込みより先に完了させて画面表示を即座に解放する。
+    /// 2. `thumb_store.put` 失敗時に `thumb_status = 1` へ誤更新する不具合を防止する。
+    ///
+    /// @return `(is_success, status_transitioned)`
+    fn process_high_mid_job(&self, job: &ThumbnailJob) -> (bool, bool) {
         match self.generate_thumbnail_bytes_with_budget(job) {
             Ok(webp_bytes) => {
-                if let Err(e) = self.thumb_store.put(&job.quick_hash, &webp_bytes) {
-                    warn!("Failed to store thumbnail BLOB (hash: {}): {}", job.quick_hash, e);
+                // 1. 生成済み WebP をインメモリ LRU へ即格納し、待機スレッド＆フロントエンドへ即時通知
+                let bytes_arc = Arc::new(webp_bytes);
+                if let Some(state) = self.get_app_state() {
+                    state.put_thumbnail_bytes(job.quick_hash.clone(), Arc::clone(&bytes_arc));
                 }
-                let conn = self.db.writer();
-                let transitioned = crate::db::repo::update_thumb_status(&conn, job.image_id, 1).unwrap_or(false);
-                (true, transitioned)
+                self.release_waiters_and_notify_ready(job.image_id, true);
+
+                // 2. thumbnails.db への永続化成功を確認できた場合のみ thumb_status = 1 を確定
+                match self.thumb_store.put(&job.quick_hash, &bytes_arc) {
+                    Ok(()) => {
+                        let conn = self.db.writer();
+                        let transitioned =
+                            crate::db::repo::update_thumb_status(&conn, job.image_id, 1)
+                                .unwrap_or(false);
+                        (true, transitioned)
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to store thumbnail BLOB (hash: {}): {}",
+                            job.quick_hash, e
+                        );
+                        (false, false)
+                    }
+                }
             }
             Err(e) => {
                 warn!(
                     "Failed to generate thumbnail: id={}, path={}: {}",
-                    job.image_id, job.file_path.display(), e
+                    job.image_id,
+                    job.file_path.display(),
+                    e
                 );
+                self.release_waiters_and_notify_ready(job.image_id, false);
                 let conn = self.db.writer();
-                let transitioned = crate::db::repo::update_thumb_status(&conn, job.image_id, 2).unwrap_or(false);
+                let transitioned =
+                    crate::db::repo::update_thumb_status(&conn, job.image_id, 2).unwrap_or(false);
                 (false, transitioned)
             }
         }
@@ -939,6 +1075,7 @@ impl ThumbnailPipeline {
     pub fn shutdown(&self) {
         self.running.store(false, AtomicOrdering::SeqCst);
         self.condvar.notify_all();
+        self.ready_cvar.notify_all();
     }
 }
 
@@ -1073,5 +1210,66 @@ mod tests {
         assert_eq!(pipeline.active_low.load(AtomicOrdering::SeqCst), 0);
 
         pipeline.shutdown();
+    }
+
+    #[test]
+    fn test_pipeline_android_resource_limits_and_viewport_rebuild() {
+        // 1. Android は予算 128MB / 最大ワーカー 4 に抑制されること
+        assert_eq!(pipeline_resource_limits(8, true), (128 * 1024 * 1024, 4));
+        assert_eq!(pipeline_resource_limits(2, true), (128 * 1024 * 1024, 2));
+        assert_eq!(pipeline_resource_limits(12, false), (384 * 1024 * 1024, 8));
+
+        // 2. set_viewport ヒープ再構築で古い Low が新しい High/新世代を上書きしないこと
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let thumb_store = Arc::new(ThumbnailStore::open_in_memory().unwrap());
+        let pipeline = ThumbnailPipeline::new(db, thumb_store, temp_dir.path().to_path_buf());
+        pipeline.shutdown();
+
+        {
+            let mut state = pipeline.queue_state.lock().unwrap();
+            // わざと High(gen=2) と Low(gen=1) の重複エントリを heap に混在させる
+            state.heap.push(ThumbnailJob {
+                priority: JobPriority::High,
+                image_id: 10,
+                file_path: PathBuf::from("a.png"),
+                quick_hash: "ha".to_string(),
+                orientation: 1,
+                width: None,
+                height: None,
+                generation: 2,
+                sequence: 2,
+            });
+            state.heap.push(ThumbnailJob {
+                priority: JobPriority::Low,
+                image_id: 10,
+                file_path: PathBuf::from("a.png"),
+                quick_hash: "ha".to_string(),
+                orientation: 1,
+                width: None,
+                height: None,
+                generation: 1,
+                sequence: 1,
+            });
+            state.queued.insert(10, (JobPriority::High, 2));
+        }
+
+        let src_dummy = ThumbSource {
+            id: 10,
+            file_path: "a.png".to_string(),
+            file_size: 1,
+            file_mtime: 1,
+            quick_hash: "ha".to_string(),
+            orientation: 1,
+            width: None,
+            height: None,
+            thumb_status: 0,
+        };
+        let gen = pipeline.set_viewport(&[], &[src_dummy]);
+        let state = pipeline.queue_state.lock().unwrap();
+        let best = state.queued.get(&10).copied().unwrap();
+        // Low(1) には戻らず、少なくとも High(2) 以上が保持されること
+        assert!(best >= (JobPriority::High, 2));
+        assert!(gen > 1);
     }
 }

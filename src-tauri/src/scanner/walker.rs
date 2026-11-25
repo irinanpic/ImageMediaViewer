@@ -31,19 +31,30 @@ pub fn normalize_path(path_str: &str) -> String {
     {
         let mut p = trimmed.replace('/', "\\");
 
-        // \\?\ プレフィックス除去
-        if p.starts_with(r"\\?\") {
+        // 変更理由: `\\?\UNC\server\share` から単純に先頭4文字を削ると `UNC\server\share` へ破損するため、
+        // 先に `\\?\UNC\` を `\\` へ変換し、通常の `\\?\` はその後に除去する。
+        if p.get(..8)
+            .map(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+            .unwrap_or(false)
+        {
+            p = format!(r"\\{}", &p[8..]);
+        } else if p.starts_with(r"\\?\") {
             p = p[4..].to_string();
         }
 
         // ドライブレターの大文字化 (例: c:\ -> C:\)
-        if p.len() >= 2 && p.chars().nth(1) == Some(':') {
-            let drive = p.chars().next().unwrap().to_ascii_uppercase();
+        let bytes = p.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
             p = format!("{}{}", drive, &p[1..]);
         }
 
-        // 末尾のスラッシュ・バックスラッシュ除去（ルートドライブ C:\ を除く）
-        if p.len() > 3 && p.ends_with('\\') {
+        // 末尾の連続バックスラッシュを除去（ドライブルート `C:\` や UNC プレフィックス `\\` は保護）
+        while p.len() > 2 && p.ends_with('\\') {
+            let b = p.as_bytes();
+            if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                break;
+            }
             p.pop();
         }
 
@@ -61,14 +72,23 @@ pub fn normalize_path(path_str: &str) -> String {
 
 /// 2つのパスの親子関係判定（共通ユーティリティ）
 ///
-/// 変更理由: commands.rs と server.rs で重複していた実装を集約し、DRY原則を徹底する。
+/// 変更理由: commands.rs と server.rs で重複していた実装を集約し、
+/// パス区切り文字と Windows の大文字小文字の違いを吸収した上で正確な前方ディレクトリ一致を行う。
 ///
 /// @param parent_candidate 親の候補パス
 /// @param child_candidate 子の候補パス
 /// @return child_candidate が parent_candidate の真のサブディレクトリであれば true
 pub fn is_sub_directory(parent_candidate: &str, child_candidate: &str) -> bool {
-    let parent = Path::new(parent_candidate);
-    let child = Path::new(child_candidate);
+    let norm_parent = normalize_path(parent_candidate);
+    let norm_child = normalize_path(child_candidate);
+
+    #[cfg(target_os = "windows")]
+    let (p_cmp, c_cmp) = (norm_parent.to_lowercase(), norm_child.to_lowercase());
+    #[cfg(not(target_os = "windows"))]
+    let (p_cmp, c_cmp) = (norm_parent, norm_child);
+
+    let parent = Path::new(&p_cmp);
+    let child = Path::new(&c_cmp);
 
     if let Ok(diff) = child.strip_prefix(parent) {
         !diff.as_os_str().is_empty()
@@ -348,15 +368,17 @@ pub fn scan_folder_core(
         );
     }
 
-    // 変更理由: オンデマンドでインデックス登録されたアーカイブ内仮想パス（`<archive_path>!/<inner_path>`）は
-    // WalkDir では通常ファイルとして走査されないため、親アーカイブファイルが実在する場合は削除対象から除外する。
+    // 変更理由:
+    // 1. オンデマンド展開されたアーカイブ内仮想パス（`<archive_path>!/<inner_path>`）は親アーカイブが実在する限り残す。
+    // 2. プラグインを一時無効化した際に対象拡張子が WalkDir で除外されても、ディスク上に実ファイルが存在する場合は
+    //    CASCADE 削除（タグ・ボード紐づけ喪失）を防ぎ保護する。
     let deleted_paths: Vec<String> = existing_map
         .into_keys()
         .filter(|path| {
             if let Some((archive_path, _)) = crate::plugins::split_archive_virtual_path(path) {
                 !Path::new(archive_path).exists()
             } else {
-                true
+                !Path::new(path).exists()
             }
         })
         .collect();
@@ -434,4 +456,155 @@ pub fn scan_folder(
     folder_path: String,
 ) -> Result<(), AppError> {
     scan_folder_core(Some(&app), state, folder_id, folder_path, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_path_and_is_sub_directory_unc_and_case() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                normalize_path(r"\\?\UNC\fileserver\Photos\2024\\\"),
+                r"\\fileserver\Photos\2024"
+            );
+            assert_eq!(
+                normalize_path(r"\\?\c:\Users\Arr\Pictures\\"),
+                r"C:\Users\Arr\Pictures"
+            );
+            assert_eq!(normalize_path(r"d:///"), r"D:\");
+            assert_eq!(normalize_path(r"\\?\UNC\server\share"), r"\\server\share");
+
+            assert!(is_sub_directory(r"d:\photos\gallery", r"D:\Photos\Gallery\sub\img.png"));
+            assert!(!is_sub_directory(r"D:\Photos", r"D:\Photos2\img.png"));
+            assert!(!is_sub_directory(r"D:\Photos", r"d:\photos\"));
+            assert!(is_sub_directory(r"\\fileserver\Photos", r"\\FILESERVER\photos\vol1\01.jpg"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(normalize_path("/var/photos///"), "/var/photos");
+            assert_eq!(normalize_path("///"), "/");
+            assert!(is_sub_directory("/var/photos", "/var/photos/sub/a.png"));
+            assert!(!is_sub_directory("/var/photos", "/var/photos2/a.png"));
+        }
+    }
+
+    #[test]
+    fn test_scan_cleanup_protects_existing_files_when_plugin_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let cache_dir = temp.path().join("cache");
+        let watch_dir = temp.path().join("watch");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let existing_clip = watch_dir.join("drawing.clip");
+        let existing_png = watch_dir.join("keep.png");
+        let deleted_png = watch_dir.join("removed.png");
+        std::fs::write(&existing_clip, b"CLIP_STUB").unwrap();
+        let img = image::RgbImage::new(16, 16);
+        img.save(&existing_png).unwrap();
+
+        let clip_norm = normalize_path(&existing_clip.to_string_lossy());
+        let deleted_norm = normalize_path(&deleted_png.to_string_lossy());
+        let watch_norm = normalize_path(&watch_dir.to_string_lossy());
+
+        let db = crate::db::Database::open(temp.path().join("catalog.db")).unwrap();
+        let thumb_store = Arc::new(crate::db::ThumbnailStore::open(&cache_dir).unwrap());
+        let pipeline = crate::pipeline::ThumbnailPipeline::new(
+            db.clone(),
+            Arc::clone(&thumb_store),
+            cache_dir.clone(),
+        );
+        // .clip プラグインが無効（未ロード）な状態を再現
+        let plugins = Arc::new(crate::plugins::FormatPluginRegistry::new(&[], &data_dir));
+        let state = Arc::new(AppState::new(
+            db,
+            thumb_store,
+            data_dir,
+            cache_dir,
+            pipeline,
+            plugins,
+        ));
+
+        let folder = {
+            let conn = state.db.writer();
+            let f = crate::db::repo::add_watched_folder(&conn, &watch_norm, 1700000000).unwrap();
+            crate::db::repo::upsert_single_image_and_get_id(
+                &conn,
+                &crate::db::repo::NewImageRecord {
+                    folder_id: f.id,
+                    file_path: clip_norm.clone(),
+                    file_size: 9,
+                    file_mtime: 1700000001,
+                    taken_at: 1700000001,
+                    taken_at_source: 1,
+                    width: Some(100),
+                    height: Some(100),
+                    orientation: 1,
+                    format: Some("clip".to_string()),
+                    quick_hash: "h_clip".to_string(),
+                    indexed_at: 1700000001,
+                    source_url: None,
+                },
+            )
+            .unwrap();
+            crate::db::repo::upsert_single_image_and_get_id(
+                &conn,
+                &crate::db::repo::NewImageRecord {
+                    folder_id: f.id,
+                    file_path: deleted_norm.clone(),
+                    file_size: 100,
+                    file_mtime: 1700000002,
+                    taken_at: 1700000002,
+                    taken_at_source: 1,
+                    width: Some(16),
+                    height: Some(16),
+                    orientation: 1,
+                    format: Some("png".to_string()),
+                    quick_hash: "h_deleted".to_string(),
+                    indexed_at: 1700000002,
+                    source_url: None,
+                },
+            )
+            .unwrap();
+            f
+        };
+
+        scan_folder_core(None, Arc::clone(&state), folder.id, watch_norm, false)
+            .expect("スキャン実行成功");
+
+        let conn = state.db.reader().unwrap();
+        let count_for_clip: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE file_path = ?1;",
+                [&clip_norm],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_for_clip, 1, "プラグイン無効中も実在 .clip ファイルは削除保護されること");
+
+        let count_for_deleted: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE file_path = ?1;",
+                [&deleted_norm],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_for_deleted, 0, "実ファイルが消えた removed.png は Cleanup されること");
+
+        let count_for_png: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE file_path = ?1;",
+                [normalize_path(&existing_png.to_string_lossy())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_for_png, 1, "新規 keep.png が登録されること");
+
+        state.thumb_pipeline.shutdown();
+    }
 }

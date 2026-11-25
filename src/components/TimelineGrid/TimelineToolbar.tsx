@@ -14,7 +14,10 @@ import {
 } from "lucide-react";
 import { BookmarkPopover } from "./BookmarkPopover";
 import { backendApi } from "../../lib/ipc";
-import { usePagedImages } from "../../hooks/usePagedImages";
+import {
+  fetchAndCacheImageByIndex,
+  getCachedImageByIndex,
+} from "../../hooks/usePagedImages";
 import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { useTranslation } from "../../locales";
 import { useAppStore } from "../../store";
@@ -64,7 +67,6 @@ export const TimelineToolbar: React.FC = () => {
   const clearFilterState = useAppStore((state) => state.clearFilterState);
   const tags = useAppStore((state) => state.tags);
   const openViewer = useAppStore((state) => state.openViewer);
-  const { getImageByIndex, ensureIndex } = usePagedImages();
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
@@ -114,8 +116,9 @@ export const TimelineToolbar: React.FC = () => {
     };
   }, [isFilterOpen]);
 
+  // 変更理由: usePagedImages() 購読によるページ取得毎のツールバー再レンダリングを防ぐため、共有キャッシュを直接参照
   const selectedRecord =
-    selectedCellIndex !== null ? getImageByIndex(selectedCellIndex) : null;
+    selectedCellIndex !== null ? getCachedImageByIndex(selectedCellIndex) : null;
 
   const handleRefresh = async () => {
     if (isRefreshing) return;
@@ -219,7 +222,8 @@ export const TimelineToolbar: React.FC = () => {
 
   const handleReadFromStart = async () => {
     if (totalImages <= 0) return;
-    const firstRecord = getImageByIndex(0) ?? (await ensureIndex(0));
+    const firstRecord =
+      getCachedImageByIndex(0) ?? (await fetchAndCacheImageByIndex(0));
     if (firstRecord) {
       openViewer(firstRecord.id, 0);
     }

@@ -1,12 +1,27 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
+
+/// JSON キーの未指定（`None`）と明示的な `null`（`Some(None)`）を区別するデシリアライザ
+///
+/// 変更理由: ボードアイテムの部分更新ペイロードで「所属グループを変更しない」と
+/// 「グループから解除する（`groupId: null`）」を正確に区別して DB 更新へ伝えるため。
+///
+/// @param deserializer serde デシリアライザ
+/// @return 未指定なら `None`、`null` なら `Some(None)`、値ありなら `Some(Some(val))`
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
 
 /// タイムライン一覧表示用の軽量画像レコード
 ///
 /// 変更理由: 仕様書§9のImageRecordインターフェースに準拠。不要なフィールドを除去しIPC転送量を最小化
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ImageRecord {
     /// 画像ID (DB primary key)
     #[ts(type = "number")]
@@ -46,7 +61,7 @@ pub struct ImageRecord {
 /// 撮影日時の取得元情報
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub enum TakenAtSource {
     Exif,
     Mtime,
@@ -57,7 +72,7 @@ pub enum TakenAtSource {
 /// 変更理由: 画像へのタグ付与および詳細表示・タグ管理を実現するため
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct TagRecord {
     #[ts(type = "number")]
     pub id: i64,
@@ -71,7 +86,7 @@ pub struct TagRecord {
 /// 付与枚数付きのタグ情報（サイドバー・フィルタ・タグ編集モーダル用）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct TagWithCount {
     #[ts(type = "number")]
     pub id: i64,
@@ -87,7 +102,7 @@ pub struct TagWithCount {
 /// 複数選択された画像群に対するタグの付与状態
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ImageTagAssignment {
     #[ts(type = "number")]
     pub tag_id: i64,
@@ -100,7 +115,7 @@ pub struct ImageTagAssignment {
 /// 監視フォルダ配下のサブフォルダ階層エントリ
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct SubfolderEntry {
     /// 監視ルートからの相対パス（例: "2024/Summer"）
     pub relative_path: String,
@@ -119,7 +134,7 @@ pub struct SubfolderEntry {
 /// アーカイブ内サブディレクトリを統一された再帰ツリー構造でサイドバーへ提供するため。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct FolderTreeNode {
     /// ノード種別: "directory" | "archive"
     pub kind: String,
@@ -132,11 +147,11 @@ pub struct FolderTreeNode {
     pub image_count: Option<i64>,
     /// アーカイブの表紙（1枚目）の画像ID（未展開または空の場合は None）
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[ts(optional, type = "number | null")]
     pub cover_image_id: Option<i64>,
     /// アーカイブの表紙（1枚目）の更新リビジョン（サムネイルキャッシュキー用）
     #[serde(default)]
-    #[ts(type = "number | null")]
+    #[ts(optional, type = "number | null")]
     pub cover_rev: Option<i64>,
     /// 子ノード（ディレクトリ内のサブフォルダやアーカイブファイル、または展開済みアーカイブ内のサブディレクトリ）
     pub children: Vec<FolderTreeNode>,
@@ -148,7 +163,7 @@ pub struct FolderTreeNode {
 /// およびタグ（AND/OR/NOT）による複合高速絞り込みをタイムラインに提供するため
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct TimelineFilter {
     /// ファイル名検索クエリ（スペース区切り複数キーワード、`-word` でNOT除外）
     #[serde(default)]
@@ -237,7 +252,7 @@ impl TimelineFilter {
 /// 変更理由: 仕様書§9のImageDetailインターフェースに準拠し、付与済みタグ一覧（tags）を追加
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ImageDetail {
     #[ts(type = "number")]
     pub id: i64,
@@ -271,7 +286,7 @@ pub struct ImageDetail {
 /// サムネイル生成に失敗した画像のレコード（原因分析・ログ確認用）
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct FailedImageRecord {
     /// 画像ID
     #[ts(type = "number")]
@@ -288,7 +303,7 @@ pub struct FailedImageRecord {
 /// ログエントリのデータ構造（ログ取得・画面表示用）
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct LogEntry {
     /// 発生日時文字列 ("YYYY-MM-DD HH:MM:SS.mmm")
     pub timestamp: String,
@@ -303,7 +318,7 @@ pub struct LogEntry {
 /// 日別集計バケット（タイムラインの日付ヘッダおよび仮想スクロール高さ計算用）
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct DayBucket {
     /// 日付文字列 ('YYYY-MM-DD')
     pub day: String,
@@ -315,7 +330,7 @@ pub struct DayBucket {
 /// タイムライン全体サマリ情報
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct TimelineSummary {
     /// 登録画像総数
     #[ts(type = "number")]
@@ -330,7 +345,7 @@ pub struct TimelineSummary {
 /// フォルダの稼働状態
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub enum FolderStatus {
     Online,
     Offline,
@@ -340,7 +355,7 @@ pub enum FolderStatus {
 /// 監視対象フォルダ情報
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct WatchedFolder {
     /// フォルダID
     #[ts(type = "number")]
@@ -355,7 +370,7 @@ pub struct WatchedFolder {
     pub thumb_count: i64,
     /// サムネイル生成失敗数（パスワード保護ZIPや0バイト/破損ファイル等のスキップ件数）
     #[serde(default)]
-    #[ts(type = "number")]
+    #[ts(as = "Option<u32>", optional)]
     pub thumb_failed_count: i64,
     /// 状態
     pub status: FolderStatus,
@@ -364,7 +379,7 @@ pub struct WatchedFolder {
 /// タイムラインの表示ソート順
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub enum TimelineSort {
     /// 撮影日時 降順（新しい順）
     TakenAtDesc,
@@ -381,7 +396,7 @@ pub enum TimelineSort {
 /// タイムライン画像一覧取得リクエストペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct GetImagesPayload {
     /// 取得開始オフセット
     #[ts(type = "number")]
@@ -396,6 +411,7 @@ pub struct GetImagesPayload {
     pub sort: Option<TimelineSort>,
     /// 検索・拡張子・縦横比・サブフォルダ・タグによる複合絞り込み条件（オプション）
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub filter: Option<TimelineFilter>,
 }
 
@@ -403,7 +419,7 @@ pub struct GetImagesPayload {
 /// 走査フェーズ
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub enum ScanPhase {
     Walking,
     Indexing,
@@ -414,7 +430,7 @@ pub enum ScanPhase {
 /// 走査進捗イベント通知ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ScanProgress {
     #[ts(type = "number")]
     pub folder_id: i64,
@@ -428,7 +444,7 @@ pub struct ScanProgress {
 /// サムネイル生成進捗イベント通知ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ThumbProgress {
     #[ts(type = "number")]
     pub done: u64,
@@ -441,7 +457,7 @@ pub struct ThumbProgress {
 /// カタログ変更通知イベントペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct CatalogChangedPayload {
     #[ts(type = "number")]
     pub version: i64,
@@ -452,7 +468,7 @@ pub struct CatalogChangedPayload {
 /// 変更理由: アプリ再起動時に前回のウィンドウサイズや位置、最大化状態を忠実に復元するため
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct WindowState {
     pub width: u32,
     pub height: u32,
@@ -476,7 +492,7 @@ impl Default for WindowState {
 /// プラットフォームごとのプリセットフォルダ候補
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct PresetFolder {
     pub name: String,
     pub path: String,
@@ -486,7 +502,7 @@ pub struct PresetFolder {
 /// プラットフォーム情報および推奨プリセット
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct PlatformInfo {
     pub os: String,
     pub is_mobile: bool,
@@ -496,7 +512,7 @@ pub struct PlatformInfo {
 /// ムードボード（グループ）情報
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct Board {
     #[ts(type = "number")]
     pub id: i64,
@@ -516,7 +532,7 @@ pub struct Board {
 /// ムードボード上の配置アイテム情報（非破壊変形・クリッピング対応）
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct BoardItem {
     #[ts(type = "number")]
     pub id: i64,
@@ -545,12 +561,69 @@ pub struct BoardItem {
     pub rev: i64,
     /// Web等から取得した元の画像URL（Webドロップ由来の場合）
     pub source_url: Option<String>,
+    /// 所属グループID（グループ未所属時は null / undefined）
+    #[ts(optional, type = "number | null")]
+    #[serde(default)]
+    pub group_id: Option<i64>,
+}
+
+/// ムードボード上のアイテムグループ情報
+///
+/// 変更理由: 複数アイテムを論理グループとして束ね、一括移動・色分け・ロック・Z順序制御を行うため。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub struct BoardGroup {
+    #[ts(type = "number")]
+    pub id: i64,
+    #[ts(type = "number")]
+    pub board_id: i64,
+    pub name: String,
+    pub color: String,
+    pub z_index: i32,
+    pub is_locked: bool,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// グループ新規作成ペイロード
+///
+/// 変更理由: 選択アイテム群から新規グループを生成するIPC契約を定義するため。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub struct CreateBoardGroupPayload {
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub board_id: i64,
+    pub name: Option<String>,
+    pub color: Option<String>,
+    #[ts(type = "number[]")]
+    pub item_ids: Vec<i64>,
+}
+
+/// グループ更新ペイロード
+///
+/// 変更理由: グループ名・色・Z順序・ロック状態の部分更新および一括保存に対応するため。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub struct UpdateBoardGroupPayload {
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: Option<String>,
+    pub color: Option<String>,
+    pub z_index: Option<i32>,
+    pub is_locked: Option<bool>,
 }
 
 /// ボード新規作成ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct CreateBoardPayload {
     pub name: String,
     pub background_color: Option<String>,
@@ -559,7 +632,7 @@ pub struct CreateBoardPayload {
 /// ボード更新ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct UpdateBoardPayload {
     pub name: Option<String>,
     pub background_color: Option<String>,
@@ -571,7 +644,7 @@ pub struct UpdateBoardPayload {
 /// ボードアイテム一括追加ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct AddBoardItemsPayload {
     #[ts(type = "number")]
     pub board_id: i64,
@@ -582,7 +655,7 @@ pub struct AddBoardItemsPayload {
 /// ボードアイテム変形・クリッピング更新ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct UpdateBoardItemPayload {
     #[serde(default)]
     #[ts(type = "number")]
@@ -602,6 +675,25 @@ pub struct UpdateBoardItemPayload {
     pub is_locked: Option<bool>,
     pub flip_h: Option<bool>,
     pub flip_v: Option<bool>,
+    /// 所属グループID（キー未指定=変更なし、`null`=グループ解除、数値=グループ移動）
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[ts(optional, type = "number | null")]
+    pub group_id: Option<Option<i64>>,
+}
+
+/// ボード要素（アイテム・メモ・グループ）レイアウト一括更新ペイロード
+///
+/// 変更理由: グループ移動・整列・Z順序変更に伴う複数要素更新を単一トランザクションで保存するため。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub struct BatchUpdateBoardLayoutPayload {
+    #[serde(default)]
+    pub items: Vec<UpdateBoardItemPayload>,
+    #[serde(default)]
+    pub notes: Vec<UpdateBoardNotePayload>,
+    #[serde(default)]
+    pub groups: Vec<UpdateBoardGroupPayload>,
 }
 
 /// ムードボード等で設定された正規化クロップ領域（0.0〜1.0）
@@ -610,7 +702,7 @@ pub struct UpdateBoardItemPayload {
 /// オンザフライで切り抜いて送信・貼り付け可能にするため、フロントエンドと共有する型を定義する。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct NormalizedCropRect {
     /// 正規化 X 座標（左端, 0.0〜1.0）
     pub x: f64,
@@ -627,7 +719,7 @@ pub struct NormalizedCropRect {
 /// 変更理由: ムードボード上で画像だけでなくテキストによるメモ・注釈を自由配置できるようにするため
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct BoardNote {
     #[ts(type = "number")]
     pub id: i64,
@@ -653,7 +745,7 @@ pub struct BoardNote {
 /// メモ新規作成ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct CreateBoardNotePayload {
     #[ts(type = "number")]
     pub board_id: i64,
@@ -669,7 +761,7 @@ pub struct CreateBoardNotePayload {
 /// メモ更新ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct UpdateBoardNotePayload {
     #[serde(default)]
     #[ts(type = "number")]
@@ -692,7 +784,7 @@ pub struct UpdateBoardNotePayload {
 /// 変更理由: 閲覧位置（画像ID・ファイルパス・日付・通し番号・スクロール位置・フォルダ・ソート順）をDBに永続化するため
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct BookmarkRecord {
     pub id: String,
     pub title: String,
@@ -718,7 +810,7 @@ pub struct BookmarkRecord {
 /// しおり作成ペイロード
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct CreateBookmarkPayload {
     pub id: Option<String>,
     pub title: String,
@@ -747,7 +839,7 @@ pub struct CreateBookmarkPayload {
 /// 記憶された画像IDやファイルパスから現在のソート・フィルタ下での正確な表示位置へ復帰するため
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ResolvedBookmarkTarget {
     #[ts(type = "number")]
     pub image_id: i64,
@@ -762,46 +854,87 @@ mod tests {
 
     #[test]
     fn export_bindings_failed_image_record() {
-        FailedImageRecord::export().expect("Failed to export FailedImageRecord bindings");
+        FailedImageRecord::export_to_string().expect("Failed to export FailedImageRecord bindings");
     }
 
     #[test]
     fn export_bindings_log_entry() {
-        LogEntry::export().expect("Failed to export LogEntry bindings");
+        LogEntry::export_to_string().expect("Failed to export LogEntry bindings");
     }
 
     #[test]
     fn export_bindings_board_note() {
-        BoardNote::export().expect("Failed to export BoardNote bindings");
-        CreateBoardNotePayload::export().expect("Failed to export CreateBoardNotePayload bindings");
-        UpdateBoardNotePayload::export().expect("Failed to export UpdateBoardNotePayload bindings");
+        BoardNote::export_to_string().expect("Failed to export BoardNote bindings");
+        CreateBoardNotePayload::export_to_string().expect("Failed to export CreateBoardNotePayload bindings");
+        UpdateBoardNotePayload::export_to_string().expect("Failed to export UpdateBoardNotePayload bindings");
     }
 
     #[test]
     fn export_bindings_bookmark() {
-        BookmarkRecord::export().expect("Failed to export BookmarkRecord bindings");
-        CreateBookmarkPayload::export().expect("Failed to export CreateBookmarkPayload bindings");
-        ResolvedBookmarkTarget::export().expect("Failed to export ResolvedBookmarkTarget bindings");
+        BookmarkRecord::export_to_string().expect("Failed to export BookmarkRecord bindings");
+        CreateBookmarkPayload::export_to_string().expect("Failed to export CreateBookmarkPayload bindings");
+        ResolvedBookmarkTarget::export_to_string().expect("Failed to export ResolvedBookmarkTarget bindings");
     }
 
     #[test]
     fn export_bindings_platform_info() {
-        PresetFolder::export().expect("Failed to export PresetFolder bindings");
-        PlatformInfo::export().expect("Failed to export PlatformInfo bindings");
+        PresetFolder::export_to_string().expect("Failed to export PresetFolder bindings");
+        PlatformInfo::export_to_string().expect("Failed to export PlatformInfo bindings");
     }
 
     #[test]
     fn export_bindings_image_detail_and_board_item() {
-        ImageDetail::export().expect("Failed to export ImageDetail bindings");
-        BoardItem::export().expect("Failed to export BoardItem bindings");
-        TagRecord::export().expect("Failed to export TagRecord bindings");
-        TagWithCount::export().expect("Failed to export TagWithCount bindings");
-        ImageTagAssignment::export().expect("Failed to export ImageTagAssignment bindings");
-        SubfolderEntry::export().expect("Failed to export SubfolderEntry bindings");
-        FolderTreeNode::export().expect("Failed to export FolderTreeNode bindings");
-        TimelineFilter::export().expect("Failed to export TimelineFilter bindings");
-        GetImagesPayload::export().expect("Failed to export GetImagesPayload bindings");
-        NormalizedCropRect::export().expect("Failed to export NormalizedCropRect bindings");
+        ImageRecord::export_to_string().expect("Failed to export ImageRecord bindings");
+        ImageDetail::export_to_string().expect("Failed to export ImageDetail bindings");
+        WatchedFolder::export_to_string().expect("Failed to export WatchedFolder bindings");
+        ScanPhase::export_to_string().expect("Failed to export ScanPhase bindings");
+        ScanProgress::export_to_string().expect("Failed to export ScanProgress bindings");
+        CatalogChangedPayload::export_to_string().expect("Failed to export CatalogChangedPayload bindings");
+        TimelineSort::export_to_string().expect("Failed to export TimelineSort bindings");
+        DayBucket::export_to_string().expect("Failed to export DayBucket bindings");
+        TimelineSummary::export_to_string().expect("Failed to export TimelineSummary bindings");
+        ThumbProgress::export_to_string().expect("Failed to export ThumbProgress bindings");
+        Board::export_to_string().expect("Failed to export Board bindings");
+        BoardItem::export_to_string().expect("Failed to export BoardItem bindings");
+        BoardGroup::export_to_string().expect("Failed to export BoardGroup bindings");
+        CreateBoardGroupPayload::export_to_string().expect("Failed to export CreateBoardGroupPayload bindings");
+        UpdateBoardGroupPayload::export_to_string().expect("Failed to export UpdateBoardGroupPayload bindings");
+        CreateBoardPayload::export_to_string().expect("Failed to export CreateBoardPayload bindings");
+        UpdateBoardPayload::export_to_string().expect("Failed to export UpdateBoardPayload bindings");
+        AddBoardItemsPayload::export_to_string().expect("Failed to export AddBoardItemsPayload bindings");
+        UpdateBoardItemPayload::export_to_string().expect("Failed to export UpdateBoardItemPayload bindings");
+        BatchUpdateBoardLayoutPayload::export_to_string().expect("Failed to export BatchUpdateBoardLayoutPayload bindings");
+        TagRecord::export_to_string().expect("Failed to export TagRecord bindings");
+        TagWithCount::export_to_string().expect("Failed to export TagWithCount bindings");
+        ImageTagAssignment::export_to_string().expect("Failed to export ImageTagAssignment bindings");
+        SubfolderEntry::export_to_string().expect("Failed to export SubfolderEntry bindings");
+        FolderTreeNode::export_to_string().expect("Failed to export FolderTreeNode bindings");
+        TimelineFilter::export_to_string().expect("Failed to export TimelineFilter bindings");
+        GetImagesPayload::export_to_string().expect("Failed to export GetImagesPayload bindings");
+        NormalizedCropRect::export_to_string().expect("Failed to export NormalizedCropRect bindings");
+    }
+
+    #[test]
+    fn test_update_board_item_payload_group_id_deserialization() {
+        let omitted: UpdateBoardItemPayload =
+            serde_json::from_str(r#"{"id": 1, "x": 10.0}"#).unwrap();
+        assert_eq!(omitted.group_id, None, "キー未指定時は None であること");
+
+        let explicit_null: UpdateBoardItemPayload =
+            serde_json::from_str(r#"{"id": 1, "groupId": null}"#).unwrap();
+        assert_eq!(
+            explicit_null.group_id,
+            Some(None),
+            "明示的 null 指定時は Some(None) であること"
+        );
+
+        let with_value: UpdateBoardItemPayload =
+            serde_json::from_str(r#"{"id": 1, "groupId": 42}"#).unwrap();
+        assert_eq!(
+            with_value.group_id,
+            Some(Some(42)),
+            "数値指定時は Some(Some(42)) であること"
+        );
     }
 }
 

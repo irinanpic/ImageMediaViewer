@@ -56,11 +56,18 @@ class MainActivity : TauriActivity() {
       for (child in list) {
         val childAssetPath = if (assetPath.isEmpty()) child else "$assetPath/$child"
         val childTarget = File(targetDir, child)
+        // 変更理由: 既に端末へ展開・カスタマイズまたはZIP導入済みのプラグインを起動時に無条件上書きしない
+        if (assetPath == "plugins" && childTarget.exists()) {
+          continue
+        }
         copyAssetFolder(childAssetPath, childTarget)
       }
     } else {
       // 拡張子が実行バイナリ/共有ライブラリ（.so, .dll, .exe）の場合はストレージ無駄遣い防止のためスキップ
       if (assetPath.endsWith(".so") || assetPath.endsWith(".dll") || assetPath.endsWith(".exe")) {
+        return
+      }
+      if (targetDir.exists()) {
         return
       }
       try {

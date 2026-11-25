@@ -20,7 +20,7 @@ import { backendApi } from "../../lib/ipc";
 import { isMobileEnvironment } from "../../lib/thumbUrl";
 import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { copyImageWithToast } from "../../plugins/actions/registry";
-import { isTimelineFilterActive } from "../../types/filter";
+import { isTimelineFilterActive, serializeTimelineFilter } from "../../types/filter";
 import { useTranslation } from "../../locales";
 
 /**
@@ -48,7 +48,6 @@ export const VirtualTimeline: React.FC = () => {
   const openTagEditModal = useAppStore((state) => state.openTagEditModal);
   const filterState = useAppStore((state) => state.filterState);
   const clearFilterState = useAppStore((state) => state.clearFilterState);
-  const savedTimelineScrollTop = useAppStore((state) => state.savedTimelineScrollTop);
   const setSavedTimelineScrollTop = useAppStore((state) => state.setSavedTimelineScrollTop);
   const openViewer = useAppStore((state) => state.openViewer);
   const isViewerOpen = useAppStore((state) => state.isViewerOpen);
@@ -58,6 +57,8 @@ export const VirtualTimeline: React.FC = () => {
   const timelineSort = useAppStore((state) => state.timelineSort);
   const openContextMenu = useAppStore((state) => state.openContextMenu);
   const targetScroll = useAppStore((state) => state.targetScroll);
+  const clearTargetScroll = useAppStore((state) => state.clearTargetScroll);
+  const catalogScopeKey = useAppStore((state) => state.catalogScopeKey);
   const setCurrentVisibleInfo = useAppStore((state) => state.setCurrentVisibleInfo);
   const resolvedBookmarkCacheRef = useRef<{
     key: string;
@@ -157,17 +158,18 @@ export const VirtualTimeline: React.FC = () => {
     }
   }, [virtualItems, rows, requestIndices]);
 
-  // Ctrl + マウスホイールによるサムネイルサイズの無段階変更（ブラウザ全体のズームを抑止）
+  // Ctrl / Cmd + マウスホイールによるサムネイルサイズの無段階変更（ブラウザ全体のズームを抑止）
   useEffect(() => {
     const handleWheel = (e: WheelEvent) => {
-      // ビューアが開いているときはビューア側の処理に任せる
-      if (useAppStore.getState().isViewerOpen) return;
+      // ビューアが開いているとき、またはタイムライン以外のビュー表示中は処理しない
+      const state = useAppStore.getState();
+      if (state.isViewerOpen || state.currentView !== "timeline") return;
 
-      if (e.ctrlKey) {
+      if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         e.stopPropagation();
         const delta = e.deltaY < 0 ? 16 : -16;
-        const current = useAppStore.getState().cellSize;
+        const current = state.cellSize;
         const next = Math.max(80, Math.min(320, current + delta));
         setCellSize(next);
       }
@@ -195,6 +197,12 @@ export const VirtualTimeline: React.FC = () => {
   // 現在のインデックスを動的解決してその画像位置へ正確にジャンプできるようにする。
   useEffect(() => {
     if (!targetScroll || !containerRef.current || rows.length === 0) return;
+
+    // しおりジャンプでフォルダ・ソート・サブフォルダが変更された場合、対応するサマリが到着するまで待機
+    const currentScopeKey = `${selectedFolderId ?? "all"}:${timelineSort}:${serializeTimelineFilter(filterState)}`;
+    if (catalogScopeKey !== null && catalogScopeKey !== currentScopeKey) {
+      return;
+    }
 
     let cancelled = false;
 
@@ -268,11 +276,15 @@ export const VirtualTimeline: React.FC = () => {
         if (resolved && scrollByIndex(resolved.imageIndex)) {
           setSelectedCellIndex(resolved.imageIndex);
           setSelectedImageIds([resolved.imageId]);
+          clearTargetScroll();
           return;
         }
       }
 
       runFallbackScroll();
+      if (!cancelled) {
+        clearTargetScroll();
+      }
     };
 
     void executeJump();
@@ -282,6 +294,7 @@ export const VirtualTimeline: React.FC = () => {
     };
   }, [
     targetScroll,
+    catalogScopeKey,
     virtualizer,
     rows,
     selectedFolderId,
@@ -289,10 +302,39 @@ export const VirtualTimeline: React.FC = () => {
     filterState,
     setSelectedCellIndex,
     setSelectedImageIds,
+    clearTargetScroll,
   ]);
 
-  // 現在の可視位置のメタ情報をストアへ同期（画像アンカー型しおり保存用）
-  // 変更理由: 画面左上に表示中の行と代表画像ID/パスを記録し、後で画像数が増えても位置ズレしないしおりを保存可能にする
+  // 現在の可視位置のメタ情報およびスクロール位置を 150ms デバウンスでストアへ同期（アンマウント時は即フラッシュ）
+  // 変更理由: スクロール毎の同期書き込みによる再レンダリング連鎖を排除しつつ、ビュー遷移時の位置復元を保証する
+  const visibleSyncTimerRef = useRef<number | null>(null);
+  const pendingVisibleSyncRef = useRef<{
+    info: {
+      scrollTop: number;
+      rowIndex: number;
+      imageIndex: number | null;
+      imageId: number | null;
+      filePath: string | null;
+      dayLabel: string;
+    };
+    scrollTop: number;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (visibleSyncTimerRef.current !== null) {
+        window.clearTimeout(visibleSyncTimerRef.current);
+        visibleSyncTimerRef.current = null;
+      }
+      if (pendingVisibleSyncRef.current) {
+        const pending = pendingVisibleSyncRef.current;
+        pendingVisibleSyncRef.current = null;
+        useAppStore.getState().setCurrentVisibleInfo(pending.info);
+        useAppStore.getState().setSavedTimelineScrollTop(pending.scrollTop);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (virtualItems.length === 0 || !containerRef.current) return;
     const scrollTop = containerRef.current.scrollTop;
@@ -318,25 +360,41 @@ export const VirtualTimeline: React.FC = () => {
       }
     }
 
-    setCurrentVisibleInfo({
+    pendingVisibleSyncRef.current = {
+      info: {
+        scrollTop,
+        rowIndex: firstVisibleItem.index,
+        imageIndex,
+        imageId,
+        filePath,
+        dayLabel: dayLabel || "タイムライン",
+      },
       scrollTop,
-      rowIndex: firstVisibleItem.index,
-      imageIndex,
-      imageId,
-      filePath,
-      dayLabel: dayLabel || "タイムライン",
-    });
-    setSavedTimelineScrollTop(scrollTop);
+    };
+
+    if (visibleSyncTimerRef.current !== null) {
+      window.clearTimeout(visibleSyncTimerRef.current);
+    }
+    visibleSyncTimerRef.current = window.setTimeout(() => {
+      visibleSyncTimerRef.current = null;
+      const pending = pendingVisibleSyncRef.current;
+      if (!pending) return;
+      pendingVisibleSyncRef.current = null;
+      setCurrentVisibleInfo(pending.info);
+      setSavedTimelineScrollTop(pending.scrollTop);
+    }, 150);
   }, [virtualItems, rows, getImageByIndex, versionTick, setCurrentVisibleInfo, setSavedTimelineScrollTop]);
 
-  // 再マウント時のスクロール位置復元
+  // 再マウント時のスクロール位置復元（savedTimelineScrollTop 購読による再レンダリング連鎖を防ぐため getState() で取得）
   const restoredScrollRef = useRef(false);
   useEffect(() => {
-    if (!restoredScrollRef.current && containerRef.current && savedTimelineScrollTop > 0 && rows.length > 0) {
-      restoredScrollRef.current = true;
-      containerRef.current.scrollTop = savedTimelineScrollTop;
+    if (restoredScrollRef.current || !containerRef.current || rows.length === 0) return;
+    restoredScrollRef.current = true;
+    const savedTop = useAppStore.getState().savedTimelineScrollTop;
+    if (savedTop > 0) {
+      containerRef.current.scrollTop = savedTop;
     }
-  }, [savedTimelineScrollTop, rows.length]);
+  }, [rows.length]);
 
   // マウスドラッグ矩形選択（ラバーバンド選択）
   const handleTimelineMouseDown = useCallback(

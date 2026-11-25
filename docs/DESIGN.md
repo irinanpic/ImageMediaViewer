@@ -100,36 +100,45 @@ src/
 │   │   ├── ImageViewerModal.tsx    # 原寸画像表示モーダル、回転・反転・パン・ズーム・レスポンシブバー
 │   │   └── useViewerGestures.ts    # マウス・タッチジェスチャー制御（ピンチ・スワイプ・長押し450ms）
 │   ├── Moodboard/
-│   │   ├── MoodboardCanvas.tsx     # 無限キャンバス、画像/メモ自由配置、非破壊クロップ、PNG出力
-│   │   └── AddToBoardModal.tsx     # タイムライン画像追加モーダル
+│   │   ├── MoodboardCanvas.tsx     # 無限キャンバス、画像/メモ/グループ自由配置、複数選択、非破壊クロップ、PNG出力
+│   │   ├── MoodboardToolbar.tsx    # 上部共通ツールバー（2モード自動並べ替えメニュー、複数選択モード、エクスポート、ズーム）
+│   │   ├── GroupActionBar.tsx      # 複数選択・グループ選択時アクションバー（グループ化、インライン名編集、低彩度6色、ロック、Z順、解除）
+│   │   └── AddToBoardModal.tsx     # タイムライン画像追加モーダル（遷移タイマー安全解放・エラー通知付き）
 │   ├── ContextMenu/
-│   │   ├── ContextMenu.tsx         # 右クリック/長押しメニュー（デスクトップ座標クランプ / モバイルボトムシート）
+│   │   ├── ContextMenu.tsx         # 右クリック/長押しメニュー（デスクトップ座標クランプ / モバイルボトムシート / ボードグループ操作）
 │   │   └── ContextMenuSettingsModal.tsx # プラグイン管理・類似画像検索・カスタム外部アプリ設定モーダル
 │   └── Common/
 │       ├── ImageDetailPanel.tsx    # 共通画像詳細パネル（タイムライン/ムードボード共用）
 │       ├── TagEditModal.tsx        # タグ新規作成・3状態一括付与・削除モーダル
 │       └── LogViewerModal.tsx      # システムログ & サムネイル失敗診断モーダル
 ├── hooks/
-│   ├── usePagedImages.ts           # ページ単位の画像取得・共有キャッシュ・世代同期
+│   ├── usePagedImages.ts           # ページ単位の画像取得・共有キャッシュ（scopeToken / peek / 可視ページ再検証）
 │   ├── useTimelineLayout.ts        # ウィンドウ幅連動の動的列数追従 (4, 6, 8, 12列)
 │   ├── useScrollVelocity.ts        # スクロール速度検知 (800px/s 閾値パージ)
-│   ├── useViewportPrioritizer.ts   # 現画面の画像IDをバックエンドへ優先通知
-│   ├── useBackendEvents.ts         # Tauri イベント駆動購読（scan-progress / thumb-progress / catalog-changed）
-│   ├── useWindowState.ts           # ウィンドウサイズ・位置・最大化状態の自動保存
+│   ├── useViewportPrioritizer.ts   # 現画面の画像IDをバックエンドへ優先通知 (visibleIds / nearbyIds)
+│   ├── useBackendEvents.ts         # Tauri イベント駆動購読（scan-progress / thumb-progress / catalog-changed / thumb-ready）
+│   ├── useWindowState.ts           # ウィンドウサイズ・位置・最大化状態の自動保存（Tauri環境ではRust物理px保存へ委譲）
 │   ├── useResponsiveLayout.ts      # 画面幅・プラットフォームに基づく isCompact 判定
 │   └── useBackNavigation.ts        # Android 戻るボタン・履歴スタックの階層連動制御
+├── lib/
+│   ├── ipc.ts                      # Tauri Native IPC 型安全ラッパー（グループCRUD・一括レイアウト更新含む）
+│   ├── thumbReadyBus.ts            # thumb-ready イベントを表示中 GridCell のみへ配信する軽量Pub/Subバス
+│   ├── thumbUrl.ts                 # thumb:// / original:// URL生成およびプラットフォーム判定
+│   └── buildRows.ts                # 日別バケットからの仮想スクロール行データ生成
 ├── plugins/actions/
 │   ├── registry.ts                 # 右クリックアクション定義、画像コピー、類似画像Web検索ルーティング
 │   └── types.ts                    # ContextMenuActionPlugin / ActionContext 型定義
 └── utils/
     ├── menuPosition.ts             # フローティングメニュー座標クランプ、セーフエリア読取、サブメニュー方向判定
     ├── boardCrop.ts                # ムードボード非破壊クロップ・反転幾何計算、位置補償、変換判定
-    ├── moodboardExporter.ts        # ムードボードPNG 1枚画像合成エクスポート
+    ├── moodboardGroup.ts           # ムードボード低彩度6色グループパレット、グループ外枠AABB・移動・Z順一括計算
+    ├── moodboardLayout.ts          # ムードボード自動並べ替え（サイズ維持 preserveSize / 横幅中央値揃え uniformWidth）
+    ├── moodboardExporter.ts        # ムードボードPNG 1枚画像合成エクスポート（グループ枠背面描画対応）
     ├── imageMetadata.ts            # フォーマット解析、可逆/非可逆判定、生データ比・圧縮率計算
     ├── gestureMath.ts              # ピンチズーム・パン境界クランプ・スワイプ方向判定
     ├── webDropParser.ts            # Web/ローカルD&D解析、WebView2 ネイティブパス解決連携
     ├── dialog.ts                   # Tauri ネイティブ確認/警告ダイアログ共通ラッパー
-    └── path.ts                     # OS非依存ファイル名抽出ヘルパー
+    └── path.ts                     # OS非依存ファイル名抽出ヘルパー（末尾セパレータ除去対応）
 ```
 
 ### 2.2 仮想スクロールと動的列レイアウト設計
@@ -143,9 +152,10 @@ src/
   * 日別バケット情報から各日の画像枚数を列数で割って行数を算出し、フラットな仮想アイテム配列を生成。10万件であっても初期描画に必要なデータは数KBのバケット配列のみ。
 
 ### 2.3 キャッシュと世代同期 (`usePagedImages.ts`)
-* 画面に表示される行のインデックスから、必要なページ（1ページ=50件）を動的に要求。
-* インメモリキャッシュ（`cacheRef`）により、一度取得したページは再マウント時でも 0ms で描画。
-* スクロールにより世代番号が進んだ場合でも、受信したページデータは安全にキャッシュに格納され、無条件で `setVersionTick` を発行してスケルトン固まりを防止。
+* 画面に表示される行のインデックスから、必要なページ（1ページ=200件、最大50ページLRU保持）を動的に要求し、前後の近傍ページ（`p - 1` および `p + 1`）を両方向プリフェッチ。
+* **スコープ世代トークン (`scopeToken`)**: `syncScope(folderId, sort, filterKey)` でスコープ変更時にトークンを進め、高速なフォルダ・ソート・フィルタ切り替え中に遅延到着した旧スコープのレスポンスがキャッシュへ混入するレースコンディションを防止。
+* **副作用なし参照 (`peek`)**: 描画ループ内の `getImageByIndex` では Map の delete/set を行わない `peek(pageIndex)` を使用し、レンダリング中の LRU 書き換え負荷を排除。
+* **可視ページ限定再検証 (`revalidateActivePages`)**: カタログ更新や手動リフレッシュ時は最大50ページの一斉再取得を行わず、非表示キャッシュページを即座に破棄した上で現在表示中のアクティブページのみを再取得して `mergePageRecords` で差分マージ（未変更レコードは同一オブジェクト参照を維持して再デコードとチラつきを防止）。
 
 ### 2.4 しおり（ブックマーク）位置高精度復元アルゴリズム (`VirtualTimeline.tsx`, `BookmarkPopover.tsx`)
 * **ビューポート左上画像アンカー (`firstVisibleItem` / `imageIndex`)**:
@@ -193,22 +203,26 @@ src/
   * **DOM CSS ビューポート切り抜きと可視領域その場反転 (`getVisualCropRect` / `visualCropToSourceCrop`)**: 通常描画ではタイト外枠コンテナを `overflow-hidden` とし、内部の反転レイヤーへ `scale(flipH ? -1 : 1, flipV ? -1 : 1)` を適用した上でフル画像ラッパーを負オフセット配置する（Tailwind Preflight の `img { max-width: 100% }` による潰れを防止するため `maxWidth: "none", maxHeight: "none"` を明示）。これにより「切り抜かれた可視領域そのものをその場で反転」する直感的な挙動を実現しつつ、元画像およびキャッシュへの派生ファイル保存を行わない容量ゼロ設計を維持。
   * **再クリッピング時の位置不変展開と逆回転座標変換 (`screenPointToVisualNormalized`)**: 再クリッピング編集モード展開時は `getVisualCropRect` に基づき現在の可視切り抜き位置に一致させた状態で元画像全体を展開し（他アイテムに隠れないよう `zIndex` を一時引き上げ）、回転状態のアイテム上でも `screenPointToVisualNormalized` の逆回転変換により歪みなく矩形ドラッグ指定が可能。確定・リセット時は `computeCropUpdateWithPositionCompensation` が回転角を考慮した重心変位だけ基準座標 `(x, y)` を補償し、画像の画面位置がジャンプしないよう補正保存する。
   * **リサイズ時の左上角アンカー維持 (`computeResizedItemTransform`)**: 回転およびクロップ適用済みアイテムの右下リサイズ時は、ドラッグ開始時のスナップショットにおけるクロップ左上角ワールド座標を不変アンカーとして固定し、`scale` と基準座標 `(x, y)` を同時に更新する。PNG 1枚画像エクスポート（`moodboardExporter.ts`）も同じくクロップ中心回転と可視領域その場反転を Canvas 描画へ反映する。
-* **自動並び替え（Row-based Flow Packing）アルゴリズム (`handleAutoArrange`)**:
-  * **手動実行トリガー**: ユーザーが意図して重ねたりレイアウトした配置を勝手に破壊しないよう、上部コントロールバーの「📐 自動並び替え」ボタンからのみ明示的に実行。
-  * **実占有サイズの算出**:
-    * 各画像アイテムの幅・高さ（クロップ適用後の実効サイズ）: $W_i = \text{item.width} \times \text{item.scale} \times \text{eff.crop.w}$, $H_i = \text{item.height} \times \text{item.scale} \times \text{eff.crop.h}$（配置座標 `item.x, item.y` はクロップ枠左上が整列先 `(curX, curY)` に一致するよう逆算設定）
-    * 各付箋メモの幅・高さ: $W_n = \text{note.width}$, $H_n = \text{note.height}$
-  * **行ベース・フロー配置**:
-    * アイテム間隔（マージン）を $M = 28\text{px}$、行の最大幅ターゲットを $W_{\max} = 1800\text{px}$ と設定。
-    * アイテムを左から右へ順に並べ、現在の行幅 $+ W_k + M > W_{\max}$ となった場合に次行へ折り返し。
-    * 行内の最大高さ $\max(H_{\text{row}})$ にマージンを加算して次の行の Y 座標とし、すべての要素同士の重複（被り）を幾何学的に排除。
-    * 矩形の角の衝突や視認性低下を防ぐため、整列時に回転角（`rotation`）を 0° にリセット。
-  * **カメラの自動追従 (Zoom to Fit)**:
-    * 全整列要素の外接矩形 $[\min X, \max X] \times [\min Y, \max Y]$ を計算。
-    * キャンバスの表示領域（幅 $W_c$, 高さ $H_c$）と外接矩形寸法を比較し、全体が画面に収まるズーム率 $Z = \text{clamp}(0.9 \times \min(W_c / W_{\text{all}}, H_c / H_{\text{all}}), 0.2, 1.0)$ を算出。
-    * ビューポート中央に配置されるパン座標 $(P_x, P_y)$ を設定し、整列直後に全体像を俯瞰可能。
-  * **非同期一括永続化**:
-    * 整列後の新座標を `backendApi.updateBoardItem` および `backendApi.updateBoardNote` により SQLite DB へ一括永続化。
+* **グループ化アーキテクチャと低彩度カラー設計 (`moodboardGroup.ts`, `GroupActionBar.tsx`, `MoodboardCanvas.tsx`)**:
+  * **低彩度6色カラーパレット (`GROUP_COLOR_PALETTE`)**: イラストや写真資料の色彩・明度知覚を歪めないよう、半透明の低彩度カラー6色（`slate`, `warmGray`, `sage`, `steelBlue`, `mauve`, `sand`；背景 `fill` 不透明度 `0.10`、枠線 `border` 不透明度 `0.36`、ヘッダー背景 `headerBg` 不透明度 `0.18`）を定義。
+  * **動的バウンディングボックスと背面 Z 制御**: `computeGroupBounds(group, members)` は所属メンバーの `getRotatedEffectiveBounds` の和集合にパディング（`GROUP_PADDING_X = 16`, `GROUP_PADDING_BOTTOM = 16`, `GROUP_HEADER_HEIGHT = 32`, `GROUP_PADDING_TOP = 12`）を加えた外接枠を返す（メンバー0件時は `null`）。`computeGroupRenderZIndex(group, members)` は $\min(z_{\text{group}}, \min z_{\text{member}} - 1)$ を返し、常に所属メンバー画像の背面に枠を描画する。
+  * **明示的メンバー管理と暗黙編入の排除**: グループへの追加・作成・解除は、`GroupActionBar`（2枚以上選択時の「グループ化」ボタン）、キーボードショートカット（`Ctrl/Cmd+G`、`Ctrl/Cmd+Shift+G`）、およびコンテキストメニュー（`onAddToGroup`, `onCreateGroupFromItem`, `onRemoveFromGroup` → `set_board_items_group`）の明示操作に限定。通常の単体アイテムドラッグ終了時は `updateBoardItem(itemId, { x, y })` のみを呼び出し、グループ枠内へ画像をドラッグしても暗黙的にグループへ編入しない。
+  * **一括移動と Z 順序シフト**: グループ枠ドラッグ時は `computeGroupMoveUpdates(members, dx, dy)` で全メンバーに均一な平行移動を適用し、ドロップ時に `batchUpdateBoardLayout` で単一トランザクション保存。グループ全体の最前面／最背面移動は `computeGroupZShiftUpdates` によりメンバー間の相対上下関係を保ったまま一括更新する。
+* **2モード自動並び替えアルゴリズム (`moodboardLayout.ts`, `MoodboardToolbar.tsx`, `handleAutoArrange`)**:
+  * **手動実行トリガーとロック要素保護**: 上部ツールバー（`MoodboardToolbar.tsx`）の「並べ替え」メニューから `preserveSize`（サイズ維持で並べる）または `uniformWidth`（横幅を揃えて並べる）を選択した際のみ実行。`isLocked === true` の単独画像・メモ・グループ（およびロック済みメンバーを含むグループ）は `lockedBoxes` として固定保護し、移動可能ブロックはロック領域と重ならないよう `AUTO_LAYOUT_GAP = 28px` の余白を保って配置される。
+  * **モード1: サイズ維持で並べる (`preserveSize`)**:
+    * 単独画像は現在のクロップ適用後実効サイズを維持（回転角 0° リセット）。
+    * グループは `computeGroupBounds` で算出した外接枠を **1つの塊（`preserveGroup` ブロック）** として扱い、内部メンバーの相対座標・スケール・回転角を一切変更せず枠全体に同一の平行移動 `(dx, dy)` を適用。
+  * **モード2: 横幅を揃えて並べる (`uniformWidth` / 中央値基準・縦横比維持・グループ別途扱い)**:
+    * **横幅中央値 $W_{\text{med}}$ の算出 (`calculateMedianWidth`)**: 移動可能な全画像（単独画像＋移動可能グループ内の全メンバー画像）のクロップ適用後実効横幅を昇順ソートし、中央値（偶数時は中央2値の平均、下限 `MIN_EFFECTIVE_WIDTH_PX = 40px`）を算出。外れ値（極端に巨大な画像や微小アイコン）に引きずられない基準幅を決定する。
+    * **縦横比維持スケール算出 (`computeUniformWidthScale`)**: 各画像のクロップ適用後実効幅 `item.width * scale * eff.crop.w` が $W_{\text{med}}$ に一致する単一の等方 `scale` を算出し、縦横比（アスペクト比）を厳密に保持。
+    * **グループの別途扱い（全体幅を縮小しない内部パッキング）**: グループ枠全体を $W_{\text{med}}$ へ縮小することはせず、グループ内の各メンバー画像を個別に横幅 $W_{\text{med}}$（縦横比維持・回転角 0°）へ揃えた上で、グループ内部で重ならないようミニ行パッキング（`GROUP_INNER_GAP = 16px`、列数 $\min(4, \lceil\sqrt{n}\rceil)$）を実行してグループ枠寸法を再計算（`uniformGroup` ブロック）。
+    * **全体フローパッキング**: 単独画像ブロック・グループブロック・メモブロックを `zIndex` 昇順で行ベース・フローパッキングし、配置座標 `(item.x, item.y)` はクロップ左上角がターゲット座標に一致するよう逆算設定。
+  * **カメラの自動追従 (Zoom to Fit) と単一トランザクション一括保存**:
+    * 配置後の全要素（ロック済み要素およびグループ外枠を含む）の外接矩形 `overallBounds` を算出し、キャンバス中央へカメラ（`pan`, `zoom`）を自動フィット。
+    * 算出された `itemUpdates` と `noteUpdates` を `backendApi.batchUpdateBoardLayout` により単一 SQLite トランザクションで高速に一括永続化。
+  * **PNG 1枚画像エクスポートとの統合 (`moodboardExporter.ts`)**:
+    * `calculateMoodboardExportLayout` がグループ枠の外接矩形を含めて全体 AABB を拡張し、`renderMoodboardToPngBytes` が `computeGroupRenderZIndex` に従って所属メンバーの背面に低彩度角丸背景・枠線・ヘッダーバー・グループ名タイトルを Canvas 描画する。
 * **共通詳細情報パネル連携 (`ImageDetailPanel`)**:
   * タイムラインのビューアモーダルとムードボードのキャンバス右下で全く同一のコンポーネントを利用し、UI/UX の一貫性を担保。
   * 選択中画像の詳細をキーボードショートカット `I` またはアクションバーの「詳細情報」ボタンで即座に展開・格納。
@@ -264,28 +278,34 @@ src/
                   （HTTPスレッドは即解放され、次のAPI通信に影響を与えない）
   ```
 
-### 3.2 高速サムネイル生成パイプライン (`queue.rs`, `thumbnail.rs`)
-* **優先度ヒープキュー (Priority Queue)**:
-  * `High`: 現在画面に見えている画像セル
-  * `Mid`: 画面の周辺（先読み対象）
-  * `Low`: バックグラウンド自動補完（空き時間に全件走査生成）
-* **世代管理 (Generation Tracking)**:
-  * ユーザーがスクロールするたびに世代番号（`generation`）をインクリメント。
-  * 古い世代の待機要求は即座に破棄（パージ）され、現在見えている位置の画像に全 CPU リソースを集中。
-* **EXIF IFD1 内蔵サムネイル最優先抽出アルゴリズム**:
+### 3.2 高速サムネイル生成パイプライン＆カスタムプロトコル配信 (`protocol.rs`, `queue.rs`, `thumbnail.rs`, `state.rs`)
+* **`thumb://` カスタムプロトコルのメモリ直返却と `original://` ロック安全性 (`protocol.rs`)**:
+  * `handle_thumb_protocol` は、`TwoGenLookupCache`（2世代バケット方式の `thumb_lookup_cache`）と `ThumbBinaryLruCache` の双方がメモリヒットした場合、`tokio::task::spawn_blocking` を一切介さず非同期タスク上から即座に WebP バイト列を返却する。
+  * メモリミス時のみ単一の `spawn_blocking` 内で DB メタデータ確認・`thumbnails.db` 取得・実ファイル存在確認を実行し、新規生成完了時はワーカースレッドが格納したメモリキャッシュから直接返却することで二重の `thumb_store.get()` を排除。
+  * `handle_original_protocol` のオンアクセス更新検知では、`db.writer()` の Mutex ガードを `drop(conn)` で明示解放してから `bump_catalog_version()` を呼び出し、同一スレッドでの再ロックによる自己デッドロックを防止。
+* **`set_viewport` 事前ウォームアップと未生成限定キュー投入 (`commands.rs`, `queue.rs`)**:
+  * `set_viewport(visible_ids, nearby_ids)` は `repo::get_thumb_sources_with_status` で対象画像群の `ThumbSource` と `thumb_status` を一括取得し、`state.warm_thumb_lookup_cache` で直後の `thumb://` リクエスト向けにメモリキャッシュを事前ウォームアップする。
+  * 既に生成済み（`thumb_status == 1`）や失敗確定（`thumb_status == 2`）の画像を除外し、**未生成（`thumb_status == 0`）の画像のみ**を優先度ヒープキューへ投入する。投入後のヒープが空であれば `condvar.notify_all()` を呼ばず、不要なワーカースレッド起床を抑止する。
+  * ヒープ再構築時は、同一画像に対して既存の優先度・世代以上のジョブのみを `state.queued` に保持し、古い Low ジョブによる High/新世代の上書き（優先度逆転）を防止。
+* **優先度ヒープキューと `thumb-ready` 40ms バッチ通知 (`queue.rs`)**:
+  * `High`（現在画面内）、`Mid`（画面周辺先読み）、`Low`（バックグラウンド自動補完）の3段階優先度と世代番号（`generation`）で管理。Android 環境では `pipeline_resource_limits` によりワーカー上限4スレッド・デコードメモリ予算 128MB に自動抑制。
+  * High/Mid ジョブ完了時は、`thumbnails.db` への SQLite 書き込みより先にインメモリ LRU（`put_thumbnail_bytes`）への格納と待機中リクエストの即時解放（`waiter.send(true)`）を実行し、同時に専用ディスパッチャスレッド（`thumb-ready-emitter`）から **40ms バッチ**で Tauri イベント `"thumb-ready"`（ペイロード: `Vec<i64>`）をフロントエンドへ送信。フロントエンドは `thumbReadyBus.ts` を通じて該当 `imageId` を表示中の `GridCell` のみをピンポイントで即時再読込させる。
+  * `thumb_store.put` / `put_batch` が失敗した場合には `thumb_status = 1` へ更新せず整合性を保護。
+* **EXIF IFD1 内蔵サムネイル抽出と縮小先行・RGB8 高速エンコード (`thumbnail.rs`)**:
   ```text
   元画像ファイル (source_path)
        │
-       ├─ EXIF解析 (kamadak-exif)
-       │   └─ IFD1 に Tag::JPEGInterchangeFormat が存在するか？
-       │        ├─ [YES]: 内蔵サムネイルJPEGバイトを抽出
-       │        │         └─ 数MB〜数十MBの元画像フル展開を回避
-       │        │         └─ 内蔵JPEGを直接デコード・WebP化 (所要時間: 1〜3ms)
-       │        └─ [NO]: 元画像全体を制限付きリーダーで安全にデコード (フォールバック)
+       ├─ EXIF解析 (JPEG / TIFF 拡張子のみに限定して kamadak-exif を実行)
+       │   └─ IFD1 に Tag::JPEGInterchangeFormat (長辺 80px 以上) が存在するか？
+       │        ├─ [YES]: 内蔵サムネイルJPEGバイトを直接デコード (元画像フル展開を回避)
+       │        └─ [NO]: 元画像全体を制限付きリーダー (上限2億px / 256MB) で安全にデコード
        │
-       ├─ fast_image_resize による SIMD 縮小リサイズ
+       ├─ 縮小先行リサイズ: thread_local! の fast_image_resize::Resizer を再利用し、
+       │  回転前の元画像から目標サムネイル寸法 (短辺256px / 長辺上限512px) へ直接 SIMD 縮小
+       │  （透過なし画像は RGBA8 へ拡張せず RGB8 [U8x3] のまま縮小・エンコード）
+       ├─ 縮小後の小画像に対してのみ apply_orientation (回転・反転) を適用
        ├─ WebP lossy エンコード (品質 60.0)
-       └─ サムネイル専用DB (thumbnails.db) へ BLOB 格納 (WITHOUT ROWID)
+       └─ インメモリ LRU 即時格納 & サムネイル専用DB (thumbnails.db) へ BLOB 格納
   ```
 
 ### 3.3 自動差分走査＆アイドルウォッチャー＆孤立サムネイルGC (`walker.rs`, `watcher.rs`)
@@ -304,9 +324,10 @@ src/
 
 カタログデータは SQLite データベース（WAL モード）で管理されます。
 
-### 4.1 テーブル定義（SQLite Schema / Migration v11）
+### 4.1 テーブル定義（SQLite Schema / Migration v12）
 
-現在の DB スキーマバージョン（`PRAGMA user_version`）は **v11** である（`src-tauri/src/db/migrations.rs`）。
+現在の DB スキーマバージョン（`PRAGMA user_version`）は **v12** である（`src-tauri/src/db/migrations.rs`）。
+`catalog.db` および `thumbnails.db` ともに、接続初期化時は `PRAGMA page_size = 8192;` と `PRAGMA auto_vacuum = INCREMENTAL;` を `PRAGMA journal_mode = WAL;` より先に実行し、読み取り接続プールには軽量セマフォ（`ReaderSemaphore`、最大同時貸出数 16）を適用して高負荷時の接続・mmap スパイクを防止している。
 
 #### ① `meta` (カタログメタデータ: Migration v1)
 ```sql
@@ -332,24 +353,27 @@ CREATE TABLE IF NOT EXISTS watched_folders (
   * 監視フォルダに含まれない外部ドロップ画像およびクリップボード貼り付け画像は `folder_id = 0` として `images` テーブルに登録。
   * タイムライン一覧（`get_timeline_images`）、日別/フォルダ別サマリ（`get_timeline_summary`）、監視フォルダ一覧（`get_watched_folders`）、および全体サムネイル進捗（`get_thumb_progress`）では `folder_id > 0`（`f.id > 0`）をフィルタ条件とすることで、タイムラインへ混入させずに `thumb://` / `original://` プロトコルやフォーマットプラグイン機構を共通利用できる。
 
-#### ③ `images` (画像メタデータ: Migration v1 / v3 / v7 / v9)
+#### ③ `images` (画像メタデータ: Migration v1 / v3 / v7 / v9 / v12)
 ```sql
 CREATE TABLE IF NOT EXISTS images (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    folder_id       INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
-    file_path       TEXT NOT NULL UNIQUE,          -- 元ファイルの絶対パス（アーカイブ内は "zipパス!/エントリパス"）
-    file_size       INTEGER NOT NULL,              -- ファイルサイズ (バイト)
-    file_mtime      INTEGER NOT NULL,              -- ファイル更新日時 (UNIXエポック秒)
-    taken_at        INTEGER NOT NULL,              -- 撮影日時 (EXIFまたはmtime)
-    taken_at_source INTEGER NOT NULL DEFAULT 0,    -- 0: Exif, 1: mtime
-    width           INTEGER,                       -- 幅 (Orientation適用後)
-    height          INTEGER,                       -- 高さ (Orientation適用後)
-    orientation     INTEGER NOT NULL DEFAULT 1,    -- EXIF Orientation (1〜8)
-    format          TEXT,                          -- 拡張子 / フォーマット ('jpg', 'png' 等)
-    quick_hash      TEXT NOT NULL,                 -- BLAKE3 クイックハッシュ (サムネファイル名)
-    thumb_status    INTEGER NOT NULL DEFAULT 0,    -- 0: 未生成, 1: 生成済, 2: 失敗
-    indexed_at      INTEGER NOT NULL,              -- カタログ登録日時
-    source_url      TEXT                           -- Migration v9: Web画像ドロップ時の取得元URL
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id        INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
+    file_path        TEXT NOT NULL UNIQUE,          -- 元ファイルの絶対パス（アーカイブ内は "zipパス!/エントリパス"）
+    file_size        INTEGER NOT NULL,              -- ファイルサイズ (バイト)
+    file_mtime       INTEGER NOT NULL,              -- ファイル更新日時 (UNIXエポック秒)
+    taken_at         INTEGER NOT NULL,              -- 撮影日時 (EXIFまたはmtime)
+    taken_at_source  INTEGER NOT NULL DEFAULT 0,    -- 0: Exif, 1: mtime
+    width            INTEGER,                       -- 幅 (Orientation適用後)
+    height           INTEGER,                       -- 高さ (Orientation適用後)
+    orientation      INTEGER NOT NULL DEFAULT 1,    -- EXIF Orientation (1〜8)
+    format           TEXT,                          -- 拡張子 / フォーマット ('jpg', 'png' 等)
+    quick_hash       TEXT NOT NULL,                 -- BLAKE3 クイックハッシュ (サムネファイル名)
+    thumb_status     INTEGER NOT NULL DEFAULT 0,    -- 0: 未生成, 1: 生成済, 2: 失敗
+    indexed_at       INTEGER NOT NULL,              -- カタログ登録日時
+    source_url       TEXT,                          -- Migration v9: Web画像ドロップ時の取得元URL
+    is_archive_entry INTEGER NOT NULL DEFAULT 0,    -- Migration v12: アーカイブ内仮想エントリ ("!/") なら 1、通常ファイルは 0
+    taken_day        INTEGER NOT NULL DEFAULT 0,    -- Migration v12: taken_at.div_euclid(86400) によるUTCエポック日バケットキー
+    natural_sort_key TEXT NOT NULL DEFAULT ''       -- Migration v12: BINARY照合で自然順と一致する事前計算ソートキー
 );
 
 -- Migration v1
@@ -363,6 +387,19 @@ CREATE INDEX IF NOT EXISTS idx_images_filepath ON images (file_path ASC, id ASC)
 CREATE INDEX IF NOT EXISTS idx_images_filepath_desc ON images (file_path DESC, id DESC);
 -- Migration v7
 CREATE INDEX IF NOT EXISTS idx_images_folder_filepath ON images (folder_id, file_path ASC);
+-- Migration v12 (タイムライン高速化用部分インデックスおよび自然順ソートキーインデックス)
+CREATE INDEX IF NOT EXISTS idx_images_active_taken_at
+    ON images (taken_at DESC, id DESC) WHERE folder_id > 0 AND is_archive_entry = 0;
+CREATE INDEX IF NOT EXISTS idx_images_active_folder_taken_at
+    ON images (folder_id ASC, taken_at DESC, id DESC) WHERE folder_id > 0 AND is_archive_entry = 0;
+CREATE INDEX IF NOT EXISTS idx_images_active_taken_day
+    ON images (taken_day DESC) WHERE folder_id > 0 AND is_archive_entry = 0;
+CREATE INDEX IF NOT EXISTS idx_images_active_natural_sort_key
+    ON images (natural_sort_key ASC, id ASC) WHERE folder_id > 0 AND is_archive_entry = 0;
+CREATE INDEX IF NOT EXISTS idx_images_active_file_path
+    ON images (file_path ASC) WHERE folder_id > 0 AND is_archive_entry = 0;
+CREATE INDEX IF NOT EXISTS idx_images_folder_natural_sort_key
+    ON images (folder_id ASC, natural_sort_key ASC, id ASC);
 ```
 
 #### ④ `boards` (ムードボード: Migration v2)
@@ -379,7 +416,7 @@ CREATE TABLE IF NOT EXISTS boards (
 );
 ```
 
-#### ⑤ `board_items` (ボード配置アイテム: Migration v2 / v4)
+#### ⑤ `board_items` (ボード配置アイテム: Migration v2 / v4 / v12)
 ```sql
 CREATE TABLE IF NOT EXISTS board_items (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -401,11 +438,29 @@ CREATE TABLE IF NOT EXISTS board_items (
     flip_h     INTEGER NOT NULL DEFAULT 0, -- Migration v4
     flip_v     INTEGER NOT NULL DEFAULT 0, -- Migration v4
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    group_id   INTEGER REFERENCES board_groups(id) ON DELETE SET NULL -- Migration v12
 );
 
 CREATE INDEX IF NOT EXISTS idx_board_items_board_id ON board_items (board_id);
 CREATE INDEX IF NOT EXISTS idx_board_items_image_id ON board_items (image_id);
+CREATE INDEX IF NOT EXISTS idx_board_items_group_id ON board_items (group_id); -- Migration v12
+```
+
+#### ⑤-b `board_groups` (ムードボードアイテムグループ: Migration v12)
+```sql
+CREATE TABLE IF NOT EXISTS board_groups (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL DEFAULT '',
+    color      TEXT NOT NULL DEFAULT 'slate', -- 低彩度カラーパレット識別子 ('slate', 'warmGray', 'sage', 'steelBlue', 'mauve', 'sand')
+    z_index    INTEGER NOT NULL DEFAULT 0,
+    is_locked  INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_groups_board_id ON board_groups (board_id);
 ```
 
 #### ⑥ `board_notes` (ボード配置テキストメモ: Migration v5)
@@ -1375,15 +1430,16 @@ flowchart TD
   * モバイルブラウザや Android WebView のソフトキーボード表示・システムバー伸縮時にレイアウト下端が見切れる問題を抑止するため、`index.html` および `App.tsx` ルートコンテナへ `h-screen !h-[100dvh]` を適用し、`100vh` フォールバックを保ちつつ `100dvh` を優先有効化する。
 
 ### 20.2 フローティングメニュー画面内クランプ設計 (`src/utils/menuPosition.ts`)
-* **配置計算モジュール (`computeFloatingMenuPosition`, `readViewportMetrics`)**:
-  * ポップアップおよびコンテキストメニューがビューポート外へはみ出す問題を解消するため、純粋計算モジュール `menuPosition.ts` を導入（`menuPosition.test.ts` で 10 ケースを単体検証）。
+* **配置計算モジュール (`computeFloatingMenuPosition`, `computeSubmenuPosition`, `readViewportMetrics`)**:
+  * ポップアップおよびコンテキストメニューがビューポート外へはみ出す問題を解消するため、純粋計算モジュール `menuPosition.ts` を導入（`menuPosition.test.ts` で本体・サブメニュー配置を単体検証）。
   * `readViewportMetrics` は `window.visualViewport`（未対応時は `innerWidth` / `innerHeight` フォールバック）および CSS 安全領域変数 `--sat`, `--sar`, `--sab`, `--sal`（`ViewportSafeArea`）を取得する。
   * `computeFloatingMenuPosition`（入力型 `FloatingMenuPositionInput` / 戻り値型 `FloatingMenuPositionResult`）は既定の画面端余白 `padding = 12`、許容最大寸法の下限 `MIN_MAX_WIDTH = 160` / `MIN_MAX_HEIGHT = 120` を基準に、セーフエリアを除いた利用可能領域（`availLeft/Top/Right/Bottom`）内へ座標 `(x, y)` をクランプし、`{ x, y, maxWidth, maxHeight, needsScroll, submenuPlacement }`（`"right" | "left" | "inline"`）を算出する（`submenuPlacement` はコンパクト時は `"inline"`、通常時は右・左の空き領域に応じて `"right"` → `"left"` → `"inline"` を選択し、`menuHeight > maxHeight` 時は `needsScroll = true`）。
+  * `computeSubmenuPosition`（入力型 `SubmenuPositionInput` / 戻り値型 `SubmenuPositionResult` / 起点矩形 `SubmenuAnchorRect`）は親メニュー行の矩形 `anchorRect` と実測サブメニュー寸法・優先方向 `preferredPlacement`（`"right" | "left"`）・既定余白 `padding = 12` / `gap = 4`・下限 `MIN_MAX_WIDTH = 160` / `MIN_MAX_HEIGHT = 120` を基準に、優先方向へ収まる場合はそのまま配置し、収まらず反対側へ収まる場合は自動反転、両方不足時は利用可能幅の広い側を選択して `[availLeft, Math.max(availLeft, availRight - effW)]` にクランプする。縦座標 `y` も `[availTop, Math.max(availTop, availBottom - effH)]` へクランプし、`submenuHeight > maxHeight` 時は `needsScroll = true` を返す。
 
 ### 20.3 ボトムシート型コンテキストメニュー＆タイムライン・ポップオーバー最適化
 * **コンテキストメニュー (`src/components/ContextMenu/ContextMenu.tsx`)**:
-  * **モバイル（`isCompact` 時）**: タイムライン・ムードボードの種別を問わずボトムシート UI として表示する。背景バックドロップ（`fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-end justify-center`）で背面へのタップ貫通を抑止し、ドラッグハンドル付き固定ヘッダー＋ `max-h-[75dvh]` のスクロール領域（`overflow-y-auto flex-1 overscroll-contain`）、`min-h-[44px]` の操作ボタン、下部セーフエリア余白（`paddingBottom: max(0.75rem, var(--sab))`）を適用。類似画像検索エンジン選択は横はみ出しを防ぐインラインアコーディオンとしてシート内で展開する。
-  * **デスクトップ**: `useLayoutEffect` と `ResizeObserver` でメニュー実寸を追跡し、`computeFloatingMenuPosition` + `readViewportMetrics` の結果を `style={{ left, top, maxWidth, maxHeight }}` ＋ `overflow-y-auto` で適用、`submenuPlacement`（`"right"` / `"left"` / `"inline"`）に応じてサブメニュー展開方向を切り替える。`handleScroll` ではメニュー内部スクロールによる意図しない閉じを除外する。
+  * **モバイル（`isCompact` 時）**: タイムライン・ムードボードの種別を問わずボトムシート UI として表示する。背景バックドロップ（`fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-end justify-center`）で背面へのタップ貫通を抑止し、ドラッグハンドル付き固定ヘッダー＋ `max-h-[75dvh]` のスクロール領域（`overflow-y-auto flex-1 overscroll-contain`）、`min-h-[44px]` の操作ボタン、下部セーフエリア余白（`paddingBottom: max(0.75rem, var(--sab))`）を適用。類似画像検索エンジン選択・グループ追加は横はみ出しを防ぐインラインアコーディオンとしてシート内で展開する。
+  * **デスクトップ**: `useLayoutEffect` と `ResizeObserver` で親メニュー実寸を追跡し、`computeFloatingMenuPosition` + `readViewportMetrics` の結果を `style={{ left, top, maxWidth, maxHeight }}` ＋ `overflow-y-auto` で適用、`submenuPlacement`（`"right"` / `"left"` / `"inline"`）に応じてサブメニュー展開方向を切り替える。親メニュー位置計算 `useLayoutEffect` の依存配列からは横展開サブメニュー開閉状態を除外して親メニューの座標・寸法を不変に保つ。横展開時（`!isCompact && effectiveSubmenuPlacement !== "inline"`）の「グループに追加」「類似画像をWeb検索」サブメニューは、親メニューの `backdrop-blur-md` ＋ `overflow-y-auto` が `position: fixed` の包含ブロックになって振動ループを引き起こすのを防ぐため、`createPortal(..., document.body)`（`z-[60]`）で親メニュー外へ描画する。専用 `useLayoutEffect` で親行 `getBoundingClientRect()` と `activeSubmenuRef` 実寸から `computeSubmenuPosition()` を算出して配置し（初回未計測時は `left: -9999px; top: -9999px; visibility: hidden` でチラつき防止）、親メニューの `scroll` 購読による追従再計算および親行が可視枠外へ出た際の自動クローズを行う。また `isInsideMenuTree` 判定により `handlePointerDown` / `handleScroll` で Portal 側サブメニュー内のクリックやスクロールを除外し、ホバー離脱の遅延クローズは `180ms` とする。
   * **タイムライン画像メニューからの選択トグル**: `!boardCtx && contextMenu.record` 時に `toggleSelectImageId` を実行するメニュー項目（`contextMenu.selectImage` / `contextMenu.deselectImage`、3言語対応）を追加し、450ms 長押しメニューからそのまま複数選択へ移行できるようにした。
 * **ツールバー・ポップオーバー・ステータスバー・モーダル群**:
   * **複数選択アクションバー (`VirtualTimeline.tsx`)**: モバイル時は `max-w-[calc(100vw-1rem)] flex-wrap justify-center gap-1.5 px-2.5 py-1.5` で折り返し対応し、区切り線を省略。
@@ -1399,6 +1455,46 @@ flowchart TD
 * **詳細画像ビューア (`ImageViewerModal.tsx`)**:
   * **コンパクトヘッダー（5ボタン構成）**: 上部ツールバー左側を `min-w-0 flex-1 overflow-hidden` + ファイル名 `truncate` とし、右側アクション群は `isCompact` 時に `gap-1` の5ボタン（回転・情報・ボード追加・⋮ メニュー・閉じる）へ整理（等倍／フィット切替はダブルタップ等で操作し、左右／上下反転および等倍ボタンはデスクトップ表示時またはキーボードショートカット `H` / `V` / `1` 等で操作）。
   * **左右端ゾーン抑止**: `isCompact` 時は左右端クリック遷移エリアを非表示とし、ピンチやスワイプとの誤作動を防ぐ。
+
+---
+
+## 21. タイムライン高速化・DB Migration v12・ムードボードグループ化＆サイズ統一整列・信頼性強化設計
+
+### 21.1 DB Migration v12 スキーマ拡張とインデックス指向クエリ (`migrations.rs`, `repo.rs`, `plugins/runtime.rs`)
+* **自然順ソートキー (`compute_natural_sort_key`) と部分インデックス**:
+  * `ORDER BY file_path COLLATE NATURALSORT` は SQLite の B-Tree インデックスを使用できず該当全行の動的比較ソートが発生するため、`images` テーブルに `natural_sort_key TEXT NOT NULL DEFAULT ''`、`is_archive_entry INTEGER NOT NULL DEFAULT 0`、および `taken_day INTEGER NOT NULL DEFAULT 0`（`taken_at.div_euclid(86400)`）を追加し、Migration v12 適用時および `walker.rs` / `repo.rs` の UPSERT 時に設定する。
+  * `compute_natural_sort_key` は数字列の有意桁数タグ・先頭ゼロ除去後数字列・先頭ゼロ数タグと ASCII 小文字化を事前エンコードすることで、通常の `BINARY` 照合とゼロアロケーション自然順比較 `compare_natural` の順序を完全一致させる。
+  * `WHERE folder_id > 0 AND is_archive_entry = 0` を条件とする部分インデックス5本（`idx_images_active_taken_at`, `idx_images_active_folder_taken_at`, `idx_images_active_taken_day`, `idx_images_active_natural_sort_key`, `idx_images_active_file_path`）および `idx_images_folder_natural_sort_key` により、通常タイムラインでの `NOT GLOB '*!/*'` フルスキャンを排除。
+* **サマリ集計・タグ AND・しおり解決・フォルダ階層の計算量削減 (`repo.rs`)**:
+  * `get_timeline_summary_filtered`: `TakenAtDesc` / `TakenAtAsc` / `Folder` ソート時に個別の `SELECT COUNT(*)` を廃止し、`taken_day`（またはフォルダ）グループ集計バケットの `count` 合計から `total` を算出。
+  * タグ AND 絞り込み: タグ数分の `EXISTS` 相関サブクエリ連鎖を `id IN (SELECT it.image_id FROM image_tags it WHERE it.tag_id IN (...) GROUP BY it.image_id HAVING COUNT(DISTINCT it.tag_id) = ?)` へ集約。
+  * `resolve_bookmark_target`: 全件 `SELECT id` 走査を廃止し、対象画像のソートキー取得後に先行レコード数を単一の `SELECT COUNT(*)` で求める $O(\log N)$ アルゴリズムへ刷新。
+  * `get_folder_hierarchy`: スキャン済みフォルダ（`last_scanned_at IS NOT NULL`）における毎回の `WalkDir` ディスク走査を廃止し、DB 内の `file_path` から階層ツリーを高速構築。また Windows バックスラッシュ区切り下のサブフォルダ範囲検索上限を `'\\'` (ASCII 92) の次文字である `']'` (ASCII 93) へ修正。
+
+### 21.2 サムネイルパイプライン・2世代キャッシュ・`thumb-ready` イベントバス (`state.rs`, `protocol.rs`, `queue.rs`, `thumbnail.rs`, `thumbReadyBus.ts`)
+* **2世代バケットキャッシュ (`TwoGenLookupCache`) と事前ウォームアップ**:
+  * `thumb_lookup_cache` を `current` / `prev` の2世代バケット方式（合計上限 PC: 20,000件 / Android: 5,000件）とし、上限到達時の全件 `clear()` による SQLite フォールバックストームを解消。
+  * `set_viewport(visible_ids, nearby_ids)` 時に `get_thumb_sources_with_status` でメタデータを `TwoGenLookupCache` へ一括ウォームアップし、`thumb_status == 0` の未生成画像のみをパイプラインへ投入。
+* **High/Mid 先行解放と `thumb-ready` 40ms バッチイベント**:
+  * `process_high_mid_job` は WebP 生成直後にインメモリ LRU 格納（`put_thumbnail_bytes`）と待機リクエスト解放（`waiter.send(true)`）を完了させてから `thumbnails.db` への書き込みを行い、`thumb-ready-emitter` スレッドが 40ms バッチで `"thumb-ready"`（`Vec<i64>`）を `app.emit` する。
+  * フロントエンドでは `useBackendEvents.ts` が `"thumb-ready"` を受信して `emitThumbReadyBatch(ids)`（`src/lib/thumbReadyBus.ts`）を呼び出し、`subscribeThumbReady(record.id, ...)` を購読している未ロード／エラー状態の `GridCell` のみが他セルの再レンダリングを伴わずに即座に画像を再読込する。
+
+### 21.3 ムードボードグループ化・一括レイアウト更新 IPC 契約 (`models.rs`, `commands.rs`, `repo.rs`, `ipc.ts`, `board.ts`)
+* **`ts-rs` 出力先の統一**: `models.rs`, `settings.rs`, `plugins/manifest.rs` の全 `#[ts(export)]` 出力先を `../../src/types/generated/` に統一し、旧 `src-tauri/src/types/generated/` を廃止。
+* **明示的 `null` 解除対応デシリアライザ (`deserialize_double_option`)**: `UpdateBoardItemPayload.group_id` を `Option<Option<i64>>` とし、JSON キー未指定（`None`＝変更なし）、明示 `null`（`Some(None)`＝グループ解除）、数値指定（`Some(Some(id))`＝グループ所属変更）を厳密に区別。アイテム移動・解除・削除によりメンバーが 0 件となったグループは `delete_groups_if_empty` により同一トランザクション内で自動削除される。
+* **新規 Tauri IPC コマンド（6本）**:
+  * `get_board_groups(boardId: number): Promise<BoardGroup[]>` — 指定ボードのグループ一覧を `z_index ASC, id ASC` で取得。
+  * `create_board_group(boardId: number, payload: CreateBoardGroupPayload): Promise<BoardGroup>` — 新規グループを作成し、`itemIds` の所属グループを更新（移動元の空グループは自動削除）。
+  * `update_board_group(id: number, payload: UpdateBoardGroupPayload): Promise<{ success: boolean }>` — グループの名前・低彩度カラー・Zインデックス・ロック状態を部分更新。
+  * `delete_board_group(id: number): Promise<{ success: boolean }>` — 所属アイテムの `group_id` を `NULL` へ解除した上でグループを削除。
+  * `set_board_items_group(itemIds: number[], groupId: number | null): Promise<{ success: boolean }>` — 複数アイテムの所属グループを一括設定または解除（空グループ自動削除含む）。
+  * `batch_update_board_layout(payload: BatchUpdateBoardLayoutPayload): Promise<{ success: boolean }>` — アイテム・メモ・グループの座標・スケール・回転・Z順等の変更を単一 SQLite トランザクションで一括永続化。
+
+### 21.4 クロスプラットフォーム信頼性・セキュリティ強化 (`walker.rs`, `commands.rs`, `extractor.rs`, `useWindowState.ts`, Android / ビルドスクリプト)
+* **パス正規化と実在ファイル保護 (`walker.rs`)**: Windows の拡張 UNC パス（`\\?\UNC\server\share` → `\\server\share`）正規化およびケースインセンシティブな `is_sub_directory` 判定を実装。Cleanup フェーズでは `!Path::new(path).exists()` を確認し、プラグイン一時無効化時などにディスク上に実在するファイルの DB レコードやタグ・ボード参照が CASCADE 削除されるのを防止。
+* **Zip Slip / パストラバーサル防止 (`commands.rs`)**: `install_plugin_from_path` を外部コマンド非依存の Rust `zip::ZipArchive` + `entry.enclosed_name()` 検証へ移行し、`open_archive_folder_core` に `resolve_archive_path_within_root` を導入して監視フォルダ外へのパストラバーサルを遮断。また `trash_file` 等では `is_quick_hash_referenced_elsewhere` で他画像の参照有無を確認してからサムネイルキャッシュを削除。
+* **プラグイン実行・トレイ常駐・ウィンドウ状態整合**: Windows での CLI プラグイン実行時に `CREATE_NO_WINDOW (0x0800_0000)` を付与し、動的ライブラリのロード結果（失敗含む）をキャッシュ。`AppState.stay_in_tray`（`Arc<AtomicBool>`）で設定変更とウィンドウクローズ挙動を即時同期し、終了時に `thumb_pipeline.shutdown()` を実行。Tauri 環境では `useWindowState.ts` の論理ピクセル保存を無効化して Rust 側の物理ピクセル保存（最大化時は非最大化サイズを保持）へ一元化。
+* **Android & ビルドスクリプト (`AndroidMediaPlugin.kt`, `MainActivity.kt`, `build-plugins.mjs`, `build-android.mjs`)**: `openFolder` の `Uri.encode(relPath)` による `%2F` エンコード修正、起動時 `extractAssetsPlugins` の既存プラグイン上書き防止、`CARGO_TARGET_DIR` 尊重、および macOS / Linux 環境向けの SDK / NDK / `JAVA_HOME` 探索・ホストツールチェイン自動選択を実装。
 
 
 

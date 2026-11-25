@@ -32,8 +32,9 @@ export const TimelineScrubber: React.FC<TimelineScrubberProps> = ({
   const [currentInfo, setCurrentInfo] = useState<{ label: string; index: number } | null>(null);
 
   const isDraggingRef = useRef(false);
+  const rafIdRef = useRef<number | null>(null);
 
-  // コンテナのスクロール位置を監視してつまみ位置を更新
+  // コンテナのスクロール位置を監視してつまみ位置を更新（rAF スロットリング + O(1) 行参照）
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -47,34 +48,37 @@ export const TimelineScrubber: React.FC<TimelineScrubberProps> = ({
         const hRatio = Math.max(0.04, Math.min(0.3, clientHeight / scrollHeight));
         setThumbHeightRatio(hRatio);
 
-        // 現在位置の情報（日付・インデックス）を推計
+        // 現在位置の情報（日付・インデックス）を row.day から O(1) で直接参照
         const approxRowIdx = Math.floor(ratio * (rows.length - 1));
         const row = rows[approxRowIdx];
         if (row) {
-          if (row.kind === "header") {
-            setCurrentInfo({ label: row.day, index: 0 });
-          } else {
-            // 直近のヘッダー日付を探す
-            let day = "";
-            for (let i = approxRowIdx; i >= 0; i--) {
-              if (rows[i]?.kind === "header") {
-                day = (rows[i] as { day: string }).day;
-                break;
-              }
-            }
-            setCurrentInfo({ label: day, index: row.startIndex });
-          }
+          setCurrentInfo({
+            label: row.day,
+            index: row.kind === "header" ? 0 : row.startIndex,
+          });
         }
       }
     };
 
+    const scheduleUpdate = () => {
+      if (rafIdRef.current !== null) return;
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        updateThumb();
+      });
+    };
+
     updateThumb();
-    el.addEventListener("scroll", updateThumb, { passive: true });
-    window.addEventListener("resize", updateThumb);
+    el.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate);
 
     return () => {
-      el.removeEventListener("scroll", updateThumb);
-      window.removeEventListener("resize", updateThumb);
+      el.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
     };
   }, [containerRef, rows]);
 

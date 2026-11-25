@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -75,7 +75,7 @@ export const ImageViewerModal: React.FC = () => {
       : null;
 
   // 前後への移動処理
-  const handlePrev = async () => {
+  const handlePrev = useCallback(async () => {
     if (activeImageIndex !== null && activeImageIndex > 0) {
       const nextIndex = activeImageIndex - 1;
       const rec = await ensureIndex(nextIndex);
@@ -83,9 +83,9 @@ export const ImageViewerModal: React.FC = () => {
         setViewerIndex(rec.id, nextIndex);
       }
     }
-  };
+  }, [activeImageIndex, ensureIndex, setViewerIndex]);
 
-  const handleNext = async () => {
+  const handleNext = useCallback(async () => {
     if (activeImageIndex !== null && activeImageIndex < totalImages - 1) {
       const nextIndex = activeImageIndex + 1;
       const rec = await ensureIndex(nextIndex);
@@ -93,7 +93,7 @@ export const ImageViewerModal: React.FC = () => {
         setViewerIndex(rec.id, nextIndex);
       }
     }
-  };
+  }, [activeImageIndex, totalImages, ensureIndex, setViewerIndex]);
 
   useViewerGestures(containerRef, imgRef, {
     onNext: handleNext,
@@ -111,7 +111,7 @@ export const ImageViewerModal: React.FC = () => {
 
   // 回転後の元画像解像度とコンテナ寸法から原寸ピクセル等倍（1:1）ズーム率を算出
   // 変更理由: フィット表示（縮小）から元画像の本来のピクセル解像度で細部をクリアに確認できるようにするため
-  const get100PercentZoom = (): number => {
+  const get100PercentZoom = useCallback((): number => {
     const el = containerRef.current;
     const img = imgRef.current;
     if (!el) return 2.0;
@@ -129,7 +129,7 @@ export const ImageViewerModal: React.FC = () => {
 
     // 元画像の1ピクセル = 画面の1ピクセルとなるスケール
     return Math.max(1.2, Math.min(16, 1.0 / fitScale));
-  };
+  }, [detail?.width, detail?.height, transform.rotation]);
 
   // 右クリック時のコンテキストメニュー起動
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -158,30 +158,43 @@ export const ImageViewerModal: React.FC = () => {
     }
   };
 
-  // 画像切り替え時に詳細メタデータを取得
+  // 画像切り替え時に原寸ロード状態をリセット
   useEffect(() => {
-    if (!activeImageId) return;
     setOriginalLoaded(false);
     setOriginalError(false);
-
-    backendApi
-      .getImageDetail(activeImageId)
-      .then((d) => setDetail(d))
-      .catch((err) => console.error("画像詳細取得失敗:", err));
+    if (!activeImageId) {
+      setDetail(null);
+    }
   }, [activeImageId]);
 
-  // タグ更新時やカタログ変更時に現在の画像詳細を再取得してタグバッジを即時更新
+  // 画像切り替え・カタログ更新・タグ編集時に現在の画像詳細を単一呼び出し＋キャンセルガードで取得
+  // 変更理由: 従来の2重 getImageDetail 呼び出しを統合してIPC負荷を半減し、高速切替時の古い応答による上書きを防止する
   useEffect(() => {
     if (!activeImageId || !isViewerOpen) return;
+    let cancelled = false;
+
     backendApi
       .getImageDetail(activeImageId)
-      .then((d) => setDetail(d))
-      .catch(() => {});
+      .then((d) => {
+        if (!cancelled) {
+          setDetail(d);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error("画像詳細取得失敗:", err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeImageId, isViewerOpen, catalogVersion, isTagEditModalOpen]);
 
   // 前後の画像プリロード（アーカイブ連続読書時の快適性を高めるため2ページ先まで先読み）
   useEffect(() => {
     if (activeImageIndex === null) return;
+    let cancelled = false;
     const preloadIndices = [
       activeImageIndex - 1,
       activeImageIndex + 1,
@@ -195,7 +208,7 @@ export const ImageViewerModal: React.FC = () => {
           img.src = getOriginalImageUrl(rec.id, rec.rev);
         } else {
           ensureIndex(idx).then((r) => {
-            if (r) {
+            if (!cancelled && r) {
               const img = new Image();
               img.src = getOriginalImageUrl(r.id, r.rev);
             }
@@ -203,6 +216,9 @@ export const ImageViewerModal: React.FC = () => {
         }
       }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [activeImageIndex, totalImages, getImageByIndex, ensureIndex]);
 
 
@@ -213,16 +229,19 @@ export const ImageViewerModal: React.FC = () => {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       // 入力フォーム等フォーカス中は無視
-      if (["INPUT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement).tagName)) return;
 
       // Ctrl + C / Cmd + C で表示中の画像本体をクリップボードへコピー
-      if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C")) {
         if (activeImageId) {
           e.preventDefault();
           copyImageWithToast({ imageId: activeImageId, filePath: detail?.filePath });
         }
         return;
       }
+
+      // Ctrl / Cmd / Alt 押下時は単キーショートカットを誤発火させない（例: Ctrl+R, Alt+← 等を保護）
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       switch (e.key) {
         case "ArrowLeft":
@@ -293,9 +312,12 @@ export const ImageViewerModal: React.FC = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
     isViewerOpen,
-    activeImageIndex,
-    totalImages,
-    transform,
+    activeImageId,
+    detail?.filePath,
+    transform.zoom,
+    handlePrev,
+    handleNext,
+    get100PercentZoom,
     closeViewer,
     rotateClockwise,
     rotateCounterClockwise,
@@ -334,6 +356,7 @@ export const ImageViewerModal: React.FC = () => {
     <div className="fixed inset-0 z-50 bg-black/95 flex flex-col select-none">
       {/* 上部ツールバー */}
       <div
+        data-viewer-overlay="true"
         className="flex items-center justify-between gap-2 px-4 py-3 bg-gradient-to-b from-black/80 to-transparent z-10 text-white"
         style={{
           paddingTop: "calc(0.75rem + var(--sat))",
@@ -409,7 +432,7 @@ export const ImageViewerModal: React.FC = () => {
           {currentRecord && (
             <button
               onClick={handleMoreButtonClick}
-              title={t("viewer.moreActionsTooltip") || "メニュー"}
+              title={t("viewer.moreActionsTooltip")}
               className="p-2 hover:bg-white/10 rounded-full transition text-textSecondary hover:text-white"
             >
               <MoreVertical className="w-5 h-5" />
@@ -512,6 +535,7 @@ export const ImageViewerModal: React.FC = () => {
       {/* 詳細情報パネル (フォーマット・可逆/非可逆・圧縮率対応) */}
       {showInfo && detail && (
         <div
+          data-viewer-overlay="true"
           style={{
             right: "calc(1rem + var(--sar))",
             bottom: "calc(1rem + var(--sab))",

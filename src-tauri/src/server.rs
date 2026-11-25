@@ -1093,9 +1093,9 @@ fn handle_http_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
                             struct AddItemsReq { image_ids: Vec<i64> }
                             match serde_json::from_str::<AddItemsReq>(&body_str) {
                                 Ok(req) => {
-                                    let writer = state.db.writer();
+                                    let mut writer = state.db.writer();
                                     let now = chrono::Utc::now().timestamp();
-                                    match crate::db::repo::add_board_items(&writer, board_id, &req.image_ids, now) {
+                                    match crate::db::repo::add_board_items(&mut writer, board_id, &req.image_ids, now) {
                                         Ok(items) => json_response(&items, 200),
                                         Err(e) => error_response(AppError::from(e), 500),
                                     }
@@ -1174,9 +1174,9 @@ fn handle_http_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
                             let _ = request.as_reader().read_to_string(&mut body_str);
                             match serde_json::from_str::<crate::models::UpdateBoardPayload>(&body_str) {
                                 Ok(payload) => {
-                                    let writer = state.db.writer();
+                                    let mut writer = state.db.writer();
                                     let now = chrono::Utc::now().timestamp();
-                                    match crate::db::repo::update_board(&writer, id, &payload, now) {
+                                    match crate::db::repo::update_board(&mut writer, id, &payload, now) {
                                         Ok(_) => json_response(&serde_json::json!({ "success": true }), 200),
                                         Err(e) => error_response(AppError::from(e), 500),
                                     }

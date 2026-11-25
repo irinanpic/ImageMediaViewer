@@ -1,17 +1,26 @@
 import { useEffect, useRef } from "react";
 import { backendApi } from "../lib/ipc";
+import { isTauriEnvironment } from "../lib/thumbUrl";
 import type { WindowState } from "../types/generated/WindowState";
 
 /**
  * 独立ウィンドウのサイズ・位置・最大化状態を監視し、バックエンドへ永続化するフック
  *
- * 変更理由: アプリを閉じて開き直した際に、前回の画面サイズ・位置・最大化状態を忠実に復元し、
- * ネイティブアプリと同様の快適な使い心地を提供するため。
+ * 変更理由: Tauri環境では Rust 側で正確な物理ピクセル（HiDPI 対応・最大化前の復元サイズ保護）を
+ * 保存しているため、JS 側から論理ピクセルで上書き保存（HiDPI 縮小および Android 環境での誤呼出）
+ * しないように抑止する。非 Tauri フォールバック環境でのみ従来どおり保存を行う。
+ *
+ * @return なし
  */
 export function useWindowState() {
   const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    // Tauri環境では Rust 側の物理ピクセル保存に委譲し、論理px上書きとAndroid誤呼出を防止
+    if (isTauriEnvironment()) {
+      return;
+    }
+
     // 状態を収集してバックエンドに保存する関数
     const persistWindowState = () => {
       // 最小化中や非表示中は保存しない

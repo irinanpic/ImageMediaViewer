@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Check, ImageOff, Layers, Loader2, PenTool } from "lucide-react";
 import { backendApi } from "../../lib/ipc";
+import { subscribeThumbReady } from "../../lib/thumbReadyBus";
 import { getThumbnailUrl } from "../../lib/thumbUrl";
 import { useTranslation } from "../../locales";
 import { useAppStore } from "../../store";
@@ -29,7 +30,6 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
   ({ record, globalIndex, isScrollingFast, size }) => {
     const { t } = useTranslation();
     const openViewer = useAppStore((state) => state.openViewer);
-    const selectedCellIndex = useAppStore((state) => state.selectedCellIndex);
     const setSelectedCellIndex = useAppStore((state) => state.setSelectedCellIndex);
     const toggleSelectImageId = useAppStore((state) => state.toggleSelectImageId);
     const timelineRefreshTick = useAppStore((state) => state.timelineRefreshTick);
@@ -38,7 +38,6 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
     const updateFilterState = useAppStore((state) => state.updateFilterState);
     const setCurrentView = useAppStore((state) => state.setCurrentView);
     const refreshTimeline = useAppStore((state) => state.refreshTimeline);
-    const timelineSort = useAppStore((state) => state.timelineSort);
     const setTimelineSort = useAppStore((state) => state.setTimelineSort);
     const setFolderHierarchy = useAppStore((state) => state.setFolderHierarchy);
 
@@ -55,9 +54,11 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
 
     const [isOpeningArchive, setIsOpeningArchive] = useState(false);
 
-    const isFocused = selectedCellIndex === globalIndex;
+    // 変更理由: 選択インデックス変更時に全セルが再レンダリングされるのを防ぐため boolean セレクタを使用
+    const isFocused = useAppStore((state) => state.selectedCellIndex === globalIndex);
+    // 変更理由: selectedImageIdSet による O(1) 判定でセル数増加時の選択判定コストを最小化
     const isMultiSelected = useAppStore((state) =>
-      record ? state.selectedImageIds.includes(record.id) : false
+      record ? state.selectedImageIdSet.has(record.id) : false
     );
     const thumbUrl = record ? getThumbnailUrl(record.id, record.rev) : "";
     const isCached = thumbUrl ? loadedThumbUrls.has(thumbUrl) : false;
@@ -67,13 +68,39 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
     const [isLoaded, setIsLoaded] = useState(isCached);
     const [reloadTick, setReloadTick] = useState(0);
 
-    // 画像IDが変わった場合は状態をリセット
+    const retryTimerRef = React.useRef<number | null>(null);
+    const isLoadedRef = React.useRef(isLoaded || isCached);
+    const hasErrorRef = React.useRef(hasError);
+    isLoadedRef.current = isLoaded || isCached;
+    hasErrorRef.current = hasError;
+
+    // 画像IDが変わった場合は状態と進行中リトライタイマーをリセット
     React.useEffect(() => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       setRetryCount(0);
       setHasError(false);
       setReloadTick(0);
       setIsLoaded(thumbUrl ? loadedThumbUrls.has(thumbUrl) : false);
     }, [record?.id, thumbUrl]);
+
+    // バックエンドからの thumb-ready 通知を受信したら未ロード／エラーセルを即座に再読込
+    React.useEffect(() => {
+      if (!record?.id) return;
+      return subscribeThumbReady(record.id, () => {
+        if (!isLoadedRef.current || hasErrorRef.current) {
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
+          setRetryCount(0);
+          setHasError(false);
+          setReloadTick((prev) => prev + 1);
+        }
+      });
+    }, [record?.id]);
 
     // ツールバー等からの全体再読込（timelineRefreshTick）に応答してエラー状態のみリセット（表示優先）
     // 変更理由: 表示済み画像をスピナーに戻したり、全セルが一斉に再リクエストを投げて処理が重くなるのを防止
@@ -109,27 +136,37 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
     const touchStartPosRef = React.useRef<{ x: number; y: number } | null>(null);
     const isLongPressTriggeredRef = React.useRef(false);
 
-    // セルアンマウント時に長押しタイマーを安全に解除
+    // セルアンマウント時に長押しタイマーおよびリトライタイマーを安全に解除
     React.useEffect(() => {
       return () => {
         if (longPressTimerRef.current) {
           window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
         }
       };
     }, []);
 
-    // 読込失敗時の自動リトライ
+    // 読込失敗時の自動リトライ（useRef でタイマー管理し、アンマウント・切替時のリークを防止）
     const handleError = React.useCallback(() => {
       if (isScrollingFast) {
         return;
       }
 
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+
       if (retryCount < 4) {
         const delays = [150, 400, 900, 1800];
-        const timer = setTimeout(() => {
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
           setRetryCount((c) => c + 1);
         }, delays[retryCount]);
-        return () => clearTimeout(timer);
       } else {
         setHasError(true);
       }
@@ -192,7 +229,8 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
         const folderId = record.folderId ?? useAppStore.getState().selectedFolderId ?? 0;
         const targetPath = record.filePath || record.fileName || "";
         await backendApi.openArchiveFolder(folderId, targetPath);
-        if (timelineSort !== "nameAsc" && timelineSort !== "nameDesc") {
+        const currentSort = useAppStore.getState().timelineSort;
+        if (currentSort !== "nameAsc" && currentSort !== "nameDesc") {
           setTimelineSort("nameAsc");
         }
         if (folderId > 0) {
@@ -419,7 +457,7 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
                   {archiveName}
                 </p>
                 <p className="text-[9px] text-amber-300/80 truncate flex items-center gap-0.5 mt-0.5">
-                  <span>クリックで展開</span>
+                  <span>{t("sidebar.archiveClickToOpen")}</span>
                 </p>
               </div>
 
@@ -427,7 +465,7 @@ export const GridCell: React.FC<GridCellProps> = React.memo(
               {isOpeningArchive && (
                 <div className="absolute inset-0 z-30 bg-black/70 backdrop-blur-xs flex flex-col items-center justify-center text-amber-400 gap-1 pointer-events-none">
                   <Loader2 className="w-5 h-5 animate-spin" />
-                  <span className="text-[10px] font-medium text-white">展開中...</span>
+                  <span className="text-[10px] font-medium text-white">{t("sidebar.openingArchive")}</span>
                 </div>
               )}
             </>

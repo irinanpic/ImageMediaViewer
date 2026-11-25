@@ -3,4 +3,8 @@
 /**
  * ボードアイテム変形・クリッピング更新ペイロード
  */
-export type UpdateBoardItemPayload = { id: number, x: number | null, y: number | null, width: number | null, height: number | null, scale: number | null, rotation: number | null, zIndex: number | null, cropX: number | null, cropY: number | null, cropW: number | null, cropH: number | null, opacity: number | null, isLocked: boolean | null, flipH: boolean | null, flipV: boolean | null, };
+export type UpdateBoardItemPayload = { id: number, x: number | null, y: number | null, width: number | null, height: number | null, scale: number | null, rotation: number | null, zIndex: number | null, cropX: number | null, cropY: number | null, cropW: number | null, cropH: number | null, opacity: number | null, isLocked: boolean | null, flipH: boolean | null, flipV: boolean | null, 
+/**
+ * 所属グループID（キー未指定=変更なし、`null`=グループ解除、数値=グループ移動）
+ */
+groupId?: number | null, };

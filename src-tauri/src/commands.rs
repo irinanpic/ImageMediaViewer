@@ -7,12 +7,12 @@ use tracing::{info, warn};
 
 use crate::error::AppError;
 use crate::models::{
-    Board, BoardItem, BoardNote, BookmarkRecord, CreateBoardNotePayload, CreateBoardPayload,
-    CreateBookmarkPayload, FolderTreeNode, GetImagesPayload, ImageDetail, ImageRecord,
-    ImageTagAssignment, PlatformInfo, PresetFolder, ResolvedBookmarkTarget, SubfolderEntry,
-    TagRecord, TagWithCount, ThumbProgress, TimelineFilter, TimelineSummary,
-    UpdateBoardItemPayload, UpdateBoardNotePayload, UpdateBoardPayload, WatchedFolder,
-    WindowState,
+    BatchUpdateBoardLayoutPayload, Board, BoardGroup, BoardItem, BoardNote, BookmarkRecord,
+    CreateBoardGroupPayload, CreateBoardNotePayload, CreateBoardPayload, CreateBookmarkPayload,
+    FolderTreeNode, GetImagesPayload, ImageDetail, ImageRecord, ImageTagAssignment, PlatformInfo,
+    PresetFolder, ResolvedBookmarkTarget, SubfolderEntry, TagRecord, TagWithCount, ThumbProgress,
+    TimelineFilter, TimelineSummary, UpdateBoardGroupPayload, UpdateBoardItemPayload,
+    UpdateBoardNotePayload, UpdateBoardPayload, WatchedFolder, WindowState,
 };
 use crate::pipeline::JobPriority;
 use crate::scanner::walker::{is_sub_directory, normalize_path};
@@ -28,21 +28,25 @@ pub use crate::similar_search::SimilarSearchUploadResult;
 
 /// ドロップされたローカルファイル候補の情報
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DroppedFileCandidate {
     /// ファイル名（例: "sample.png", "drawing.clip"）
     pub name: String,
     /// ファイルサイズ（バイト）
     pub size: u64,
     /// 最終更新日時（ミリ秒または秒単位のタイムスタンプ、オプション）
+    #[serde(alias = "last_modified")]
     pub last_modified: Option<i64>,
 }
 
 /// ドロップファイル解決結果
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResolveDroppedFilesResult {
     /// 配置完了したボードアイテム一覧
     pub items: Vec<BoardItem>,
     /// 実パスや既存IDを特定できなかった candidate のインデックス一覧
+    #[serde(alias = "unresolved_indices")]
     pub unresolved_indices: Vec<usize>,
 }
 
@@ -149,9 +153,9 @@ pub async fn add_watch_folder(
     }
 
     let watched_folder = {
-        let conn = state.db.writer();
+        let mut conn = state.db.writer();
         for child_id in children_to_remove {
-            crate::db::repo::remove_watched_folder(&conn, child_id)?;
+            crate::db::repo::remove_watched_folder(&mut conn, child_id)?;
         }
         let now = chrono::Utc::now().timestamp();
         crate::db::repo::add_watched_folder(&conn, &normalized, now)?
@@ -188,8 +192,8 @@ pub async fn add_watch_folder(
 /// @return 更新後のカタログバージョン
 fn remove_watch_folder_and_sync_state(state: &AppState, id: i64) -> Result<i64, AppError> {
     {
-        let conn = state.db.writer();
-        crate::db::repo::remove_watched_folder(&conn, id)?;
+        let mut conn = state.db.writer();
+        crate::db::repo::remove_watched_folder(&mut conn, id)?;
     }
     let ver = state.bump_catalog_version();
     state.init_thumb_progress();
@@ -234,9 +238,14 @@ pub async fn remove_watch_folder(
 pub async fn get_watch_folders(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<WatchedFolder>, AppError> {
-    let conn = state.db.reader()?;
-    let folders = crate::db::repo::get_watched_folders(&conn)?;
-    Ok(folders)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let folders = crate::db::repo::get_watched_folders(&conn)?;
+        Ok::<Vec<WatchedFolder>, AppError>(folders)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("監視フォルダ取得タスク失敗: {}", e)))?
 }
 
 /// フォルダの再走査を実行
@@ -297,16 +306,27 @@ pub async fn get_timeline_summary(
         return Ok(cached);
     }
 
-    let conn = state.db.reader()?;
-    let summary = crate::db::repo::get_timeline_summary_filtered(
-        &conn,
-        folder_id,
-        current_version,
-        Some(sort_val),
-        filter.as_ref(),
-    )?;
-    state.put_cached_timeline_summary(folder_id, sort_val, filter_key, current_version, summary.clone());
-    Ok(summary)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let summary = crate::db::repo::get_timeline_summary_filtered(
+            &conn,
+            folder_id,
+            current_version,
+            Some(sort_val),
+            filter.as_ref(),
+        )?;
+        state_clone.put_cached_timeline_summary(
+            folder_id,
+            sort_val,
+            filter_key,
+            current_version,
+            summary.clone(),
+        );
+        Ok::<TimelineSummary, AppError>(summary)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("サマリ取得タスク失敗: {}", e)))?
 }
 
 /// タイムライン用の画像一覧をページング取得
@@ -315,17 +335,22 @@ pub async fn get_timeline_images(
     state: State<'_, Arc<AppState>>,
     payload: GetImagesPayload,
 ) -> Result<Vec<ImageRecord>, AppError> {
-    let limit = payload.limit.clamp(1, 500);
-    let conn = state.db.reader()?;
-    let images = crate::db::repo::get_timeline_images_filtered(
-        &conn,
-        payload.offset,
-        limit,
-        payload.folder_id,
-        payload.sort,
-        payload.filter.as_ref(),
-    )?;
-    Ok(images)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let limit = payload.limit.clamp(1, 500);
+        let conn = state_clone.db.reader()?;
+        let images = crate::db::repo::get_timeline_images_filtered(
+            &conn,
+            payload.offset,
+            limit,
+            payload.folder_id,
+            payload.sort,
+            payload.filter.as_ref(),
+        )?;
+        Ok::<Vec<ImageRecord>, AppError>(images)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("タイムライン画像取得タスク失敗: {}", e)))?
 }
 
 
@@ -335,10 +360,15 @@ pub async fn get_image_detail(
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<ImageDetail, AppError> {
-    let conn = state.db.reader()?;
-    let detail = crate::db::repo::get_image_detail(&conn, id)?
-        .ok_or_else(|| AppError::not_found("画像が見つかりません"))?;
-    Ok(detail)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let detail = crate::db::repo::get_image_detail(&conn, id)?
+            .ok_or_else(|| AppError::not_found("画像が見つかりません"))?;
+        Ok::<ImageDetail, AppError>(detail)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("画像詳細取得タスク失敗: {}", e)))?
 }
 
 /// 画面外近傍画像のサムネイルを優先度 MID で事前生成キューに登録
@@ -349,22 +379,23 @@ pub async fn prefetch_thumbnails(
     state: State<'_, Arc<AppState>>,
     ids: Vec<i64>,
 ) -> Result<(), AppError> {
-    for id in ids {
-        if let Ok(conn) = state.db.reader() {
-            if let Ok(Some((path, hash, _, _))) = crate::db::repo::get_image_file_info(&conn, id) {
-                state.thumb_pipeline.enqueue(
-                    id,
-                    PathBuf::from(path),
-                    hash,
-                    1,
-                    None,
-                    None,
-                    JobPriority::Mid,
-                );
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if ids.is_empty() {
+            return Ok::<(), AppError>(());
+        }
+        let conn = state_clone.db.reader()?;
+        let items = crate::db::repo::get_thumb_sources_with_status(&conn, &ids)?;
+        state_clone.warm_thumb_lookup_cache(items.iter().map(|(s, _)| s.clone()));
+        for (src, status) in items {
+            if status == 0 {
+                state_clone.thumb_pipeline.enqueue_source(&src, JobPriority::Mid);
             }
         }
-    }
-    Ok(())
+        Ok::<(), AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("先読みタスク失敗: {}", e)))?
 }
 
 /// アーカイブ仮想パス（`<archive_path>!/<inner_path>`）を外部アプリで開けるよう、必要に応じて一時ファイルへ抽出する
@@ -437,7 +468,12 @@ pub async fn reveal_in_file_manager(
         crate::android_native::open_folder(&app, &path_str)?;
         Ok(())
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (&app, &path_str);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_opener::OpenerExt;
         app.opener()
@@ -449,23 +485,61 @@ pub async fn reveal_in_file_manager(
 
 /// 表示範囲（ビューポート）の画像ID群を登録し、優先度付きパイプラインの世代を進める
 ///
-/// 変更理由: 高速な表示レスポンスを実現するため、画面内（High）およびその周辺（Mid）を最優先で生成し、
-/// 画面外の古い世代の要求を自動破棄する
+/// 変更理由:
+/// 1. 取得した `ThumbSource` を `thumb_lookup_cache` に一括ウォームアップし、`thumb://` リクエスト時の DB 参照を排除する。
+/// 2. 未生成（`thumb_status == 0`）の画像のみをパイプラインへ投入し、空時は不要なワーカー起床を防ぐ。
 #[command]
 pub async fn set_viewport(
     state: State<'_, Arc<AppState>>,
     visible_ids: Vec<i64>,
     nearby_ids: Vec<i64>,
 ) -> Result<serde_json::Value, AppError> {
-    let conn = state.db.reader()?;
-    let visible = crate::db::repo::get_thumb_sources(&conn, &visible_ids)?;
-    let nearby = crate::db::repo::get_thumb_sources(&conn, &nearby_ids)?;
-    let gen = state.thumb_pipeline.set_viewport(&visible, &nearby);
-    Ok(serde_json::json!({
-        "generation": gen,
-        "visibleCount": visible.len(),
-        "nearbyCount": nearby.len()
-    }))
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut all_ids = Vec::with_capacity(visible_ids.len() + nearby_ids.len());
+        all_ids.extend_from_slice(&visible_ids);
+        all_ids.extend_from_slice(&nearby_ids);
+        all_ids.sort_unstable();
+        all_ids.dedup();
+
+        let fetched = if all_ids.is_empty() {
+            Vec::new()
+        } else {
+            let conn = state_clone.db.reader()?;
+            crate::db::repo::get_thumb_sources_with_status(&conn, &all_ids)?
+        };
+
+        let mut by_id: std::collections::HashMap<i64, (crate::db::repo::ThumbSource, i32)> =
+            std::collections::HashMap::with_capacity(fetched.len());
+        let mut to_warm = Vec::with_capacity(fetched.len());
+        for (src, status) in fetched {
+            to_warm.push(src.clone());
+            by_id.insert(src.id, (src, status));
+        }
+        state_clone.warm_thumb_lookup_cache(to_warm);
+
+        let visible: Vec<_> = visible_ids
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .filter(|(_, status)| *status == 0)
+            .map(|(src, _)| src.clone())
+            .collect();
+        let nearby: Vec<_> = nearby_ids
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .filter(|(_, status)| *status == 0)
+            .map(|(src, _)| src.clone())
+            .collect();
+
+        let gen = state_clone.thumb_pipeline.set_viewport(&visible, &nearby);
+        Ok::<serde_json::Value, AppError>(serde_json::json!({
+            "generation": gen,
+            "visibleCount": visible.len(),
+            "nearbyCount": nearby.len()
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("ビューポート更新タスク失敗: {}", e)))?
 }
 
 /// サムネイル生成に失敗した画像の一覧を取得
@@ -474,9 +548,14 @@ pub async fn get_failed_thumbnails(
     state: State<'_, Arc<AppState>>,
     limit: Option<usize>,
 ) -> Result<Vec<crate::models::FailedImageRecord>, AppError> {
-    let conn = state.db.reader()?;
-    let failed = crate::db::repo::get_failed_thumb_images(&conn, limit.unwrap_or(100))?;
-    Ok(failed)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let failed = crate::db::repo::get_failed_thumb_images(&conn, limit.unwrap_or(100))?;
+        Ok::<Vec<crate::models::FailedImageRecord>, AppError>(failed)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("失敗サムネ一覧取得タスク失敗: {}", e)))?
 }
 
 /// 直近のログ一覧を取得
@@ -504,7 +583,11 @@ pub async fn open_log_folder(
         {
             let _ = crate::android_native::open_folder(&app, &dir_str);
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        {
+            let _ = &app;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             use tauri_plugin_opener::OpenerExt;
             let _ = app.opener().reveal_item_in_dir(&dir_str);
@@ -666,9 +749,9 @@ pub async fn update_board(
     id: i64,
     payload: UpdateBoardPayload,
 ) -> Result<serde_json::Value, AppError> {
-    let writer = state.db.writer();
+    let mut writer = state.db.writer();
     let now = chrono::Utc::now().timestamp();
-    if let Err(e) = crate::db::repo::update_board(&writer, id, &payload, now) {
+    if let Err(e) = crate::db::repo::update_board(&mut writer, id, &payload, now) {
         warn!(
             "ムードボードの更新に失敗しました: board_id={}, error={:?}",
             id, e
@@ -685,20 +768,31 @@ pub async fn update_board(
 /// どのボードからも参照されなくなったクリップボード保存画像およびWebクリップ画像をDB・サムネイル・ディスクからクリーンアップする
 ///
 /// 変更理由: クリップボード貼り付け画像やWebドロップ画像がボードから削除された際、孤立した一時ファイルやDBレコードを自動回収するため。
+/// また、他パスから同一 quick_hash が参照されている場合は誤ってサムネイルを削除しない。
 ///
 /// @param state アプリケーション共有状態
 pub fn cleanup_orphan_clipboard_files(state: &AppState) {
     for folder_name in &["clipboard_images", "web_clips"] {
         let raw_dir = state.data_dir.join(folder_name);
         let norm_dir = PathBuf::from(normalize_path(&raw_dir.to_string_lossy()));
-        let cleaned = {
+        let cleaned_with_ref: Vec<(i64, String, String, bool)> = {
             let writer = state.db.writer();
-            crate::db::repo::cleanup_orphan_clipboard_images(&writer, &norm_dir).unwrap_or_default()
+            let cleaned =
+                crate::db::repo::cleanup_orphan_clipboard_images(&writer, &norm_dir).unwrap_or_default();
+            cleaned
+                .into_iter()
+                .map(|(id, fp, qh)| {
+                    let still_ref = crate::db::repo::is_quick_hash_referenced(&writer, &qh).unwrap_or(true);
+                    (id, fp, qh, still_ref)
+                })
+                .collect()
         };
-        for (_id, file_path, quick_hash) in cleaned {
+        for (_id, file_path, quick_hash, still_referenced) in cleaned_with_ref {
             let _ = std::fs::remove_file(&file_path);
-            state.remove_thumb_from_memory(&quick_hash);
-            let _ = state.thumb_store.delete(&quick_hash);
+            if !still_referenced {
+                state.remove_thumb_from_memory(&quick_hash);
+                let _ = state.thumb_store.delete(&quick_hash);
+            }
         }
     }
 }
@@ -796,7 +890,7 @@ pub fn register_dropped_paths_to_board_core(
     let mut thumbs_to_enqueue = Vec::new();
 
     let items = {
-        let writer = state.db.writer();
+        let mut writer = state.db.writer();
         for mut rec in prepared_records {
             rec.folder_id = crate::db::repo::find_matching_watched_folder_id(&writer, &rec.file_path)?;
             let img_id = crate::db::repo::upsert_single_image_and_get_id(&writer, &rec)?;
@@ -807,7 +901,7 @@ pub fn register_dropped_paths_to_board_core(
                 }
             }
         }
-        crate::db::repo::add_board_items_at(&writer, board_id, &image_ids, x, y, now)?
+        crate::db::repo::add_board_items_at(&mut writer, board_id, &image_ids, x, y, now)?
     };
 
     for src in thumbs_to_enqueue {
@@ -929,9 +1023,9 @@ pub async fn add_board_items(
     board_id: i64,
     image_ids: Vec<i64>,
 ) -> Result<Vec<BoardItem>, AppError> {
-    let writer = state.db.writer();
+    let mut writer = state.db.writer();
     let now = chrono::Utc::now().timestamp();
-    let items = crate::db::repo::add_board_items(&writer, board_id, &image_ids, now)?;
+    let items = crate::db::repo::add_board_items(&mut writer, board_id, &image_ids, now)?;
     Ok(items)
 }
 
@@ -1209,14 +1303,14 @@ pub fn register_web_image_to_board_core(
 
     let mut thumbs_to_enqueue = Vec::new();
     let items = {
-        let writer = state.db.writer();
+        let mut writer = state.db.writer();
         let img_id = crate::db::repo::upsert_single_image_and_get_id(&writer, &record)?;
         if let Ok(Some(src)) = crate::db::repo::get_thumb_source(&writer, img_id) {
             if src.thumb_status != 1 {
                 thumbs_to_enqueue.push(src);
             }
         }
-        crate::db::repo::add_board_items_at(&writer, board_id, &[img_id], x, y, now)?
+        crate::db::repo::add_board_items_at(&mut writer, board_id, &[img_id], x, y, now)?
     };
 
     for src in thumbs_to_enqueue {
@@ -1426,11 +1520,11 @@ pub fn resolve_dropped_files_to_board_core(
 
     // A. 既存の image_id で見つかったものを配置
     if !direct_image_ids.is_empty() {
-        let writer = state.db.writer();
+        let mut writer = state.db.writer();
         for (idx, img_id) in direct_image_ids {
             let offset_x = base_x.map(|x| x + (idx as f64) * 36.0);
             let offset_y = base_y.map(|y| y + (idx as f64) * 36.0);
-            let _ = crate::db::repo::add_board_items_at(&writer, board_id, &[img_id], offset_x, offset_y, now)?;
+            let _ = crate::db::repo::add_board_items_at(&mut writer, board_id, &[img_id], offset_x, offset_y, now)?;
         }
     }
 
@@ -2169,9 +2263,146 @@ pub async fn delete_board_note(
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<serde_json::Value, AppError> {
-    let writer = state.db.writer();
-    crate::db::repo::delete_board_note(&writer, id)?;
-    Ok(serde_json::json!({ "success": true }))
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let writer = state_clone.db.writer();
+        crate::db::repo::delete_board_note(&writer, id)?;
+        Ok::<serde_json::Value, AppError>(serde_json::json!({ "success": true }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("メモ削除タスク失敗: {}", e)))?
+}
+
+/// ボード上のグループ一覧を取得
+///
+/// @param state アプリケーション共有状態
+/// @param board_id ボードID
+/// @return Z昇順のグループ配列
+#[command]
+pub async fn get_board_groups(
+    state: State<'_, Arc<AppState>>,
+    board_id: i64,
+) -> Result<Vec<BoardGroup>, AppError> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let groups = crate::db::repo::get_board_groups(&conn, board_id)?;
+        Ok::<Vec<BoardGroup>, AppError>(groups)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("グループ一覧取得タスク失敗: {}", e)))?
+}
+
+/// ボードに新規グループを作成（初期アイテム割り当て＆旧空グループ自動削除含む）
+///
+/// @param state アプリケーション共有状態
+/// @param board_id ボードID
+/// @param payload グループ作成ペイロード
+/// @return 作成された BoardGroup
+#[command]
+pub async fn create_board_group(
+    state: State<'_, Arc<AppState>>,
+    board_id: i64,
+    mut payload: CreateBoardGroupPayload,
+) -> Result<BoardGroup, AppError> {
+    payload.board_id = board_id;
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut writer = state_clone.db.writer();
+        let now = chrono::Utc::now().timestamp();
+        let group = crate::db::repo::create_board_group(&mut writer, board_id, &payload, now)?;
+        Ok::<BoardGroup, AppError>(group)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("グループ作成タスク失敗: {}", e)))?
+}
+
+/// ボードグループのプロパティ（名前・色・Z順序・ロック）を更新
+///
+/// @param state アプリケーション共有状態
+/// @param id 更新対象グループID
+/// @param payload 更新ペイロード
+/// @return 成功応答 JSON
+#[command]
+pub async fn update_board_group(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+    mut payload: UpdateBoardGroupPayload,
+) -> Result<serde_json::Value, AppError> {
+    payload.id = id;
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let writer = state_clone.db.writer();
+        let now = chrono::Utc::now().timestamp();
+        crate::db::repo::update_board_group(&writer, id, &payload, now)?;
+        Ok::<serde_json::Value, AppError>(serde_json::json!({ "success": true }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("グループ更新タスク失敗: {}", e)))?
+}
+
+/// ボードグループを削除（所属アイテムの groupId は NULL 解除）
+///
+/// @param state アプリケーション共有状態
+/// @param id 削除対象グループID
+/// @return 成功応答 JSON
+#[command]
+pub async fn delete_board_group(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<serde_json::Value, AppError> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut writer = state_clone.db.writer();
+        crate::db::repo::delete_board_group(&mut writer, id)?;
+        Ok::<serde_json::Value, AppError>(serde_json::json!({ "success": true }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("グループ削除タスク失敗: {}", e)))?
+}
+
+/// 指定アイテム群の所属グループを一括設定・解除（空グループ自動削除含む）
+///
+/// @param state アプリケーション共有状態
+/// @param item_ids 対象アイテムID一覧
+/// @param group_id 新しいグループID（解除時は None）
+/// @return 成功応答 JSON
+#[command]
+pub async fn set_board_items_group(
+    state: State<'_, Arc<AppState>>,
+    item_ids: Vec<i64>,
+    group_id: Option<i64>,
+) -> Result<serde_json::Value, AppError> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut writer = state_clone.db.writer();
+        let now = chrono::Utc::now().timestamp();
+        crate::db::repo::set_board_items_group(&mut writer, &item_ids, group_id, now)?;
+        Ok::<serde_json::Value, AppError>(serde_json::json!({ "success": true }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("アイテムグループ変更タスク失敗: {}", e)))?
+}
+
+/// ボードのアイテム・メモ・グループ更新を単一トランザクションで一括永続化
+///
+/// @param state アプリケーション共有状態
+/// @param payload 一括レイアウト更新ペイロード
+/// @return 成功応答 JSON
+#[command]
+pub async fn batch_update_board_layout(
+    state: State<'_, Arc<AppState>>,
+    payload: BatchUpdateBoardLayoutPayload,
+) -> Result<serde_json::Value, AppError> {
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut writer = state_clone.db.writer();
+        let now = chrono::Utc::now().timestamp();
+        crate::db::repo::batch_update_board_layout(&mut writer, &payload, now)?;
+        Ok::<serde_json::Value, AppError>(serde_json::json!({ "success": true }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("ボード一括保存タスク失敗: {}", e)))?
 }
 
 /// 栞（ブックマーク）一覧を取得
@@ -2289,13 +2520,21 @@ pub async fn set_locale(
 pub async fn get_platform_info() -> Result<PlatformInfo, AppError> {
     #[cfg(target_os = "android")]
     let os = "android".to_string();
+    #[cfg(target_os = "ios")]
+    let os = "ios".to_string();
     #[cfg(target_os = "windows")]
     let os = "windows".to_string();
     #[cfg(target_os = "macos")]
     let os = "macos".to_string();
     #[cfg(target_os = "linux")]
     let os = "linux".to_string();
-    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )))]
     let os = "unknown".to_string();
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2324,7 +2563,7 @@ pub async fn get_platform_info() -> Result<PlatformInfo, AppError> {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         if let Some(pic_dir) = dirs::picture_dir() {
             presets.push(PresetFolder {
@@ -2440,7 +2679,15 @@ pub async fn open_file_with_default_app(
         crate::android_native::open_file(&app, &target_path, None, None)?;
         Ok(())
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(target_path, None::<&str>)
+            .map_err(|e| AppError::internal(format!("既定アプリでの起動に失敗: {}", e)))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_opener::OpenerExt;
         app.opener()
@@ -2636,8 +2883,13 @@ pub async fn execute_plugin_action(
         Ok(())
     }
 
-    // 3. デスクトップ環境: コマンド未指定、またはプロセス起動失敗時はOS標準のファイル関連付け（既定アプリ/共有）でオープン
-    #[cfg(not(target_os = "android"))]
+    // 3. デスクトップ・iOS環境: コマンド未指定、またはプロセス起動失敗時はOS標準のファイル関連付け（既定アプリ/共有）でオープン
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (&app, &action_def, &target_path);
+        Err(AppError::internal(format!("アクション [{}] は iOS 環境でサポートされていません", action_def.name)))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_opener::OpenerExt;
         if app.opener().open_path(&target_path, None::<&str>).is_ok() {
@@ -2811,8 +3063,8 @@ pub async fn trash_file(
         }
     }
 
-    // 3. カタログDBから削除
-    {
+    // 3. カタログDBから削除し、他画像が同じハッシュを共有していないか確認する
+    let still_referenced = {
         let conn = state.db.writer();
         crate::db::repo::delete_image(&conn, image_id)?;
         // 変更理由: スタンドアロンまたは監視画像削除時にサムネイル進捗カウンタをDBの最新状態と即座に同期するため
@@ -2827,11 +3079,14 @@ pub async fn trash_file(
                 },
             );
         }
-    }
+        crate::db::repo::is_quick_hash_referenced(&conn, &quick_hash).unwrap_or(true)
+    };
 
-    // 4. メモリキャッシュおよびストアからサムネイルをパージ
-    state.remove_thumb_from_memory(&quick_hash);
-    let _ = state.thumb_store.delete(&quick_hash);
+    // 4. 他の画像レコードから参照されていなければメモリキャッシュおよびストアからサムネイルをパージ
+    if !still_referenced {
+        state.remove_thumb_from_memory(&quick_hash);
+        let _ = state.thumb_store.delete(&quick_hash);
+    }
 
     // 5. カタログバージョン更新およびUI変更通知
     let new_ver = state.bump_catalog_version();
@@ -2866,8 +3121,16 @@ pub async fn save_app_settings(
     crate::settings::save_settings(&state.data_dir, &settings)
         .map_err(|e| AppError::io(format!("設定の保存に失敗: {}", e)))?;
 
+    // 変更理由: AppState 共有の stay_in_tray とトレイチェックボックスをリアルタイム同期させる
+    state
+        .stay_in_tray
+        .store(settings.stay_in_tray, Ordering::Relaxed);
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    crate::tray::update_tray_locale(&app, &settings.locale);
+    {
+        crate::tray::update_tray_locale(&app, &settings.locale);
+        crate::tray::update_tray_stay_in_tray(&app, settings.stay_in_tray);
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = &app;
 
@@ -2937,7 +3200,11 @@ pub async fn open_plugins_folder(
     {
         crate::android_native::open_folder(&app, &dir_str)?;
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (&app, &dir_str);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_opener::OpenerExt;
         let _ = app.opener().open_path(&dir_str, None::<&str>);
@@ -3047,52 +3314,42 @@ pub fn install_plugin_from_path(
                 AppError::io(format!("一時展開ディレクトリの作成に失敗: {}", e))
             })?;
 
-            // 1. OS標準の tar コマンドによる展開を試行 (Windows 10/11, macOS, Linux 標準搭載)
-            let tar_ok = std::process::Command::new("tar")
-                .arg("-xf")
-                .arg(source_path)
-                .arg("-C")
-                .arg(&temp_extract_dir)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            // 変更理由: tar / powershell / unzip 等の外部コマンド依存を排除し、
+            // Rust の zip::ZipArchive + enclosed_name() で Zip Slip 攻撃を防ぎつつクロスプラットフォーム展開を行う。
+            let zip_file = std::fs::File::open(source_path).map_err(|e| {
+                AppError::io(format!("ZIPファイルのオープンに失敗: {}", e))
+            })?;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|_| {
+                AppError::internal("ZIPアーカイブの展開に失敗しました（破損しているか未対応の形式です）")
+            })?;
 
-            if !tar_ok {
-                #[cfg(target_os = "windows")]
-                {
-                    let ps_ok = std::process::Command::new("powershell")
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            &format!(
-                                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                                source_path.to_string_lossy().replace('\'', "''"),
-                                temp_extract_dir.to_string_lossy().replace('\'', "''")
-                            ),
-                        ])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if !ps_ok {
-                        return Err(AppError::internal(
-                            "ZIPアーカイブの展開に失敗しました（破損しているか未対応の形式です）",
-                        ));
+            for idx in 0..archive.len() {
+                let mut entry = archive.by_index(idx).map_err(|_| {
+                    AppError::internal("ZIPアーカイブ内エントリの読み取りに失敗しました")
+                })?;
+                let safe_rel = entry.enclosed_name().ok_or_else(|| {
+                    AppError::invalid_argument(format!(
+                        "ZIPアーカイブ内に不正なパス（パストラバーサル）が含まれています: {}",
+                        entry.name()
+                    ))
+                })?;
+                let out_path = temp_extract_dir.join(safe_rel);
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&out_path).map_err(|e| {
+                        AppError::io(format!("展開先ディレクトリの作成に失敗: {}", e))
+                    })?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            AppError::io(format!("展開先親ディレクトリの作成に失敗: {}", e))
+                        })?;
                     }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let unzip_ok = std::process::Command::new("unzip")
-                        .arg("-o")
-                        .arg(source_path)
-                        .arg("-d")
-                        .arg(&temp_extract_dir)
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if !unzip_ok {
-                        return Err(AppError::internal("ZIPアーカイブの展開に失敗しました"));
-                    }
+                    let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
+                        AppError::io(format!("展開先ファイルの作成に失敗: {}", e))
+                    })?;
+                    std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+                        AppError::io(format!("ZIPエントリの書き出しに失敗: {}", e))
+                    })?;
                 }
             }
 
@@ -3763,7 +4020,10 @@ pub async fn save_board_export_png(
             }
         };
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        let base_dir = state.data_dir.join("exports");
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let base_dir = dirs::picture_dir()
             .map(|d| d.join("ImageMediaViewer"))
             .unwrap_or_else(|| state.data_dir.join("exports"));
@@ -3854,9 +4114,81 @@ pub async fn get_subfolder_tree(
     state: State<'_, Arc<AppState>>,
     folder_id: i64,
 ) -> Result<Vec<SubfolderEntry>, AppError> {
-    let conn = state.db.reader()?;
-    let entries = crate::db::repo::get_subfolder_tree(&conn, folder_id)?;
-    Ok(entries)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let entries = crate::db::repo::get_subfolder_tree(&conn, folder_id)?;
+        Ok::<Vec<SubfolderEntry>, AppError>(entries)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("サブフォルダ一覧取得タスク失敗: {}", e)))?
+}
+
+/// 監視フォルダルート配下にあるアーカイブパスをパストラバーサル検証付きで解決する
+///
+/// 変更理由: `..` 参照、別ディレクトリへの絶対パス指定、またはシンボリックリンク経由で
+/// 監視対象フォルダ外のアーカイブファイルが読み取られるのを防止するため。
+///
+/// @param root_path 監視フォルダのルートパス
+/// @param archive_path_param 指定されたアーカイブパス（相対または絶対、virtual `!/...` 付きも許容）
+/// @return ルート配下に限定・正規化されたアーカイブ実ファイルパス
+pub fn resolve_archive_path_within_root(
+    root_path: &str,
+    archive_path_param: &str,
+) -> Result<String, AppError> {
+    let raw_arch = archive_path_param
+        .split_once("!/")
+        .map(|(a, _)| a)
+        .unwrap_or(archive_path_param)
+        .trim();
+
+    if raw_arch.is_empty() {
+        return Err(AppError::invalid_argument("アーカイブパスが空です"));
+    }
+
+    if Path::new(raw_arch)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::invalid_argument(
+            "アーカイブパスに不正な親ディレクトリ参照（..）が含まれています",
+        ));
+    }
+
+    let root_norm = normalize_path(root_path);
+    let candidate = {
+        let p = Path::new(raw_arch);
+        if p.is_absolute() {
+            normalize_path(&p.to_string_lossy())
+        } else {
+            let joined = Path::new(&root_norm).join(raw_arch.trim_start_matches(['/', '\\']));
+            normalize_path(&joined.to_string_lossy())
+        }
+    };
+
+    if !is_sub_directory(&root_norm, &candidate) {
+        return Err(AppError::invalid_argument(format!(
+            "監視フォルダ外のアーカイブパスは開けません: {}",
+            raw_arch
+        )));
+    }
+
+    // シンボリックリンク等によるルート外脱出も canonicalize 後の前方包含で検査
+    if let (Ok(root_canon), Ok(cand_canon)) = (
+        std::fs::canonicalize(&root_norm),
+        std::fs::canonicalize(&candidate),
+    ) {
+        let rc = normalize_path(&root_canon.to_string_lossy());
+        let cc = normalize_path(&cand_canon.to_string_lossy());
+        if !is_sub_directory(&rc, &cc) {
+            return Err(AppError::invalid_argument(format!(
+                "監視フォルダ外を指すアーカイブリンクは開けません: {}",
+                raw_arch
+            )));
+        }
+    }
+
+    Ok(candidate)
 }
 
 /// 指定した監視フォルダ配下のディレクトリおよびアーカイブ仮想フォルダの再帰階層ツリーを取得するコマンド
@@ -3904,22 +4236,8 @@ pub fn open_archive_folder_core(
         .map_err(|_| AppError::not_found("監視フォルダが見つかりません"))?
     };
 
-    // もし "manga.zip!/sub" のように内部パスが付いていた場合はアーカイブ本体パスのみを取り出す
-    let raw_arch = archive_path_param
-        .split_once("!/")
-        .map(|(a, _)| a)
-        .unwrap_or(archive_path_param)
-        .trim();
-
-    let resolved_arch_path = {
-        let p = Path::new(raw_arch);
-        if p.is_absolute() && p.exists() {
-            normalize_path(&p.to_string_lossy())
-        } else {
-            let joined = Path::new(&root_path).join(raw_arch.trim_start_matches(['/', '\\']));
-            normalize_path(&joined.to_string_lossy())
-        }
-    };
+    // 1. パストラバーサル防止付きで監視フォルダ配下のアーカイブ実ファイルパスを検証・解決
+    let resolved_arch_path = resolve_archive_path_within_root(&root_path, archive_path_param)?;
 
     let arch_path_obj = Path::new(&resolved_arch_path);
     if !arch_path_obj.is_file() {
@@ -4046,9 +4364,14 @@ pub async fn open_archive_folder(
 pub async fn get_tags(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<TagWithCount>, AppError> {
-    let conn = state.db.reader()?;
-    let tags = crate::db::repo::get_tags(&conn)?;
-    Ok(tags)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let tags = crate::db::repo::get_tags(&conn)?;
+        Ok::<Vec<TagWithCount>, AppError>(tags)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("タグ一覧取得タスク失敗: {}", e)))?
 }
 
 /// 新規タグを作成するコマンド（同名タグが存在する場合は既存タグを返却）
@@ -4058,56 +4381,85 @@ pub async fn create_tag(
     name: String,
     color: Option<String>,
 ) -> Result<TagRecord, AppError> {
-    let clean = name.trim();
+    let clean = name.trim().to_string();
     if clean.is_empty() {
         return Err(AppError::invalid_argument("タグ名を入力してください"));
     }
-    let conn = state.db.writer();
-    let now = chrono::Utc::now().timestamp();
-    let record = crate::db::repo::create_tag(&conn, clean, color.as_deref(), now)?;
-    Ok(record)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.writer();
+        let now = chrono::Utc::now().timestamp();
+        let record = crate::db::repo::create_tag(&conn, &clean, color.as_deref(), now)?;
+        Ok::<TagRecord, AppError>(record)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("タグ作成タスク失敗: {}", e)))?
 }
 
 /// タグの名前・カラー・表示順を更新するコマンド
 ///
-/// 変更理由: `writer()` ロックを保持したまま `bump_catalog_version()` を呼ぶと
-/// 自己デッドロックするため、DB更新後に必ずロックを解放してからカタログバージョンを更新する。
+/// 変更理由: `writer()` ロック解放後に `bump_catalog_version()` および `"catalog-changed"` イベントを
+/// 発行し、タグ情報変更をフロントエンドのタイムライン・タグフィルタへ即時同期する。
 #[command]
 pub async fn update_tag(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     name: Option<String>,
     color: Option<String>,
     sort_order: Option<i32>,
 ) -> Result<TagRecord, AppError> {
-    let record = {
-        let conn = state.db.writer();
-        crate::db::repo::update_tag(
-            &conn,
-            id,
-            name.as_deref(),
-            color.as_deref(),
-            sort_order,
-        )?
-    };
-    state.bump_catalog_version();
+    let state_clone = Arc::clone(&state);
+    let (record, version) = tauri::async_runtime::spawn_blocking(move || {
+        let record = {
+            let conn = state_clone.db.writer();
+            crate::db::repo::update_tag(
+                &conn,
+                id,
+                name.as_deref(),
+                color.as_deref(),
+                sort_order,
+            )?
+        };
+        let version = state_clone.bump_catalog_version();
+        Ok::<(TagRecord, i64), AppError>((record, version))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("タグ更新タスク失敗: {}", e)))??;
+
+    let _ = app.emit(
+        "catalog-changed",
+        crate::models::CatalogChangedPayload { version },
+    );
     Ok(record)
 }
 
 /// タグを削除するコマンド
 ///
-/// 変更理由: `writer()` ロックを保持したまま `bump_catalog_version()` を呼ぶと
-/// 自己デッドロックするため、DB削除後に必ずロックを解放してからカタログバージョンを更新する。
+/// 変更理由: `writer()` ロック解放後に `bump_catalog_version()` および `"catalog-changed"` イベントを
+/// 発行し、削除されたタグのタイムライン絞り込み・バッジ表示を即座に同期する。
 #[command]
 pub async fn delete_tag(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<(), AppError> {
-    {
-        let conn = state.db.writer();
-        crate::db::repo::delete_tag(&conn, id)?;
-    }
-    state.bump_catalog_version();
+    let state_clone = Arc::clone(&state);
+    let version = tauri::async_runtime::spawn_blocking(move || {
+        {
+            let conn = state_clone.db.writer();
+            crate::db::repo::delete_tag(&conn, id)?;
+        }
+        let version = state_clone.bump_catalog_version();
+        Ok::<i64, AppError>(version)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("タグ削除タスク失敗: {}", e)))??;
+
+    let _ = app.emit(
+        "catalog-changed",
+        crate::models::CatalogChangedPayload { version },
+    );
     Ok(())
 }
 
@@ -4117,9 +4469,14 @@ pub async fn get_tags_for_images(
     state: State<'_, Arc<AppState>>,
     image_ids: Vec<i64>,
 ) -> Result<Vec<ImageTagAssignment>, AppError> {
-    let conn = state.db.reader()?;
-    let assignments = crate::db::repo::get_tags_for_images(&conn, &image_ids)?;
-    Ok(assignments)
+    let state_clone = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = state_clone.db.reader()?;
+        let assignments = crate::db::repo::get_tags_for_images(&conn, &image_ids)?;
+        Ok::<Vec<ImageTagAssignment>, AppError>(assignments)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("画像タグ取得タスク失敗: {}", e)))?
 }
 
 /// 複数画像に対してタグの一括追加・一括解除を実行するコマンド
@@ -4131,18 +4488,24 @@ pub async fn update_images_tags(
     add_tag_ids: Vec<i64>,
     remove_tag_ids: Vec<i64>,
 ) -> Result<(), AppError> {
-    {
-        let mut conn = state.db.writer();
-        let now = chrono::Utc::now().timestamp();
-        crate::db::repo::update_images_tags(
-            &mut conn,
-            &image_ids,
-            &add_tag_ids,
-            &remove_tag_ids,
-            now,
-        )?;
-    }
-    let version = state.bump_catalog_version();
+    let state_clone = Arc::clone(&state);
+    let version = tauri::async_runtime::spawn_blocking(move || {
+        {
+            let mut conn = state_clone.db.writer();
+            let now = chrono::Utc::now().timestamp();
+            crate::db::repo::update_images_tags(
+                &mut conn,
+                &image_ids,
+                &add_tag_ids,
+                &remove_tag_ids,
+                now,
+            )?;
+        }
+        Ok::<i64, AppError>(state_clone.bump_catalog_version())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("画像タグ更新タスク失敗: {}", e)))??;
+
     let _ = app.emit(
         "catalog-changed",
         crate::models::CatalogChangedPayload { version },
@@ -4540,6 +4903,47 @@ mod tests {
     fn test_copy_png_bytes_to_clipboard_core_rejects_empty() {
         let err = copy_png_bytes_to_clipboard_core(&[]).expect_err("空PNGが成功してしまった");
         assert_eq!(err.code, crate::error::AppErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn test_install_plugin_rejects_zip_slip() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("appdata");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let zip_path = temp.path().join("evil_slip.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opt = zip::write::SimpleFileOptions::default();
+            writer.start_file("../escape.txt", opt).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = install_plugin_from_path(&data_dir, &zip_path)
+            .expect_err("Zip Slip エントリを含む ZIP が拒否されること");
+        assert_eq!(err.code, crate::error::AppErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn test_resolve_archive_path_within_root_blocks_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_dir = temp.path().join("watched");
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let valid_zip = root_dir.join("manga.cbz");
+        let outside_zip = outside_dir.join("secret.zip");
+        std::fs::write(&valid_zip, b"PK").unwrap();
+        std::fs::write(&outside_zip, b"PK").unwrap();
+
+        let root_str = normalize_path(&root_dir.to_string_lossy());
+        assert!(resolve_archive_path_within_root(&root_str, "manga.cbz").is_ok());
+        assert!(resolve_archive_path_within_root(&root_str, "manga.cbz!/ch1").is_ok());
+        assert!(resolve_archive_path_within_root(&root_str, "../outside/secret.zip").is_err());
+        assert!(
+            resolve_archive_path_within_root(&root_str, &outside_zip.to_string_lossy()).is_err()
+        );
     }
 }
 

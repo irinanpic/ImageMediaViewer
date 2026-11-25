@@ -1,9 +1,15 @@
 use exif::{In, Tag};
 use fast_image_resize as fir;
 use image::{DynamicImage, GenericImageView, ImageReader};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    /// ワーカー・スレッド毎の `fast_image_resize::Resizer` 再利用インスタンス（フィルタバッファ確保削減）
+    static THREAD_RESIZER: RefCell<fir::Resizer> = RefCell::new(fir::Resizer::new());
+}
 
 const MAX_PIXELS: u64 = 200_000_000; // 2億ピクセル上限（デコード爆弾対策）
 const TARGET_SHORT_EDGE: u32 = 256;
@@ -74,6 +80,16 @@ pub fn get_thumbnail_path(cache_dir: &Path, quick_hash: &str) -> PathBuf {
 /// @param source_path 画像ファイルパス
 /// @return 抽出成功時は内蔵JPEGバイト列
 fn try_extract_exif_thumbnail(source_path: &Path) -> Option<Vec<u8>> {
+    // 変更理由: PNG/WebP/GIF/BMP等の非EXIFサムネイル形式まで毎回 kamadak-exif で開くI/Oを排除する。
+    let is_exif_thumb_format = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "tif" | "tiff"))
+        .unwrap_or(false);
+    if !is_exif_thumb_format {
+        return None;
+    }
+
     let file = File::open(source_path).ok()?;
     let mut buf_reader = BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut buf_reader).ok()?;
@@ -92,39 +108,81 @@ fn try_extract_exif_thumbnail(source_path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-/// DynamicImage を指定 Orientation で回転し、目標サイズへ縮小リサイズして WebP エンコードする
+/// DynamicImage を先に目標サイズへ縮小リサイズし、その小画像に Orientation 回転を適用して WebP エンコードする
+///
+/// 変更理由:
+/// 1. 回転・反転の前にリサイズを済ませることで、12MP超の画像丸ごとを回転する無駄なピクセルコピーを排除する。
+/// 2. アルファチャンネルを持たない画像（JPEG等）は RGBA8 へ拡張せず RGB8（U8x3）のまま処理しメモリ帯域とWebPエンコードコストを削減する。
+/// 3. `thread_local!` な `fir::Resizer` の再利用により作業バッファの再確保を抑止する。
 ///
 /// @param img デコード済み画像
 /// @param orientation Exif Orientation (1-8)
 /// @return WebPバイナリデータ
 pub fn resize_and_encode_webp(img: DynamicImage, orientation: u32) -> Result<webp::WebPMemory, String> {
-    let oriented_img = apply_orientation(img, orientation);
-    let (w, h) = oriented_img.dimensions();
-
+    let (w, h) = img.dimensions();
+    // 短辺・長辺ルールは幅・高さの入れ替え（90/270度回転）に対して不変であるため先に縮小できる
     let (target_w, target_h) = calculate_thumbnail_dimensions(w, h);
+    let has_alpha = img.color().has_alpha();
 
-    let rgba_img = oriented_img.to_rgba8();
-    let src_image = fir::images::Image::from_vec_u8(
-        w,
-        h,
-        rgba_img.into_raw(),
-        fir::PixelType::U8x4,
-    )
-    .map_err(|e| format!("fir::Image作成失敗: {:?}", e))?;
+    if has_alpha {
+        let rgba_img = img.into_rgba8();
+        let src_image = fir::images::Image::from_vec_u8(
+            w,
+            h,
+            rgba_img.into_raw(),
+            fir::PixelType::U8x4,
+        )
+        .map_err(|e| format!("fir::Image作成失敗: {:?}", e))?;
 
-    let mut dst_image = fir::images::Image::new(
-        target_w,
-        target_h,
-        fir::PixelType::U8x4,
-    );
+        let mut dst_image = fir::images::Image::new(target_w, target_h, fir::PixelType::U8x4);
+        THREAD_RESIZER.with(|cell| {
+            cell.borrow_mut()
+                .resize(&src_image, &mut dst_image, None)
+                .map_err(|e| format!("リサイズ処理失敗: {:?}", e))
+        })?;
 
-    let mut resizer = fir::Resizer::new();
-    resizer
-        .resize(&src_image, &mut dst_image, None)
-        .map_err(|e| format!("リサイズ処理失敗: {:?}", e))?;
+        if orientation <= 1 || orientation > 8 {
+            let encoder = webp::Encoder::from_rgba(dst_image.buffer(), target_w, target_h);
+            return Ok(encoder.encode(WEBP_QUALITY));
+        }
 
-    let encoder = webp::Encoder::from_rgba(dst_image.buffer(), target_w, target_h);
-    Ok(encoder.encode(WEBP_QUALITY))
+        let small_rgba = image::RgbaImage::from_raw(target_w, target_h, dst_image.into_vec())
+            .ok_or_else(|| "縮小RGBA画像バッファ変換失敗".to_string())?;
+        let oriented_img = apply_orientation(DynamicImage::ImageRgba8(small_rgba), orientation);
+        let (final_w, final_h) = oriented_img.dimensions();
+        let final_rgba = oriented_img.into_rgba8();
+        let encoder = webp::Encoder::from_rgba(final_rgba.as_raw(), final_w, final_h);
+        Ok(encoder.encode(WEBP_QUALITY))
+    } else {
+        let rgb_img = img.into_rgb8();
+        let src_image = fir::images::Image::from_vec_u8(
+            w,
+            h,
+            rgb_img.into_raw(),
+            fir::PixelType::U8x3,
+        )
+        .map_err(|e| format!("fir::Image作成失敗: {:?}", e))?;
+
+        let mut dst_image = fir::images::Image::new(target_w, target_h, fir::PixelType::U8x3);
+        THREAD_RESIZER.with(|cell| {
+            cell.borrow_mut()
+                .resize(&src_image, &mut dst_image, None)
+                .map_err(|e| format!("リサイズ処理失敗: {:?}", e))
+        })?;
+
+        if orientation <= 1 || orientation > 8 {
+            let encoder = webp::Encoder::from_rgb(dst_image.buffer(), target_w, target_h);
+            return Ok(encoder.encode(WEBP_QUALITY));
+        }
+
+        let small_rgb = image::RgbImage::from_raw(target_w, target_h, dst_image.into_vec())
+            .ok_or_else(|| "縮小RGB画像バッファ変換失敗".to_string())?;
+        let oriented_img = apply_orientation(DynamicImage::ImageRgb8(small_rgb), orientation);
+        let (final_w, final_h) = oriented_img.dimensions();
+        let final_rgb = oriented_img.into_rgb8();
+        let encoder = webp::Encoder::from_rgb(final_rgb.as_raw(), final_w, final_h);
+        Ok(encoder.encode(WEBP_QUALITY))
+    }
 }
 
 /// WebP バイナリデータをアトミックにディスクへ書き出す（.tmp 書き出し後に rename）

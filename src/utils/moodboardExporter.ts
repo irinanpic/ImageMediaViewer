@@ -1,12 +1,19 @@
 import { getOriginalImageUrl, getThumbnailUrl } from "../lib/thumbUrl";
-import type { Board, BoardItem, BoardNote } from "../types/board";
+import type { Board, BoardGroup, BoardItem, BoardNote } from "../types/board";
 import { getEffectiveItemRect, getRotatedEffectiveBounds } from "./boardCrop";
+import {
+  computeGroupBounds,
+  computeGroupRenderZIndex,
+  getGroupColorStyle,
+  GROUP_HEADER_HEIGHT,
+  type GroupBounds,
+} from "./moodboardGroup";
 
 /**
  * ムードボードを1枚のPNG画像としてエクスポートするためのオプションインターフェース
  *
  * 変更理由: 仕様書§3.2に基づき、ムードボード上のすべての画像（クリッピング・回転・反転・不透明度）と
- * 付箋メモ（背景色・回転・複数行テキスト）を1枚の高解像度PNGへレンダリングする設定を受け取るため。
+ * 付箋メモ（背景色・回転・複数行テキスト）、およびグループ枠を1枚の高解像度PNGへレンダリングする設定を受け取るため。
  */
 export interface ExportMoodboardOptions {
   /** 対象ムードボード情報 */
@@ -15,6 +22,8 @@ export interface ExportMoodboardOptions {
   items: BoardItem[];
   /** ボード上に配置されている付箋メモ一覧 */
   notes: BoardNote[];
+  /** ボード上に配置されているグループ一覧（省略可、後方互換維持） */
+  groups?: BoardGroup[];
   /** 出力解像度の長辺上限ピクセル（デフォルト: 4096） */
   maxDimension?: number;
   /** 周囲の余白ピクセル（ワールド座標系、デフォルト: 48） */
@@ -80,19 +89,19 @@ export function rotatePointAroundCenter(
 }
 
 /**
- * ムードボード上の全アイテム・メモから全体バウンディングボックス（AABB）と出力スケールを算出する
+ * ムードボード上の全アイテム・メモ・グループ枠から全体バウンディングボックス（AABB）と出力スケールを算出する
  *
- * 変更理由: 仕様書§3.2.2に基づき、クリッピング領域および回転を考慮した正確な外接矩形と、
- * 長辺上限（デフォルト4096px）にクランプした出力スケールを計算・単体テスト可能にするため。
+ * 変更理由: 仕様書§3.2.2に基づき、クリッピング領域・回転・グループ枠のパディングおよびヘッダーを考慮した
+ * 正確な外接矩形と、長辺上限（デフォルト4096px）にクランプした出力スケールを計算・単体テスト可能にするため。
  *
  * @param options エクスポート設定オプション
  * @return 算出されたバウンディングボックスとキャンバス出力サイズ情報
  * @throws アイテムとメモがともに0件の場合にエラーを送出
  */
 export function calculateMoodboardExportLayout(
-  options: Pick<ExportMoodboardOptions, "items" | "notes" | "maxDimension" | "padding">
+  options: Pick<ExportMoodboardOptions, "items" | "notes" | "groups" | "maxDimension" | "padding">
 ): MoodboardExportLayout {
-  const { items, notes } = options;
+  const { items, notes, groups = [] } = options;
   if (items.length === 0 && notes.length === 0) {
     throw new Error("エクスポート対象のアイテムまたはメモが存在しません。");
   }
@@ -135,6 +144,19 @@ export function calculateMoodboardExportLayout(
       if (rotated.y < minY) minY = rotated.y;
       if (rotated.x > maxX) maxX = rotated.x;
       if (rotated.y > maxY) maxY = rotated.y;
+    }
+  }
+
+  // 3. 各グループ枠の外接矩形（余白・ヘッダー込み）でAABBを拡張
+  // 変更理由: グループ枠は所属画像より外側に張り出しているため、見切れなく1枚画像へ収めるため
+  for (const group of groups) {
+    const members = items.filter((it) => it.groupId === group.id);
+    const bounds = computeGroupBounds(group, members);
+    if (bounds) {
+      if (bounds.minX < minX) minX = bounds.minX;
+      if (bounds.minY < minY) minY = bounds.minY;
+      if (bounds.maxX > maxX) maxX = bounds.maxX;
+      if (bounds.maxY > maxY) maxY = bounds.maxY;
     }
   }
 
@@ -272,11 +294,11 @@ export function wrapCanvasTextLines(
 }
 
 /**
- * ムードボード上のすべての画像アイテムと付箋メモを `zIndex` 昇順でオフスクリーンCanvasへ統合描画し、
+ * ムードボード上のすべての画像アイテム・付箋メモ・グループ枠を `zIndex` 昇順でオフスクリーンCanvasへ統合描画し、
  * PNGバイナリ（`Uint8Array`）として出力する
  *
- * 変更理由: 仕様書§3.2に基づき、クリッピング・回転・反転・不透明度・付箋メモの見た目を維持したまま
- * 1枚の資料シート画像としてクリップボードコピー・ファイル保存・ドローソフト連携を行うため。
+ * 変更理由: 仕様書§3.2に基づき、クリッピング・回転・反転・不透明度・付箋メモ・低彩度グループ枠の
+ * 見た目を維持したまま1枚の資料シート画像としてクリップボードコピー・ファイル保存・ドローソフト連携を行うため。
  *
  * @param options エクスポート設定オプション
  * @return PNG画像のバイト列（`Uint8Array`）
@@ -285,7 +307,7 @@ export async function renderMoodboardToPngBytes(
   options: ExportMoodboardOptions
 ): Promise<Uint8Array> {
   const layout = calculateMoodboardExportLayout(options);
-  const { board, items, notes, transparentBg = false } = options;
+  const { board, items, notes, groups = [], transparentBg = false } = options;
 
   const canvas = document.createElement("canvas");
   canvas.width = layout.canvasW;
@@ -310,23 +332,85 @@ export async function renderMoodboardToPngBytes(
   ctx.scale(layout.outScale, layout.outScale);
   ctx.translate(-layout.minX + layout.padding, -layout.minY + layout.padding);
 
-  // 3. 全アイテムとメモを zIndex 昇順で統合ソート
+  // 3. グループ枠・画像アイテム・メモを zIndex 昇順で統合ソート（同Z時は group -> item -> note）
   type RenderEntry =
+    | { kind: "group"; zIndex: number; id: number; data: BoardGroup; bounds: GroupBounds }
     | { kind: "item"; zIndex: number; id: number; data: BoardItem }
     | { kind: "note"; zIndex: number; id: number; data: BoardNote };
 
+  const groupEntries: RenderEntry[] = [];
+  for (const group of groups) {
+    const members = items.filter((it) => it.groupId === group.id);
+    const bounds = computeGroupBounds(group, members);
+    if (!bounds) continue;
+    groupEntries.push({
+      kind: "group",
+      zIndex: computeGroupRenderZIndex(group, members),
+      id: group.id,
+      data: group,
+      bounds,
+    });
+  }
+
+  const kindOrder: Record<RenderEntry["kind"], number> = {
+    group: 0,
+    item: 1,
+    note: 2,
+  };
+
   const entries: RenderEntry[] = [
+    ...groupEntries,
     ...items.map((item) => ({ kind: "item" as const, zIndex: item.zIndex, id: item.id, data: item })),
     ...notes.map((note) => ({ kind: "note" as const, zIndex: note.zIndex, id: note.id, data: note })),
   ].sort((a, b) => {
     if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
-    if (a.kind !== b.kind) return a.kind === "item" ? -1 : 1;
+    if (a.kind !== b.kind) return kindOrder[a.kind] - kindOrder[b.kind];
     return a.id - b.id;
   });
 
   // 4. 各要素を順番に描画
   for (const entry of entries) {
-    if (entry.kind === "item") {
+    if (entry.kind === "group") {
+      const group = entry.data;
+      const bounds = entry.bounds;
+      const colorStyle = getGroupColorStyle(group.color);
+
+      ctx.save();
+      ctx.globalAlpha = 1;
+
+      // 低彩度・半透明の角丸背景と枠線を描画
+      traceRoundedRect(ctx, bounds.x, bounds.y, bounds.width, bounds.height, 12);
+      ctx.fillStyle = colorStyle.fill;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = colorStyle.border;
+      ctx.stroke();
+
+      // ヘッダー帯とタイトルを角丸枠内にクリップして描画
+      ctx.clip();
+      ctx.fillStyle = colorStyle.headerBg;
+      ctx.fillRect(bounds.x, bounds.y, bounds.width, GROUP_HEADER_HEIGHT);
+
+      ctx.beginPath();
+      ctx.moveTo(bounds.x, bounds.y + GROUP_HEADER_HEIGHT);
+      ctx.lineTo(bounds.x + bounds.width, bounds.y + GROUP_HEADER_HEIGHT);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = colorStyle.border;
+      ctx.stroke();
+
+      const title = group.name?.trim() || "Group";
+      ctx.fillStyle = colorStyle.headerText;
+      ctx.textBaseline = "middle";
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.fillText(
+        title,
+        bounds.x + 12,
+        bounds.y + GROUP_HEADER_HEIGHT / 2,
+        Math.max(16, bounds.width - 24)
+      );
+
+      ctx.restore();
+    } else if (entry.kind === "item") {
       const item = entry.data;
       const eff = getEffectiveItemRect(item);
       if (eff.fullWidth <= 0 || eff.fullHeight <= 0 || eff.width <= 0 || eff.height <= 0) {

@@ -9,6 +9,23 @@ import {
   detectSwipeDirection,
 } from "../../utils/gestureMath";
 
+/** ビューア操作ジェスチャーから除外すべきUI要素・モーダル・オーバーレイのセレクタ */
+const EXCLUDED_GESTURE_TARGET_SELECTOR =
+  "button, input, select, textarea, a, [role='dialog'], [role='menu'], [data-viewer-overlay='true']";
+
+/**
+ * イベント発生元がビューアのズーム・パン・スワイプ対象外（モーダル、詳細パネル、メニュー、フォーム要素等）かを判定する
+ *
+ * 変更理由: 情報パネルやダイアログ上のホイール・マウスダウン・ダブルクリックで画像が誤って拡大・移動するのを防ぐため。
+ *
+ * @param target イベントのターゲット要素
+ * @return 除外対象要素の内部であれば true
+ */
+function isExcludedGestureTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest(EXCLUDED_GESTURE_TARGET_SELECTOR));
+}
+
 export interface ViewerGestureOptions {
   /** 次の画像へ進むコールバック（等倍時スワイプ送り用） */
   onNext?: () => void;
@@ -33,6 +50,7 @@ export interface ViewerGestureOptions {
  * @param containerRef 画像表示領域コンテナのRef
  * @param imgRef 表示中の画像要素Ref（原寸ピクセル等倍計算用）
  * @param options 前後画像切り替えコールバックなどの追加オプション
+ * @return なし
  */
 export function useViewerGestures(
   containerRef: React.RefObject<HTMLDivElement | null>,
@@ -108,7 +126,7 @@ export function useViewerGestures(
 
     // 1. マウスホイールズーム処理
     const handleWheel = (e: WheelEvent) => {
-      if ((e.target as HTMLElement)?.closest("button, input, select")) return;
+      if (isExcludedGestureTarget(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -140,14 +158,14 @@ export function useViewerGestures(
 
     // 2. ダブルクリック
     const handleDoubleClick = (e: MouseEvent) => {
-      if ((e.target as HTMLElement)?.closest("button, input, select")) return;
+      if (isExcludedGestureTarget(e.target)) return;
       handleToggleZoomAt(e.clientX, e.clientY);
     };
 
     // 3. マウスドラッグパン
     const handleMouseDown = (e: MouseEvent) => {
       if (e.button !== 0) return;
-      if ((e.target as HTMLElement)?.closest("button, input, select")) return;
+      if (isExcludedGestureTarget(e.target)) return;
 
       const current = transformRef.current;
       if (current.zoom > 1.0) {
@@ -185,7 +203,7 @@ export function useViewerGestures(
 
     // 4. タッチジェスチャー処理 (Touch Events: ピンチズーム、パン、スワイプ、ダブルタップ)
     const handleTouchStart = (e: TouchEvent) => {
-      if ((e.target as HTMLElement)?.closest("button, input, select")) return;
+      if (isExcludedGestureTarget(e.target)) return;
 
       const current = transformRef.current;
       const now = Date.now();
@@ -260,7 +278,7 @@ export function useViewerGestures(
     };
 
     const handleTouchMove = (e: TouchEvent) => {
-      if ((e.target as HTMLElement)?.closest("button, input, select")) return;
+      if (isExcludedGestureTarget(e.target)) return;
 
       if (longPressTimerRef.current) {
         const touch = e.touches[0];
@@ -384,10 +402,12 @@ export function useViewerGestures(
       }
     };
 
-    // イベント登録
-    window.addEventListener("wheel", handleWheel, { passive: false });
-    window.addEventListener("dblclick", handleDoubleClick);
-    window.addEventListener("mousedown", handleMouseDown);
+    // マウスイベントのうち開始契機（wheel/dblclick/mousedown）は画像コンテナ el のみに登録し、
+    // コンテナ外のモーダル・詳細パネル・ツールバー上での操作を確実に除外する。
+    // ドラッグ追従（mousemove/mouseup）はコンテナ外へ出た際も解放できるよう window に登録する。
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    el.addEventListener("dblclick", handleDoubleClick);
+    el.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("mousemove", handleMouseMove);
     window.addEventListener("mouseup", handleMouseUp);
 
@@ -402,9 +422,9 @@ export function useViewerGestures(
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
-      window.removeEventListener("wheel", handleWheel);
-      window.removeEventListener("dblclick", handleDoubleClick);
-      window.removeEventListener("mousedown", handleMouseDown);
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("dblclick", handleDoubleClick);
+      el.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
 

@@ -8,7 +8,7 @@ use ts_rs::TS;
 /// モバイル環境（Android）との互換性を確保するため、デフォルトでは環境依存の項目を配置せず空配列とする。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct CustomContextMenuItem {
     /// 項目の一意識別子
     pub id: String,
@@ -37,7 +37,7 @@ fn default_true() -> bool {
 /// その場で切り替えたり、カスタム検索エンジンを追加・管理できるようにするため。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct ImageSearchEngineConfig {
     /// 一意な識別子 (例: "google_lens", "yandex", "custom-17100000")
     pub id: String,
@@ -125,7 +125,7 @@ pub fn default_image_search_engines() -> Vec<ImageSearchEngineConfig> {
 /// および類似画像検索エンジン設定を専用の構造体で一元管理し、ロジックとデータを明確に分離するため。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../src/types/generated/")]
+#[ts(export, export_to = "../../src/types/generated/")]
 pub struct AppSettings {
     /// メインウィンドウの「×」ボタンを押した際、タスクトレイに常駐させるかどうかのフラグ
     /// true: ウィンドウを非表示にしてタスクトレイに常駐（デフォルト）

@@ -123,9 +123,20 @@ export const Sidebar: React.FC = () => {
   // デスクトップ環境向けサイドバー幅リサイズドラッグ状態
   const [isResizing, setIsResizing] = useState(false);
   const isResizingRef = React.useRef(false);
+  const resizeCleanupRef = React.useRef<(() => void) | null>(null);
+
+  // アンマウント時にリサイズ中だった場合でも window リスナーを確実に解放
+  React.useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const handleMouseDownResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
+
     isResizingRef.current = true;
     setIsResizing(true);
     const startX = e.clientX;
@@ -139,15 +150,21 @@ export const Sidebar: React.FC = () => {
       setSidebarWidth(nextWidth);
     };
 
-    const handleMouseUp = () => {
+    const cleanup = () => {
       isResizingRef.current = false;
       setIsResizing(false);
       window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
     };
 
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", handleMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const handleDoubleClickReset = () => {
@@ -298,14 +315,18 @@ export const Sidebar: React.FC = () => {
   // Tauri ネイティブのドラッグ＆ドロップイベント監視
   // 変更理由: OSエクスプローラーからフォルダがドロップされた際、
   // セキュリティ制限による空パスを回避し、Tauri API経由で対象フォルダの絶対パスをダイレクトに自動登録する
+  // また非同期完了前アンマウント時のリスナーリークを防ぐためキャンセルフラグで保護する
   React.useEffect(() => {
     if (!isTauriEnvironment()) return;
 
+    let cancelled = false;
     let unlistenFn: (() => void) | null = null;
     import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) => {
+        if (cancelled) return;
         getCurrentWebview()
           .onDragDropEvent(async (event) => {
+            if (cancelled) return;
             // ムードボード表示中は MoodboardCanvas 側のドロップハンドラ（直接画像配置）へ委譲する
             if (useAppStore.getState().currentView === "board") {
               return;
@@ -314,20 +335,29 @@ export const Sidebar: React.FC = () => {
               const paths = event.payload.paths;
               if (paths && paths.length > 0) {
                 for (const p of paths) {
+                  if (cancelled) return;
                   await addFolderByPath(p);
                 }
               }
             }
           })
           .then((unlisten) => {
-            unlistenFn = unlisten;
+            if (cancelled) {
+              unlisten();
+            } else {
+              unlistenFn = unlisten;
+            }
           })
           .catch(console.error);
       })
       .catch(console.error);
 
     return () => {
-      if (unlistenFn) unlistenFn();
+      cancelled = true;
+      if (unlistenFn) {
+        unlistenFn();
+        unlistenFn = null;
+      }
     };
   }, []);
 

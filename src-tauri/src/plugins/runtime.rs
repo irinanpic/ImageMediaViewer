@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use crate::pipeline::exif::ExtractedMetadata;
+use crate::pipeline::exif::{normalize_mtime_to_local_wall_clock, ExtractedMetadata};
 use super::extractor::{
-    extract_binary_slice, extract_dimensions_from_png, extract_via_command,
+    apply_no_window_flag, extract_binary_slice, extract_dimensions_from_png, extract_via_command,
     parse_signature_bytes, BinaryPluginHost,
 };
 use super::format::ImageFormatPlugin;
@@ -237,10 +237,15 @@ impl ImageFormatPlugin for DynamicFormatPlugin {
             height
         );
 
-        let ext = self.manifest.extensions.first().cloned();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .or_else(|| self.manifest.extensions.first().cloned());
 
         Ok(ExtractedMetadata {
-            taken_at: mtime_secs,
+            taken_at: normalize_mtime_to_local_wall_clock(mtime_secs),
             taken_at_source: 1, // mtime
             width,
             height,
@@ -403,21 +408,13 @@ impl ImageFormatPlugin for BuiltinRawFormatPlugin {
         file: &mut File,
         mtime_secs: i64,
     ) -> Result<ExtractedMetadata, String> {
-        use chrono::TimeZone;
-
         let extracted = self.get_or_extract(path, Some(file))?;
 
         let (taken_at, taken_at_source) = if let Some(ts) = extracted.taken_at {
             (ts, 0)
         } else {
             // mtime をローカル壁時計時刻としてUTCに揃える（pipeline/exif.rs と同一基準）
-            let local_dt: chrono::DateTime<chrono::Local> =
-                chrono::DateTime::from_timestamp(mtime_secs, 0)
-                    .map(|utc| utc.with_timezone(&chrono::Local))
-                    .unwrap_or_else(chrono::Local::now);
-            let naive = local_dt.naive_local();
-            let normalized_epoch = chrono::Utc.from_utc_datetime(&naive).timestamp();
-            (normalized_epoch, 1)
+            (normalize_mtime_to_local_wall_clock(mtime_secs), 1)
         };
 
         let format = path
@@ -486,10 +483,72 @@ pub fn split_archive_virtual_path(file_path: &str) -> Option<(&str, &str)> {
     file_path.split_once("!/")
 }
 
+/// 非負整数を SQLite バイナリ順序が単調一致する `'0'..'9'` 可変長タグへ追記する
+#[inline]
+fn push_unary9_len(out: &mut String, mut n: usize) {
+    while n >= 9 {
+        out.push('9');
+        n -= 9;
+    }
+    out.push((b'0' + n as u8) as char);
+}
+
+/// 文字列から SQLite BINARY 照合でも自然順（`compare_natural` と完全同値）になるソートキーを生成する
+///
+/// 変更理由: DB 側の `ORDER BY ... COLLATE NATURALSORT` はインデックスを利用できず全件ソートになるため、
+/// 数値列の桁数・有意数字・先頭ゼロ数および英字小文字化を事前エンコードしたキーを格納し、
+/// 通常の B-Tree インデックスだけで O(log N) の自然順ページングと前後関係解決を実現するため。
+///
+/// @param path ソートキーを生成する元パス文字列
+/// @return 自然順と辞書順が一致する正規化済みソートキー
+pub fn compute_natural_sort_key(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 16);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num = &bytes[start..i];
+            let nz = num.iter().position(|&c| c != b'0').unwrap_or(num.len());
+            let trimmed = &num[nz..];
+            let leading_zeros = nz;
+
+            // 1. 有意桁数を `'0'..'9'` の単調タグで出力（`'/'` < `'0'..='9'` < `':'` の関係も維持）
+            push_unary9_len(&mut out, trimmed.len());
+            // 2. 先頭ゼロを除いた有意数字列（同桁長同士なら辞書順＝数値大小順）
+            for &d in trimmed {
+                out.push(d as char);
+            }
+            // 3. 同一数値（例: "7" vs "007", "0" vs "00"）のタイブレーク用に先頭ゼロ数を出力
+            push_unary9_len(&mut out, leading_zeros);
+        } else if b < 0x80 {
+            out.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else {
+            // マルチバイトUTF-8文字はそのまま文字境界単位で追加
+            let s = &path[i..];
+            if let Some(ch) = s.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
 /// ファイル名・相対パス用の自然順ソート（Natural Sort）比較関数
 ///
 /// 変更理由: アーカイブ内の連番画像（`page1.jpg`, `page2.jpg`, ..., `page10.jpg`）を
 /// 辞書順（`page1.jpg`, `page10.jpg`, `page2.jpg`）ではなく人間の直感に沿ったページ順で並べるため。
+/// 比較時にヒープ確保（`String::new()`）を行わない `&[u8]` ゼロアロケーション比較により高速化する。
 ///
 /// @param a 比較文字列A
 /// @param b 比較文字列B
@@ -497,65 +556,60 @@ pub fn split_archive_virtual_path(file_path: &str) -> Option<(&str, &str)> {
 pub fn compare_natural(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    let mut chars_a = a.chars().peekable();
-    let mut chars_b = b.chars().peekable();
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
 
-    loop {
-        match (chars_a.peek(), chars_b.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut num_a_str = String::new();
-                    while let Some(&c) = chars_a.peek() {
-                        if c.is_ascii_digit() {
-                            num_a_str.push(c);
-                            chars_a.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut num_b_str = String::new();
-                    while let Some(&c) = chars_b.peek() {
-                        if c.is_ascii_digit() {
-                            num_b_str.push(c);
-                            chars_b.next();
-                        } else {
-                            break;
-                        }
-                    }
+    while ia < ba.len() && ib < bb.len() {
+        let ca = ba[ia];
+        let cb = bb[ib];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let start_a = ia;
+            while ia < ba.len() && ba[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let start_b = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
 
-                    // 先頭ゼロを除去した数値桁数・数値大小で比較
-                    let trim_a = num_a_str.trim_start_matches('0');
-                    let trim_b = num_b_str.trim_start_matches('0');
-                    match trim_a.len().cmp(&trim_b.len()) {
-                        Ordering::Equal => match trim_a.cmp(trim_b) {
-                            Ordering::Equal => {
-                                // 数値として同じ（例: "01" と "1"）なら桁数（ゼロの多さ）で決定的に比較
-                                match num_a_str.len().cmp(&num_b_str.len()) {
-                                    Ordering::Equal => continue,
-                                    ord => return ord,
-                                }
-                            }
+            let num_a = &ba[start_a..ia];
+            let num_b = &bb[start_b..ib];
+
+            // 先頭ゼロを除去した数値桁数・数値大小で比較
+            let nz_a = num_a.iter().position(|&c| c != b'0').unwrap_or(num_a.len());
+            let nz_b = num_b.iter().position(|&c| c != b'0').unwrap_or(num_b.len());
+            let trim_a = &num_a[nz_a..];
+            let trim_b = &num_b[nz_b..];
+
+            match trim_a.len().cmp(&trim_b.len()) {
+                Ordering::Equal => match trim_a.cmp(trim_b) {
+                    Ordering::Equal => {
+                        // 数値として同じ（例: "01" と "1"）なら桁数（ゼロの多さ）で決定的に比較
+                        match num_a.len().cmp(&num_b.len()) {
+                            Ordering::Equal => continue,
                             ord => return ord,
-                        },
-                        ord => return ord,
-                    }
-                } else {
-                    let la = ca.to_ascii_lowercase();
-                    let lb = cb.to_ascii_lowercase();
-                    match la.cmp(&lb) {
-                        Ordering::Equal => {
-                            chars_a.next();
-                            chars_b.next();
                         }
-                        ord => return ord,
                     }
+                    ord => return ord,
+                },
+                ord => return ord,
+            }
+        } else {
+            let la = ca.to_ascii_lowercase();
+            let lb = cb.to_ascii_lowercase();
+            match la.cmp(&lb) {
+                Ordering::Equal => {
+                    ia += 1;
+                    ib += 1;
                 }
+                ord => return ord,
             }
         }
     }
+
+    (ba.len() - ia).cmp(&(bb.len() - ib))
 }
 
 /// アーカイブ内エントリの軽量メタデータ（展開せずにセントラルディレクトリ等から取得）
@@ -959,8 +1013,10 @@ impl ArchivePlugin for ExternalCliArchivePlugin {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
 
-        let output = std::process::Command::new(&exe)
-            .args(&args)
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        apply_no_window_flag(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| format!("外部アーカイブコマンドの実行に失敗 ({}): {}", exe.display(), e))?;
 
@@ -1108,8 +1164,10 @@ impl ArchivePlugin for ExternalCliArchivePlugin {
             })
             .collect();
 
-        let output = std::process::Command::new(&exe)
-            .args(&args)
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        apply_no_window_flag(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| format!("外部アーカイブ抽出コマンドの実行に失敗 ({}): {}", exe.display(), e))?;
 
@@ -1488,5 +1546,57 @@ mod tests {
         assert_eq!(&thumb[8..12], b"WEBP");
         let thumb_img = image::load_from_memory(&thumb).unwrap();
         assert!(thumb_img.height() > thumb_img.width(), "Orientation=6 により縦長WebPサムネイルが生成されること");
+    }
+
+    #[test]
+    fn test_natural_sort_key_matches_compare_natural() {
+        let samples = vec![
+            "0",
+            "00",
+            "0b",
+            "00a",
+            "1",
+            "7",
+            "007",
+            "7b",
+            "007a",
+            "10",
+            "999999999",
+            "10000000000",
+            "a/",
+            "a0",
+            "a1",
+            "a10",
+            "a10b",
+            "a:",
+            "ch01/002.png",
+            "ch01/010.png",
+            "ch02/001.png",
+            "Folder2/page1.png",
+            "folder10/page2.png",
+            "img1.png",
+            "img01.png",
+            "img2.png",
+            "img10.png",
+            "画像02.png",
+            "画像10.png",
+        ];
+
+        for i in 0..samples.len() {
+            for j in 0..samples.len() {
+                let a = samples[i];
+                let b = samples[j];
+                let ord_cmp = compare_natural(a, b);
+                let ord_key = compute_natural_sort_key(a).cmp(&compute_natural_sort_key(b));
+                assert_eq!(
+                    ord_key, ord_cmp,
+                    "ソートキー比較と compare_natural が不一致: a={:?} ({:?}), b={:?} ({:?})",
+                    a,
+                    compute_natural_sort_key(a),
+                    b,
+                    compute_natural_sort_key(b)
+                );
+            }
+        }
     }
 }

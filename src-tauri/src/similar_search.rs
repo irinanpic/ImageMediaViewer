@@ -1051,7 +1051,7 @@ pub(crate) fn resolve_windows_default_https_browser() -> Option<PathBuf> {
 /// @param app Tauri AppHandle
 /// @param html_path 生成済み一時 HTML ファイルのパス
 /// @return ブラウザ起動成功時は `Ok(())`、すべての起動手段が失敗した場合は `AppError`
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn open_local_html_in_default_browser(
     app: &AppHandle,
     html_path: &Path,
@@ -1878,7 +1878,7 @@ pub async fn execute_similar_search_upload(
             launch_android_native_share(&app, &state, &engine_id, &jpeg_bytes, prior_diagnostic)
         }
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let mut diagnostics: Vec<String> = Vec::new();
 
@@ -1947,6 +1947,36 @@ pub async fn execute_similar_search_upload(
                 opened_via_form: false,
                 method: "fallback".to_string(),
                 diagnostic: Some(combined_reason),
+            })
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let mut diagnostics: Vec<String> = Vec::new();
+            if let Some(engine) = detected {
+                match try_upload_similar_search(engine, &jpeg_bytes, &resolved_locale) {
+                    Ok(result_url) => {
+                        return Ok(SimilarSearchUploadResult {
+                            result_url: Some(result_url),
+                            shared_natively: false,
+                            opened_via_form: false,
+                            method: "direct_upload".to_string(),
+                            diagnostic: None,
+                        });
+                    }
+                    Err(reason) => diagnostics.push(reason),
+                }
+            }
+            Ok(SimilarSearchUploadResult {
+                result_url: None,
+                shared_natively: false,
+                opened_via_form: false,
+                method: "fallback".to_string(),
+                diagnostic: if diagnostics.is_empty() {
+                    None
+                } else {
+                    Some(diagnostics.join(" / "))
+                },
             })
         }
     })

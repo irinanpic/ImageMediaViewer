@@ -49,35 +49,74 @@ pub fn add_watched_folder(conn: &Connection, path: &str, added_at: i64) -> Resul
     })
 }
 
+/// `images` テーブルの派生高速検索カラム（アーカイブエントリ判定・ローカル日・自然順ソートキー）を一括計算する
+///
+/// 変更理由: 挿入・更新の複数箇所で計算ロジックが重複しないようにし、
+/// 部分インデックスおよび高速ソート・集計が常に整合した値を参照できるようにするため。
+#[inline]
+fn compute_image_index_fields(file_path: &str, taken_at: i64) -> (i64, i64, String) {
+    let is_archive_entry = if file_path.contains("!/") { 1 } else { 0 };
+    let taken_day = taken_at.div_euclid(86400);
+    let natural_sort_key = crate::plugins::compute_natural_sort_key(file_path);
+    (is_archive_entry, taken_day, natural_sort_key)
+}
+
+/// 候補グループID群のうち、所属アイテムが0件になった空グループをDBから自動削除する
+///
+/// 変更理由: 他グループへの移動・グループ解除・アイテム削除の後に
+/// 空のグループ枠が幽霊状態としてボード上に残存するのを防ぐため。
+fn delete_groups_if_empty(conn: &Connection, candidate_group_ids: &[i64]) -> Result<()> {
+    for &gid in candidate_group_ids {
+        conn.execute(
+            "DELETE FROM board_groups
+             WHERE id = ?1
+               AND NOT EXISTS (SELECT 1 FROM board_items bi WHERE bi.group_id = ?1);",
+            params![gid],
+        )?;
+    }
+    Ok(())
+}
+
 /// 監視対象フォルダを削除
 ///
-/// 変更理由: ON DELETE CASCADEにより紐づくimagesレコードも一括削除されるが、
-/// ムードボード（board_items）上に配置されている画像は消去せずスタンドアロン（folder_id = 0）へ退避する。
+/// 変更理由: トランザクション内でボード配置済み画像のスタンドアロン（folder_id = 0）退避と
+/// 監視フォルダ削除を原子的に実行し、途中失敗によるレコード消失を防ぐため。
 ///
-/// @param conn DB書き込み接続
+/// @param conn DB書き込み接続（トランザクション用可変参照）
 /// @param id フォルダID
 /// @return 成功時Ok(())
-pub fn remove_watched_folder(conn: &Connection, id: i64) -> Result<()> {
+pub fn remove_watched_folder(conn: &mut Connection, id: i64) -> Result<()> {
     if id <= 0 {
         return Ok(());
     }
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE images SET folder_id = 0 WHERE folder_id = ?1 AND EXISTS (SELECT 1 FROM board_items bi WHERE bi.image_id = images.id);",
         params![id],
     )?;
-    conn.execute("DELETE FROM watched_folders WHERE id = ?1 AND id > 0;", params![id])?;
+    tx.execute("DELETE FROM watched_folders WHERE id = ?1 AND id > 0;", params![id])?;
+    tx.commit()?;
     Ok(())
 }
 
 /// 単一の画像レコードをID指定で削除する
 ///
-/// 変更理由: ゴミ箱移動（trash_file）時にDBから該当画像メタデータを確実にパージするため
+/// 変更理由: ゴミ箱移動（trash_file）時にDBから該当画像メタデータを確実にパージし、
+/// CASCADE で消えたボードアイテムにより空になったグループ枠も連動整理するため。
 ///
 /// @param conn DB書き込み接続
 /// @param id 画像ID
 /// @return 成功時Ok(())
 pub fn delete_image(conn: &Connection, id: i64) -> Result<()> {
+    let affected_groups: Vec<i64> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT group_id FROM board_items WHERE image_id = ?1 AND group_id IS NOT NULL;",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<_>>>()?
+    };
     conn.execute("DELETE FROM images WHERE id = ?1;", params![id])?;
+    delete_groups_if_empty(conn, &affected_groups)?;
     Ok(())
 }
 
@@ -86,14 +125,14 @@ pub fn delete_image(conn: &Connection, id: i64) -> Result<()> {
 /// @param conn DB接続
 /// @return フォルダ一覧
 pub fn get_watched_folders(conn: &Connection) -> Result<Vec<WatchedFolder>> {
-    // 変更理由: オンデマンド展開されたアーカイブ内エントリ（*!/*）がルート監視フォルダの画像枚数を
-    // 意図せず肥大化させないよう、通常ファイルのみを集計対象とする。
+    // 変更理由: 部分インデックスを活用できる `is_archive_entry = 0` カラム条件へ統一し、
+    // オンデマンド展開されたアーカイブ内エントリを高速かつ正確に集計対象から除外する。
     let mut stmt = conn.prepare_cached(
         "SELECT f.id, f.path, COUNT(i.id) AS cnt,
                 COALESCE(SUM(CASE WHEN i.thumb_status = 1 THEN 1 ELSE 0 END), 0) AS thumb_cnt,
                 COALESCE(SUM(CASE WHEN i.thumb_status = 2 THEN 1 ELSE 0 END), 0) AS failed_cnt
          FROM watched_folders f
-         LEFT JOIN images i ON f.id = i.folder_id AND i.file_path NOT GLOB '*!/*'
+         LEFT JOIN images i ON f.id = i.folder_id AND i.is_archive_entry = 0
          WHERE f.id > 0
          GROUP BY f.id, f.path
          ORDER BY f.id ASC;",
@@ -153,9 +192,11 @@ pub fn upsert_images(conn: &mut Connection, records: &[NewImageRecord]) -> Resul
             "INSERT INTO images (
                 folder_id, file_path, file_size, file_mtime, taken_at,
                 taken_at_source, width, height, orientation, format,
-                quick_hash, thumb_status, indexed_at, source_url
+                quick_hash, thumb_status, indexed_at, source_url,
+                is_archive_entry, taken_day, natural_sort_key
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13,
+                ?14, ?15, ?16
              )
              ON CONFLICT(file_path) DO UPDATE SET
                 folder_id = CASE WHEN excluded.folder_id > 0 THEN excluded.folder_id ELSE images.folder_id END,
@@ -170,10 +211,15 @@ pub fn upsert_images(conn: &mut Connection, records: &[NewImageRecord]) -> Resul
                 quick_hash = excluded.quick_hash,
                 thumb_status = CASE WHEN images.file_mtime <> excluded.file_mtime THEN 0 ELSE images.thumb_status END,
                 indexed_at = excluded.indexed_at,
-                source_url = COALESCE(excluded.source_url, images.source_url);",
+                source_url = COALESCE(excluded.source_url, images.source_url),
+                is_archive_entry = excluded.is_archive_entry,
+                taken_day = excluded.taken_day,
+                natural_sort_key = excluded.natural_sort_key;",
         )?;
 
         for r in records {
+            let (is_archive_entry, taken_day, natural_sort_key) =
+                compute_image_index_fields(&r.file_path, r.taken_at);
             stmt.execute(params![
                 r.folder_id,
                 r.file_path,
@@ -188,6 +234,9 @@ pub fn upsert_images(conn: &mut Connection, records: &[NewImageRecord]) -> Resul
                 r.quick_hash,
                 r.indexed_at,
                 r.source_url,
+                is_archive_entry,
+                taken_day,
+                natural_sort_key,
             ])?;
         }
     }
@@ -303,7 +352,7 @@ fn build_timeline_where_clause(
 
     let Some(f) = filter else {
         // フィルタ無指定（全画像表示または監視フォルダルート表示）ではアーカイブ内部エントリを除外
-        clauses.push(format!("{}file_path NOT GLOB '*!/*'", pfx));
+        clauses.push(format!("{}is_archive_entry = 0", pfx));
         return Ok((clauses.join(" AND "), params_vec));
     };
 
@@ -368,12 +417,13 @@ fn build_timeline_where_clause(
                             params_vec.push(rusqlite::types::Value::Text(upper_back));
                         } else {
                             // パターンB: "!/ "を含まないパス指定（"2024/Summer" または "manga.zip"）
-                            // アーカイブファイル自体のパスとして DB に `.../manga.zip!/...` が存在するかを高速チェックし、
-                            // または拡張子・実ファイル判定でアーカイブか通常ディレクトリかを両方カバーする。
+                            // POSIX 環境と Windows 環境のどちらのパス区切りでも実ファイルを正しく検出し、
+                            // DB に `.../manga.zip!/...` が存在するかも確認してアーカイブか通常ディレクトリかを判定する。
                             let arch_slash = format!("{}/{}", norm_root, rel_from_root);
                             let arch_back = format!("{}\\{}", win_root, rel_from_root.replace('/', "\\"));
-                            let candidate_path = Path::new(&arch_back);
-                            let looks_like_archive_file = candidate_path.is_file() || {
+                            let looks_like_archive_file = Path::new(&arch_slash).is_file()
+                                || Path::new(&arch_back).is_file()
+                                || {
                                 let lower_arch_s = format!("{}!/", arch_slash);
                                 let upper_arch_s = format!("{}!0", arch_slash);
                                 let lower_arch_b = format!("{}!/", arch_back);
@@ -405,7 +455,8 @@ fn build_timeline_where_clause(
                                 let sub_prefix_slash = format!("{}/", arch_slash);
                                 let sub_upper_slash = format!("{}0", arch_slash);
                                 let sub_prefix_back = format!("{}\\", arch_back);
-                                let sub_upper_back = format!("{}}}", arch_back);
+                                // ASCII `\` (92) の直後文字は `]` (93) であるため、上限値には `}` (125) ではなく `]` を使用する
+                                let sub_upper_back = format!("{}]", arch_back);
 
                                 clauses.push(format!(
                                     "(({0}file_path >= ? AND {0}file_path < ?) OR ({0}file_path >= ? AND {0}file_path < ?))",
@@ -423,9 +474,9 @@ fn build_timeline_where_clause(
         }
     }
 
-    // アーカイブ仮想フォルダを選択していない場合は、アーカイブ内エントリ（*!/*）をタイムラインから除外する
+    // アーカイブ仮想フォルダを選択していない場合は、アーカイブ内エントリを部分インデックス対応カラムで除外する
     if !is_archive_target {
-        clauses.push(format!("{}file_path NOT GLOB '*!/*'", pfx));
+        clauses.push(format!("{}is_archive_entry = 0", pfx));
     }
 
     // 2. ファイル名検索（AND / OR / NOT ＋ ワイルドカード * / ? 対応）
@@ -551,8 +602,9 @@ fn build_timeline_where_clause(
                 }
             } else {
                 let count_needed = unique_ids.len() as i64;
+                // 変更理由: 相関サブクエリによる行ごとの再評価を回避し、image_tags 主キー順の GROUP BY 集計で AND 条件を高速化する
                 clauses.push(format!(
-                    "(SELECT COUNT(DISTINCT it.tag_id) FROM image_tags it WHERE it.image_id = {}id AND it.tag_id IN ({})) = ?",
+                    "{}id IN (SELECT it.image_id FROM image_tags it WHERE it.tag_id IN ({}) GROUP BY it.image_id HAVING COUNT(DISTINCT it.tag_id) = ?)",
                     pfx, placeholders
                 ));
                 for tid in unique_ids {
@@ -603,13 +655,10 @@ pub fn get_timeline_images(
     get_timeline_images_filtered(conn, offset, limit, folder_id, sort_by, None)
 }
 
-/// タイムラインの表示ソート順とフィルタ条件に応じた SQL ORDER BY 句を返す共通ヘルパー
-///
-/// 変更理由: 画像ページング取得と「しおり」対象画像のインデックス解決で並び順の判定ロジックを完全に共有するため。
-fn build_timeline_order_sql(sort: TimelineSort, filter: Option<&TimelineFilter>) -> &'static str {
-    // 変更理由: アーカイブ閲覧時およびファイル名ソート時において、`page1.jpg, page2.jpg, ..., page10.jpg` の
-    // 自然順（COLLATE NATURAL）が維持されるようにし、漫画・連番作品が正しいページ順で表示されるようにする。
-    let is_archive_filter = filter
+/// サブフォルダ指定がアーカイブ仮想フォルダを対象としているか判定する
+#[inline]
+fn is_archive_sub_folder_filter(filter: Option<&TimelineFilter>) -> bool {
+    filter
         .and_then(|f| f.sub_folder_path.as_deref())
         .map(|s| {
             let trimmed = s.trim();
@@ -625,20 +674,36 @@ fn build_timeline_order_sql(sort: TimelineSort, filter: Option<&TimelineFilter>)
                     })
                     .unwrap_or(false)
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+/// エポック日（`taken_day = taken_at.div_euclid(86400)`）を `"YYYY-MM-DD"` 文字列へ整形する
+#[inline]
+fn format_taken_day(taken_day: i64) -> String {
+    chrono::DateTime::from_timestamp(taken_day.saturating_mul(86400), 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_string())
+}
+
+/// タイムラインの表示ソート順とフィルタ条件に応じた SQL ORDER BY 句を返す共通ヘルパー
+///
+/// 変更理由: `COLLATE NATURALSORT` は標準B-Treeインデックスを利用できず全件ソートとなるため、
+/// 事前正規化済み `i.natural_sort_key` インデックスを用いた高速自然順ページングへ移行する。
+fn build_timeline_order_sql(sort: TimelineSort, filter: Option<&TimelineFilter>) -> &'static str {
+    let is_archive_filter = is_archive_sub_folder_filter(filter);
 
     match sort {
         TimelineSort::TakenAtDesc => "ORDER BY i.taken_at DESC, i.id DESC",
         TimelineSort::TakenAtAsc => "ORDER BY i.taken_at ASC, i.id ASC",
         TimelineSort::Folder => {
             if is_archive_filter {
-                "ORDER BY i.folder_id ASC, i.file_path COLLATE NATURALSORT ASC, i.id ASC"
+                "ORDER BY i.folder_id ASC, i.natural_sort_key ASC, i.id ASC"
             } else {
                 "ORDER BY i.folder_id ASC, i.taken_at DESC, i.id DESC"
             }
         }
-        TimelineSort::NameAsc => "ORDER BY i.file_path COLLATE NATURALSORT ASC, i.id ASC",
-        TimelineSort::NameDesc => "ORDER BY i.file_path COLLATE NATURALSORT DESC, i.id DESC",
+        TimelineSort::NameAsc => "ORDER BY i.natural_sort_key ASC, i.id ASC",
+        TimelineSort::NameDesc => "ORDER BY i.natural_sort_key DESC, i.id DESC",
     }
 }
 
@@ -746,12 +811,7 @@ pub fn get_timeline_summary_filtered(
     let mut buckets = Vec::new();
 
     let (where_sql, params_vec) = build_timeline_where_clause(conn, "i", folder_id, filter)?;
-    let count_sql = format!("SELECT COUNT(*) FROM images i WHERE {};", where_sql);
-    let total: i64 = conn.query_row(
-        &count_sql,
-        rusqlite::params_from_iter(params_vec.clone()),
-        |row| row.get(0),
-    )?;
+    let total: i64;
 
     match sort {
         TimelineSort::Folder => {
@@ -774,28 +834,38 @@ pub fn get_timeline_summary_filtered(
             for b in rows {
                 buckets.push(b?);
             }
+            total = buckets.iter().map(|b| b.count).sum();
         }
         TimelineSort::TakenAtAsc => {
             let group_sql = format!(
-                "SELECT strftime('%Y-%m-%d', i.taken_at, 'unixepoch') AS day, COUNT(*) AS cnt
+                "SELECT i.taken_day, COUNT(*) AS cnt
                  FROM images i
                  WHERE {}
-                 GROUP BY day
-                 ORDER BY day ASC;",
+                 GROUP BY i.taken_day
+                 ORDER BY i.taken_day ASC;",
                 where_sql
             );
             let mut stmt = conn.prepare_cached(&group_sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
-                let day: Option<String> = row.get(0)?;
-                let day_str = day.unwrap_or_else(|| "1970-01-01".to_string());
+                let day_num: i64 = row.get(0)?;
                 let count: i64 = row.get(1)?;
-                Ok(DayBucket { day: day_str, count })
+                Ok(DayBucket {
+                    day: format_taken_day(day_num),
+                    count,
+                })
             })?;
             for b in rows {
                 buckets.push(b?);
             }
+            total = buckets.iter().map(|b| b.count).sum();
         }
         TimelineSort::NameAsc | TimelineSort::NameDesc => {
+            let count_sql = format!("SELECT COUNT(*) FROM images i WHERE {};", where_sql);
+            total = conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(params_vec),
+                |row| row.get(0),
+            )?;
             let title = if sort == TimelineSort::NameAsc {
                 "ファイル名 (A → Z)"
             } else {
@@ -810,23 +880,26 @@ pub fn get_timeline_summary_filtered(
         }
         TimelineSort::TakenAtDesc => {
             let group_sql = format!(
-                "SELECT strftime('%Y-%m-%d', i.taken_at, 'unixepoch') AS day, COUNT(*) AS cnt
+                "SELECT i.taken_day, COUNT(*) AS cnt
                  FROM images i
                  WHERE {}
-                 GROUP BY day
-                 ORDER BY day DESC;",
+                 GROUP BY i.taken_day
+                 ORDER BY i.taken_day DESC;",
                 where_sql
             );
             let mut stmt = conn.prepare_cached(&group_sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
-                let day: Option<String> = row.get(0)?;
-                let day_str = day.unwrap_or_else(|| "1970-01-01".to_string());
+                let day_num: i64 = row.get(0)?;
                 let count: i64 = row.get(1)?;
-                Ok(DayBucket { day: day_str, count })
+                Ok(DayBucket {
+                    day: format_taken_day(day_num),
+                    count,
+                })
             })?;
             for b in rows {
                 buckets.push(b?);
             }
+            total = buckets.iter().map(|b| b.count).sum();
         }
     }
 
@@ -997,6 +1070,38 @@ pub fn get_thumb_sources(conn: &Connection, ids: &[i64]) -> Result<Vec<ThumbSour
     Ok(out)
 }
 
+/// ビューポート表示・周辺ID群の `ThumbSource` と `thumb_status` を一括取得する
+///
+/// 変更理由: `set_viewport` で `thumb_lookup_cache` の事前ウォーミングと
+/// 「未生成 (`thumb_status == 0`) のみのキュー投入」を1回のSQLiteバッチ問い合わせで完結させるため。
+///
+/// @param conn DB読み取り接続
+/// @param ids 対象画像ID一覧
+/// @return `(ThumbSource, thumb_status)` の配列
+pub fn get_thumb_sources_with_status(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<Vec<(ThumbSource, i32)>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT {}, thumb_status FROM images WHERE id IN ({});",
+            THUMB_SOURCE_COLUMNS, placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            let src = map_thumb_source(row)?;
+            let status: i32 = row.get(7)?;
+            Ok((src, status))
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
 /// サムネイル生成未完了（thumb_status != 1: 未生成0または過去の失敗2）の画像を、指定ID以降から取得
 ///
 /// 変更理由: バックグラウンド補充生成で全未完了画像を順次処理するためのカーソル方式取得。
@@ -1154,10 +1259,26 @@ pub fn get_failed_thumb_images(conn: &Connection, limit: usize) -> Result<Vec<cr
     Ok(items)
 }
 
+/// SQL LIKE 用特殊文字（`\`, `%`, `_`）をエスケープする
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for c in input.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// ファイル名、ファイルサイズ、更新日時から既存の画像レコードを検索
 ///
 /// 変更理由: ローカルファイルD&D時に既存の登録済み画像（監視フォルダ配下等）を特定し、
-/// 不要なファイル複製を防止するため。
+/// 不要なファイル複製を防止するため。LIKE ワイルドカード（`%`, `_`）のエスケープと
+/// Windows 環境での大文字小文字無視を適用して正確に照合する。
 ///
 /// @param conn DB接続
 /// @param filename ファイル名（例: "sample.png"）
@@ -1170,12 +1291,19 @@ pub fn find_image_by_filename_and_size(
     file_size: u64,
     file_mtime: Option<i64>,
 ) -> Result<Option<(i64, String)>> {
-    let pattern1 = format!("%/{}", filename);
-    let pattern2 = format!("%\\{}", filename);
+    let escaped = escape_sql_like(filename);
+    let pattern1 = format!("%/{}", escaped);
+    // SQL `ESCAPE '\'` 下でリテラルバックスラッシュを表すため `\\` を使用する
+    let pattern2 = format!("%\\\\{}", escaped);
 
     let mut stmt = conn.prepare_cached(
         "SELECT id, file_path, file_mtime FROM images
-         WHERE file_size = ?1 AND (file_path LIKE ?2 OR file_path LIKE ?3 OR file_path = ?4);",
+         WHERE file_size = ?1
+           AND (
+               file_path LIKE ?2 ESCAPE '\\'
+               OR file_path LIKE ?3 ESCAPE '\\'
+               OR file_path = ?4 COLLATE NOCASE
+           );",
     )?;
 
     let mut rows = stmt.query(params![file_size as i64, pattern1, pattern2, filename])?;
@@ -1184,7 +1312,18 @@ pub fn find_image_by_filename_and_size(
         let id: i64 = row.get(0)?;
         let path: String = row.get(1)?;
         let mtime: i64 = row.get(2)?;
-        candidates.push((id, path, mtime));
+        let base_name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path);
+        let name_matches = if cfg!(windows) {
+            base_name.eq_ignore_ascii_case(filename)
+        } else {
+            base_name == filename
+        };
+        if name_matches {
+            candidates.push((id, path, mtime));
+        }
     }
 
     if candidates.is_empty() {
@@ -1289,29 +1428,55 @@ pub fn create_board(
     })
 }
 
-/// ボードの設定・カメラ位置を更新
+/// ボードの設定・カメラ位置を単一トランザクション＆部分 UPDATE で更新する
+///
+/// 変更理由: 複数回の個別 UPDATE によるコミット重複と部分的な pan/zoom 指定の無視を解消するため。
 pub fn update_board(
-    conn: &Connection,
+    conn: &mut Connection,
     id: i64,
     payload: &crate::models::UpdateBoardPayload,
     now: i64,
 ) -> Result<()> {
+    let mut updates = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+
     if let Some(ref name) = payload.name {
-        conn.execute("UPDATE boards SET name = ?1, updated_at = ?2 WHERE id = ?3;", params![name, now, id])?;
+        updates.push("name = ?");
+        vals.push(rusqlite::types::Value::Text(name.clone()));
     }
     if let Some(ref bg) = payload.background_color {
-        conn.execute("UPDATE boards SET background_color = ?1, updated_at = ?2 WHERE id = ?3;", params![bg, now, id])?;
+        updates.push("background_color = ?");
+        vals.push(rusqlite::types::Value::Text(bg.clone()));
     }
-    if let (Some(px), Some(py), Some(z)) = (payload.pan_x, payload.pan_y, payload.zoom) {
-        conn.execute(
-            "UPDATE boards SET pan_x = ?1, pan_y = ?2, zoom = ?3, updated_at = ?4 WHERE id = ?5;",
-            params![px, py, z, now, id],
-        )?;
+    if let Some(px) = payload.pan_x {
+        updates.push("pan_x = ?");
+        vals.push(rusqlite::types::Value::Real(px));
     }
+    if let Some(py) = payload.pan_y {
+        updates.push("pan_y = ?");
+        vals.push(rusqlite::types::Value::Real(py));
+    }
+    if let Some(z) = payload.zoom {
+        updates.push("zoom = ?");
+        vals.push(rusqlite::types::Value::Real(z));
+    }
+
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    updates.push("updated_at = ?");
+    vals.push(rusqlite::types::Value::Integer(now));
+    vals.push(rusqlite::types::Value::Integer(id));
+
+    let sql = format!("UPDATE boards SET {} WHERE id = ?;", updates.join(", "));
+    let tx = conn.transaction()?;
+    tx.execute(&sql, rusqlite::params_from_iter(vals))?;
+    tx.commit()?;
     Ok(())
 }
 
-/// ボードを削除（所属アイテムも CASCADE で自動削除）
+/// ボードを削除（所属アイテム・メモ・グループも CASCADE で自動削除）
 pub fn delete_board(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM boards WHERE id = ?1;", params![id])?;
     Ok(())
@@ -1322,7 +1487,8 @@ pub fn get_board_items(conn: &Connection, board_id: i64) -> Result<Vec<crate::mo
     let mut stmt = conn.prepare_cached(
         "SELECT bi.id, bi.board_id, bi.image_id, bi.x, bi.y, bi.width, bi.height,
                 bi.scale, bi.rotation, bi.z_index, bi.crop_x, bi.crop_y, bi.crop_w, bi.crop_h,
-                bi.opacity, bi.is_locked, bi.flip_h, bi.flip_v, i.file_mtime, i.source_url
+                bi.opacity, bi.is_locked, bi.flip_h, bi.flip_v, i.file_mtime, i.source_url,
+                bi.group_id
          FROM board_items bi
          JOIN images i ON bi.image_id = i.id
          WHERE bi.board_id = ?1
@@ -1351,6 +1517,7 @@ pub fn get_board_items(conn: &Connection, board_id: i64) -> Result<Vec<crate::mo
             flip_v: r.get::<_, i32>(17).unwrap_or(0) != 0,
             rev: r.get(18)?,
             source_url: r.get(19)?,
+            group_id: r.get(20)?,
         })
     })?;
 
@@ -1363,7 +1530,7 @@ pub fn get_board_items(conn: &Connection, board_id: i64) -> Result<Vec<crate::mo
 
 /// ボードに複数画像を追加（グリッド状または横並びに初期配置）
 pub fn add_board_items(
-    conn: &Connection,
+    conn: &mut Connection,
     board_id: i64,
     image_ids: &[i64],
     now: i64,
@@ -1373,10 +1540,9 @@ pub fn add_board_items(
 
 /// ボードの指定座標に複数画像を追加（座標未指定時は (40.0, 40.0) を起点にグリッド配置）
 ///
-/// 変更理由: ムードボードへの直接ドラッグ＆ドロップやクリップボード貼り付け時に、
-/// ドロップ位置・ポインタ位置を起点として画像アイテムを配置できるようにするため。
+/// 変更理由: 複数アイテムの挿入を単一トランザクションで原子化し、中間失敗時の部分挿入を防止する。
 ///
-/// @param conn DB書き込み接続
+/// @param conn DB書き込み接続（トランザクション用可変参照）
 /// @param board_id ボードID
 /// @param image_ids 追加する画像ID配列
 /// @param base_x 配置起点のX座標（オプション）
@@ -1384,62 +1550,37 @@ pub fn add_board_items(
 /// @param now 現在時刻UNIX秒
 /// @return ボード上の全アイテム一覧
 pub fn add_board_items_at(
-    conn: &Connection,
+    conn: &mut Connection,
     board_id: i64,
     image_ids: &[i64],
     base_x: Option<f64>,
     base_y: Option<f64>,
     now: i64,
 ) -> Result<Vec<crate::models::BoardItem>> {
-    let max_z: i32 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(z_index), 0) FROM (
-                SELECT z_index FROM board_items WHERE board_id = ?1
-                UNION ALL
-                SELECT z_index FROM board_notes WHERE board_id = ?1
-            );",
-            params![board_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let start_x = base_x.unwrap_or(40.0);
-    let start_y = base_y.unwrap_or(40.0);
-    let center_first = base_x.is_some() && base_y.is_some();
-
-    let mut current_z = max_z + 1;
-    let mut offset_x = start_x;
-    let mut offset_y = start_y;
-
-    for (idx, &img_id) in image_ids.iter().enumerate() {
-        // 画像の元解像度を取得（なければ標準280px）
-        let (w, h) = conn
+    let tx = conn.transaction()?;
+    {
+        let max_z: i32 = tx
             .query_row(
-                "SELECT width, height FROM images WHERE id = ?1;",
-                params![img_id],
-                |r| Ok((r.get::<_, Option<u32>>(0)?, r.get::<_, Option<u32>>(1)?)),
+                "SELECT COALESCE(MAX(z_index), 0) FROM (
+                    SELECT z_index FROM board_items WHERE board_id = ?1
+                    UNION ALL
+                    SELECT z_index FROM board_notes WHERE board_id = ?1
+                );",
+                params![board_id],
+                |r| r.get(0),
             )
-            .unwrap_or((None, None));
+            .unwrap_or(0);
 
-        let width = 280.0;
-        let height = match (w, h) {
-            (Some(orig_w), Some(orig_h)) if orig_w > 0 => (orig_h as f64 / orig_w as f64) * width,
-            _ => 280.0,
-        };
+        let start_x = base_x.unwrap_or(40.0);
+        let start_y = base_y.unwrap_or(40.0);
+        let center_first = base_x.is_some() && base_y.is_some();
 
-        // 座標指定時は1枚目の中心が指定座標になるよう調整
-        let item_x = if center_first && idx == 0 && image_ids.len() == 1 {
-            start_x - width / 2.0
-        } else {
-            offset_x
-        };
-        let item_y = if center_first && idx == 0 && image_ids.len() == 1 {
-            start_y - height / 2.0
-        } else {
-            offset_y
-        };
+        let mut current_z = max_z + 1;
+        let mut offset_x = start_x;
+        let mut offset_y = start_y;
 
-        conn.execute(
+        let mut dim_stmt = tx.prepare_cached("SELECT width, height FROM images WHERE id = ?1;")?;
+        let mut ins_stmt = tx.prepare_cached(
             "INSERT INTO board_items (
                 board_id, image_id, x, y, width, height, scale, rotation, z_index,
                 crop_x, crop_y, crop_w, crop_h, opacity, is_locked, created_at, updated_at
@@ -1447,18 +1588,49 @@ pub fn add_board_items_at(
                 ?1, ?2, ?3, ?4, ?5, ?6, 1.0, 0.0, ?7,
                 0.0, 0.0, 1.0, 1.0, 1.0, 0, ?8, ?9
             );",
-            params![board_id, img_id, item_x, item_y, width, height, current_z, now, now],
         )?;
 
-        current_z += 1;
-        offset_x += width + 24.0;
-        if (idx + 1) % 4 == 0 {
-            offset_x = start_x;
-            offset_y += 320.0;
-        }
-    }
+        for (idx, &img_id) in image_ids.iter().enumerate() {
+            // 画像の元解像度を取得（なければ標準280px）
+            let (w, h) = dim_stmt
+                .query_row(params![img_id], |r| {
+                    Ok((r.get::<_, Option<u32>>(0)?, r.get::<_, Option<u32>>(1)?))
+                })
+                .unwrap_or((None, None));
 
-    conn.execute("UPDATE boards SET updated_at = ?1 WHERE id = ?2;", params![now, board_id])?;
+            let width = 280.0;
+            let height = match (w, h) {
+                (Some(orig_w), Some(orig_h)) if orig_w > 0 => (orig_h as f64 / orig_w as f64) * width,
+                _ => 280.0,
+            };
+
+            // 座標指定時は1枚目の中心が指定座標になるよう調整
+            let item_x = if center_first && idx == 0 && image_ids.len() == 1 {
+                start_x - width / 2.0
+            } else {
+                offset_x
+            };
+            let item_y = if center_first && idx == 0 && image_ids.len() == 1 {
+                start_y - height / 2.0
+            } else {
+                offset_y
+            };
+
+            ins_stmt.execute(params![
+                board_id, img_id, item_x, item_y, width, height, current_z, now, now
+            ])?;
+
+            current_z += 1;
+            offset_x += width + 24.0;
+            if (idx + 1) % 4 == 0 {
+                offset_x = start_x;
+                offset_y += 320.0;
+            }
+        }
+
+        tx.execute("UPDATE boards SET updated_at = ?1 WHERE id = ?2;", params![now, board_id])?;
+    }
+    tx.commit()?;
     get_board_items(conn, board_id)
 }
 
@@ -1472,12 +1644,10 @@ pub fn add_board_items_at(
 /// @return 該当する folder_id（該当なしは 0）
 pub fn find_matching_watched_folder_id(conn: &Connection, file_path: &str) -> Result<i64> {
     let folders = get_watched_folders(conn)?;
-    let target = Path::new(file_path);
     let mut best_match: Option<(i64, usize)> = None;
 
     for f in folders {
-        let folder_path = Path::new(&f.path);
-        if target.starts_with(folder_path) {
+        if crate::scanner::walker::is_sub_directory(&f.path, file_path) {
             let len = f.path.len();
             if best_match.map_or(true, |(_, best_len)| len > best_len) {
                 best_match = Some((f.id, len));
@@ -1497,13 +1667,17 @@ pub fn find_matching_watched_folder_id(conn: &Connection, file_path: &str) -> Re
 /// @param record 登録する画像メタデータ
 /// @return 登録または既存レコードの images.id
 pub fn upsert_single_image_and_get_id(conn: &Connection, record: &NewImageRecord) -> Result<i64> {
+    let (is_archive_entry, taken_day, natural_sort_key) =
+        compute_image_index_fields(&record.file_path, record.taken_at);
     conn.execute(
         "INSERT INTO images (
             folder_id, file_path, file_size, file_mtime, taken_at,
             taken_at_source, width, height, orientation, format,
-            quick_hash, thumb_status, indexed_at, source_url
+            quick_hash, thumb_status, indexed_at, source_url,
+            is_archive_entry, taken_day, natural_sort_key
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13,
+            ?14, ?15, ?16
          )
          ON CONFLICT(file_path) DO UPDATE SET
             folder_id = CASE WHEN excluded.folder_id > 0 THEN excluded.folder_id ELSE images.folder_id END,
@@ -1518,7 +1692,10 @@ pub fn upsert_single_image_and_get_id(conn: &Connection, record: &NewImageRecord
             quick_hash = excluded.quick_hash,
             thumb_status = CASE WHEN images.file_mtime <> excluded.file_mtime THEN 0 ELSE images.thumb_status END,
             indexed_at = excluded.indexed_at,
-            source_url = COALESCE(excluded.source_url, images.source_url);",
+            source_url = COALESCE(excluded.source_url, images.source_url),
+            is_archive_entry = excluded.is_archive_entry,
+            taken_day = excluded.taken_day,
+            natural_sort_key = excluded.natural_sort_key;",
         params![
             record.folder_id,
             record.file_path,
@@ -1533,6 +1710,9 @@ pub fn upsert_single_image_and_get_id(conn: &Connection, record: &NewImageRecord
             record.quick_hash,
             record.indexed_at,
             record.source_url,
+            is_archive_entry,
+            taken_day,
+            natural_sort_key,
         ],
     )?;
 
@@ -1590,10 +1770,11 @@ pub fn cleanup_orphan_clipboard_images(
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     })?;
 
+    let clip_dir_str = clipboard_dir.to_string_lossy();
     let mut to_delete = Vec::new();
     for row in rows {
         let (id, file_path, quick_hash) = row?;
-        if Path::new(&file_path).starts_with(clipboard_dir) {
+        if crate::scanner::walker::is_sub_directory(&clip_dir_str, &file_path) {
             to_delete.push((id, file_path, quick_hash));
         }
     }
@@ -1605,12 +1786,15 @@ pub fn cleanup_orphan_clipboard_images(
     Ok(to_delete)
 }
 
-/// ボードアイテムの変形・位置・クリッピングを更新
+/// ボードアイテムの変形・位置・クリッピング・グループ所属を更新
 pub fn update_board_item(
     conn: &Connection,
     payload: &crate::models::UpdateBoardItemPayload,
     now: i64,
 ) -> Result<()> {
+    let mut old_group_to_check: Option<i64> = None;
+    let mut group_changed = false;
+
     let mut updates = Vec::new();
     let mut vals: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1674,6 +1858,23 @@ pub fn update_board_item(
         updates.push("flip_v = ?");
         vals.push(rusqlite::types::Value::Integer(if fv { 1 } else { 0 }));
     }
+    if let Some(new_gid_opt) = payload.group_id {
+        old_group_to_check = conn
+            .query_row(
+                "SELECT group_id FROM board_items WHERE id = ?1;",
+                params![payload.id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        group_changed = old_group_to_check != new_gid_opt;
+
+        updates.push("group_id = ?");
+        match new_gid_opt {
+            Some(gid) => vals.push(rusqlite::types::Value::Integer(gid)),
+            None => vals.push(rusqlite::types::Value::Null),
+        }
+    }
 
     if updates.is_empty() {
         return Ok(());
@@ -1690,12 +1891,295 @@ pub fn update_board_item(
 
     let params_from_iter = rusqlite::params_from_iter(vals);
     conn.execute(&sql, params_from_iter)?;
+
+    if group_changed {
+        if let Some(old_gid) = old_group_to_check {
+            delete_groups_if_empty(conn, &[old_gid])?;
+        }
+    }
     Ok(())
 }
 
-/// ボードアイテムを削除
+/// ボードアイテムを削除（空になった所属グループも自動削除）
 pub fn delete_board_item(conn: &Connection, id: i64) -> Result<()> {
+    let old_gid: Option<i64> = conn
+        .query_row(
+            "SELECT group_id FROM board_items WHERE id = ?1;",
+            params![id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
     conn.execute("DELETE FROM board_items WHERE id = ?1;", params![id])?;
+    if let Some(gid) = old_gid {
+        delete_groups_if_empty(conn, &[gid])?;
+    }
+    Ok(())
+}
+
+/// 指定ボード上のグループ一覧を取得（Z順）
+///
+/// @param conn DB読み取り接続
+/// @param board_id ボードID
+/// @return グループ一覧
+pub fn get_board_groups(conn: &Connection, board_id: i64) -> Result<Vec<crate::models::BoardGroup>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, board_id, name, color, z_index, is_locked, created_at, updated_at
+         FROM board_groups
+         WHERE board_id = ?1
+         ORDER BY z_index ASC, id ASC;",
+    )?;
+    let rows = stmt.query_map(params![board_id], |r| {
+        Ok(crate::models::BoardGroup {
+            id: r.get(0)?,
+            board_id: r.get(1)?,
+            name: r.get(2)?,
+            color: r.get(3)?,
+            z_index: r.get(4)?,
+            is_locked: r.get::<_, i32>(5)? != 0,
+            created_at: r.get(6)?,
+            updated_at: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 指定アイテム群から新規ボードグループを作成する（他グループからの移動時は空グループを自動削除）
+///
+/// 変更理由: 複数画像の論理グルーピング作成と、移動元グループが空になった場合の自動クリーンアップを
+/// 単一トランザクション内で整合させるため。
+///
+/// @param conn DB書き込み接続
+/// @param board_id 対象ボードID
+/// @param payload グループ作成ペイロード
+/// @param now 作成・更新時刻UNIX秒
+/// @return 作成された BoardGroup
+pub fn create_board_group(
+    conn: &mut Connection,
+    board_id: i64,
+    payload: &crate::models::CreateBoardGroupPayload,
+    now: i64,
+) -> Result<crate::models::BoardGroup> {
+    let tx = conn.transaction()?;
+
+    let max_z: i32 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(z_index), 0) FROM board_groups WHERE board_id = ?1;",
+            params![board_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let z_index = max_z + 1;
+    let name = payload.name.clone().unwrap_or_default();
+    let color = payload.color.clone().unwrap_or_else(|| "slate".to_string());
+
+    tx.execute(
+        "INSERT INTO board_groups (board_id, name, color, z_index, is_locked, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6);",
+        params![board_id, name, color, z_index, now, now],
+    )?;
+    let new_group_id = tx.last_insert_rowid();
+
+    if !payload.item_ids.is_empty() {
+        let mut old_groups = Vec::new();
+        {
+            let placeholders = payload.item_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sel_sql = format!(
+                "SELECT DISTINCT group_id FROM board_items WHERE board_id = ? AND id IN ({}) AND group_id IS NOT NULL;",
+                placeholders
+            );
+            let mut sel_params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(board_id)];
+            for &iid in &payload.item_ids {
+                sel_params.push(rusqlite::types::Value::Integer(iid));
+            }
+            let mut stmt = tx.prepare(&sel_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sel_params), |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                old_groups.push(row?);
+            }
+        }
+
+        let placeholders = payload.item_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let upd_sql = format!(
+            "UPDATE board_items SET group_id = ?, updated_at = ? WHERE board_id = ? AND id IN ({});",
+            placeholders
+        );
+        let mut upd_params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(new_group_id),
+            rusqlite::types::Value::Integer(now),
+            rusqlite::types::Value::Integer(board_id),
+        ];
+        for &iid in &payload.item_ids {
+            upd_params.push(rusqlite::types::Value::Integer(iid));
+        }
+        tx.execute(&upd_sql, rusqlite::params_from_iter(upd_params))?;
+        delete_groups_if_empty(&tx, &old_groups)?;
+    }
+
+    tx.execute("UPDATE boards SET updated_at = ?1 WHERE id = ?2;", params![now, board_id])?;
+    tx.commit()?;
+
+    Ok(crate::models::BoardGroup {
+        id: new_group_id,
+        board_id,
+        name,
+        color,
+        z_index,
+        is_locked: false,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+/// 指定ボードグループの名前・色・Z順序・ロック状態を部分更新する
+///
+/// @param conn DB接続
+/// @param id グループID
+/// @param payload 更新ペイロード
+/// @param now 更新時刻UNIX秒
+pub fn update_board_group(
+    conn: &Connection,
+    id: i64,
+    payload: &crate::models::UpdateBoardGroupPayload,
+    now: i64,
+) -> Result<()> {
+    let mut updates = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(ref name) = payload.name {
+        updates.push("name = ?");
+        vals.push(rusqlite::types::Value::Text(name.clone()));
+    }
+    if let Some(ref color) = payload.color {
+        updates.push("color = ?");
+        vals.push(rusqlite::types::Value::Text(color.clone()));
+    }
+    if let Some(z) = payload.z_index {
+        updates.push("z_index = ?");
+        vals.push(rusqlite::types::Value::Integer(z as i64));
+    }
+    if let Some(locked) = payload.is_locked {
+        updates.push("is_locked = ?");
+        vals.push(rusqlite::types::Value::Integer(if locked { 1 } else { 0 }));
+    }
+
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    updates.push("updated_at = ?");
+    vals.push(rusqlite::types::Value::Integer(now));
+    vals.push(rusqlite::types::Value::Integer(id));
+
+    let sql = format!("UPDATE board_groups SET {} WHERE id = ?;", updates.join(", "));
+    conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+    Ok(())
+}
+
+/// ボードグループを削除し、所属アイテムの `group_id` を `NULL` へ解除する
+///
+/// @param conn DB書き込み接続
+/// @param id 削除するグループID
+pub fn delete_board_group(conn: &mut Connection, id: i64) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE board_items SET group_id = NULL WHERE group_id = ?1;", params![id])?;
+    tx.execute("DELETE FROM board_groups WHERE id = ?1;", params![id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 指定アイテム群の所属グループを一括設定または解除し、空になった旧グループを自動削除する
+///
+/// @param conn DB書き込み接続
+/// @param item_ids 対象アイテムID配列
+/// @param group_id 新しいグループID（`None` でグループ解除）
+/// @param now 更新時刻UNIX秒
+pub fn set_board_items_group(
+    conn: &mut Connection,
+    item_ids: &[i64],
+    group_id: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    let placeholders = item_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let mut old_groups = Vec::new();
+    {
+        let sel_sql = format!(
+            "SELECT DISTINCT group_id FROM board_items WHERE id IN ({}) AND group_id IS NOT NULL;",
+            placeholders
+        );
+        let sel_params: Vec<rusqlite::types::Value> = item_ids
+            .iter()
+            .map(|&id| rusqlite::types::Value::Integer(id))
+            .collect();
+        let mut stmt = tx.prepare(&sel_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sel_params), |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            old_groups.push(row?);
+        }
+    }
+
+    let mut upd_params: Vec<rusqlite::types::Value> = Vec::with_capacity(item_ids.len() + 3);
+    match group_id {
+        Some(gid) => upd_params.push(rusqlite::types::Value::Integer(gid)),
+        None => upd_params.push(rusqlite::types::Value::Null),
+    }
+    upd_params.push(rusqlite::types::Value::Integer(now));
+    let upd_sql = if let Some(gid) = group_id {
+        upd_params.push(rusqlite::types::Value::Integer(gid));
+        for &id in item_ids {
+            upd_params.push(rusqlite::types::Value::Integer(id));
+        }
+        format!(
+            "UPDATE board_items SET group_id = ?, updated_at = ?
+             WHERE board_id = (SELECT board_id FROM board_groups WHERE id = ?)
+               AND id IN ({});",
+            placeholders
+        )
+    } else {
+        for &id in item_ids {
+            upd_params.push(rusqlite::types::Value::Integer(id));
+        }
+        format!(
+            "UPDATE board_items SET group_id = ?, updated_at = ? WHERE id IN ({});",
+            placeholders
+        )
+    };
+
+    tx.execute(&upd_sql, rusqlite::params_from_iter(upd_params))?;
+    delete_groups_if_empty(&tx, &old_groups)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// ボード上のアイテム・メモ・グループ更新を単一トランザクションで一括保存する
+///
+/// 変更理由: 一括配置・グループ移動・Z順並び替え時の多数要素更新を原子的にコミットし、
+/// IPCオーバーヘッドとSQLiteWALコミット回数を削減するため。
+///
+/// @param conn DB書き込み接続
+/// @param payload 一括更新ペイロード
+/// @param now 更新時刻UNIX秒
+pub fn batch_update_board_layout(
+    conn: &mut Connection,
+    payload: &crate::models::BatchUpdateBoardLayoutPayload,
+    now: i64,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    for item in &payload.items {
+        update_board_item(&tx, item, now)?;
+    }
+    for note in &payload.notes {
+        update_board_note(&tx, note, now)?;
+    }
+    for group in &payload.groups {
+        update_board_group(&tx, group.id, group, now)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2106,53 +2590,113 @@ pub fn resolve_bookmark_target(
         return Ok(None);
     };
 
-    // 2. 現在のタイムライン条件と完全に同じ WHERE / ORDER BY で並び位置を特定
+    // 2. 全件走査を行わず、対象画像のソートキー取得 + 先行件数 SELECT COUNT(*) 一発で O(log N) 解決する
     let sort_val = sort.unwrap_or(TimelineSort::TakenAtDesc);
-    let order_sql = build_timeline_order_sql(sort_val, filter);
     let (where_sql, params_vec) = build_timeline_where_clause(conn, "i", folder_id, filter)?;
 
-    let sql = format!(
-        "SELECT i.id, strftime('%Y-%m-%d', i.taken_at, 'unixepoch'), i.folder_id
+    let target_sql = format!(
+        "SELECT i.id, i.taken_at, i.taken_day, i.folder_id, i.natural_sort_key
          FROM images i
-         WHERE {}
-         {};",
-        where_sql, order_sql
+         WHERE ({}) AND i.id = ?;",
+        where_sql
+    );
+    let mut target_params = params_vec.clone();
+    target_params.push(rusqlite::types::Value::Integer(resolved_id));
+    let target_row = conn.query_row(
+        &target_sql,
+        rusqlite::params_from_iter(target_params),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        },
     );
 
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+    let (target_id_val, target_taken_at, target_taken_day, target_folder_id, target_natural_key) =
+        match target_row {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e),
+        };
 
-    let mut index: usize = 0;
-    while let Some(row) = rows.next()? {
-        let row_id: i64 = row.get(0)?;
-        if row_id == resolved_id {
-            let day_label = match sort_val {
-                TimelineSort::Folder => {
-                    let fid: i64 = row.get(2)?;
-                    conn.query_row(
-                        "SELECT path FROM watched_folders WHERE id = ?1;",
-                        params![fid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .unwrap_or_else(|_| "タイムライン".to_string())
-                }
-                TimelineSort::NameAsc => "ファイル名 (A → Z)".to_string(),
-                TimelineSort::NameDesc => "ファイル名 (Z → A)".to_string(),
-                TimelineSort::TakenAtDesc | TimelineSort::TakenAtAsc => row
-                    .get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "1970-01-01".to_string()),
-            };
-
-            return Ok(Some(crate::models::ResolvedBookmarkTarget {
-                image_id: resolved_id,
-                image_index: index,
-                day_label,
-            }));
+    let mut rank_params = params_vec;
+    let is_archive_filter = is_archive_sub_folder_filter(filter);
+    let rank_cond = match sort_val {
+        TimelineSort::TakenAtDesc => {
+            rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+            rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+            rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+            "(i.taken_at > ? OR (i.taken_at = ? AND i.id > ?))"
         }
-        index += 1;
-    }
+        TimelineSort::TakenAtAsc => {
+            rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+            rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+            rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+            "(i.taken_at < ? OR (i.taken_at = ? AND i.id < ?))"
+        }
+        TimelineSort::NameAsc => {
+            rank_params.push(rusqlite::types::Value::Text(target_natural_key.clone()));
+            rank_params.push(rusqlite::types::Value::Text(target_natural_key));
+            rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+            "(i.natural_sort_key < ? OR (i.natural_sort_key = ? AND i.id < ?))"
+        }
+        TimelineSort::NameDesc => {
+            rank_params.push(rusqlite::types::Value::Text(target_natural_key.clone()));
+            rank_params.push(rusqlite::types::Value::Text(target_natural_key));
+            rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+            "(i.natural_sort_key > ? OR (i.natural_sort_key = ? AND i.id > ?))"
+        }
+        TimelineSort::Folder => {
+            if is_archive_filter {
+                rank_params.push(rusqlite::types::Value::Integer(target_folder_id));
+                rank_params.push(rusqlite::types::Value::Integer(target_folder_id));
+                rank_params.push(rusqlite::types::Value::Text(target_natural_key.clone()));
+                rank_params.push(rusqlite::types::Value::Text(target_natural_key));
+                rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+                "(i.folder_id < ? OR (i.folder_id = ? AND (i.natural_sort_key < ? OR (i.natural_sort_key = ? AND i.id < ?))))"
+            } else {
+                rank_params.push(rusqlite::types::Value::Integer(target_folder_id));
+                rank_params.push(rusqlite::types::Value::Integer(target_folder_id));
+                rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+                rank_params.push(rusqlite::types::Value::Integer(target_taken_at));
+                rank_params.push(rusqlite::types::Value::Integer(target_id_val));
+                "(i.folder_id < ? OR (i.folder_id = ? AND (i.taken_at > ? OR (i.taken_at = ? AND i.id > ?))))"
+            }
+        }
+    };
 
-    Ok(None)
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM images i WHERE ({}) AND {};",
+        where_sql, rank_cond
+    );
+    let index_count: i64 = conn.query_row(
+        &count_sql,
+        rusqlite::params_from_iter(rank_params),
+        |r| r.get(0),
+    )?;
+
+    let day_label = match sort_val {
+        TimelineSort::Folder => conn
+            .query_row(
+                "SELECT path FROM watched_folders WHERE id = ?1;",
+                params![target_folder_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| "タイムライン".to_string()),
+        TimelineSort::NameAsc => "ファイル名 (A → Z)".to_string(),
+        TimelineSort::NameDesc => "ファイル名 (Z → A)".to_string(),
+        TimelineSort::TakenAtDesc | TimelineSort::TakenAtAsc => format_taken_day(target_taken_day),
+    };
+
+    Ok(Some(crate::models::ResolvedBookmarkTarget {
+        image_id: target_id_val,
+        image_index: index_count.max(0) as usize,
+        day_label,
+    }))
 }
 
 
@@ -2223,6 +2767,20 @@ pub fn is_quick_hash_referenced_elsewhere(
         "SELECT 1 FROM images WHERE quick_hash = ?1 AND id != ?2 LIMIT 1;",
     )?;
     let mut rows = stmt.query(params![quick_hash, exclude_id])?;
+    Ok(rows.next()?.is_some())
+}
+
+/// 指定されたクイックハッシュが `images` テーブルのいずれかの行からまだ参照されているか判定
+///
+/// 変更理由: ゴミ箱移動やクリップボード整理などで画像行を削除した後、
+/// 別のパスやスタンドアロン行が同一サムネイルBLOBを共有している場合に誤削除を防ぐため。
+///
+/// @param conn DB接続
+/// @param quick_hash 判定対象のクイックハッシュ
+/// @return 1件以上の画像が参照していれば true
+pub fn is_quick_hash_referenced(conn: &Connection, quick_hash: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM images WHERE quick_hash = ?1 LIMIT 1;")?;
+    let mut rows = stmt.query(params![quick_hash])?;
     Ok(rows.next()?.is_some())
 }
 
@@ -2450,9 +3008,11 @@ pub fn upsert_archive_entries(
                 "INSERT INTO images (
                     folder_id, file_path, file_size, file_mtime, taken_at,
                     taken_at_source, width, height, orientation, format,
-                    quick_hash, thumb_status, indexed_at, source_url
+                    quick_hash, thumb_status, indexed_at, source_url,
+                    is_archive_entry, taken_day, natural_sort_key
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13,
+                    ?14, ?15, ?16
                  )
                  ON CONFLICT(file_path) DO UPDATE SET
                     folder_id = CASE WHEN excluded.folder_id > 0 THEN excluded.folder_id ELSE images.folder_id END,
@@ -2466,10 +3026,15 @@ pub fn upsert_archive_entries(
                     format = excluded.format,
                     quick_hash = excluded.quick_hash,
                     thumb_status = CASE WHEN images.quick_hash <> excluded.quick_hash THEN 0 ELSE images.thumb_status END,
-                    indexed_at = excluded.indexed_at;",
+                    indexed_at = excluded.indexed_at,
+                    is_archive_entry = excluded.is_archive_entry,
+                    taken_day = excluded.taken_day,
+                    natural_sort_key = excluded.natural_sort_key;",
             )?;
 
             for r in records {
+                let (is_archive_entry, taken_day, natural_sort_key) =
+                    compute_image_index_fields(&r.file_path, r.taken_at);
                 ins_stmt.execute(params![
                     r.folder_id,
                     r.file_path,
@@ -2484,6 +3049,9 @@ pub fn upsert_archive_entries(
                     r.quick_hash,
                     r.indexed_at,
                     r.source_url,
+                    is_archive_entry,
+                    taken_day,
+                    natural_sort_key,
                 ])?;
             }
         }
@@ -2506,10 +3074,10 @@ pub fn get_folder_hierarchy(
     folder_id: i64,
     archive_extensions: &[String],
 ) -> Result<Vec<FolderTreeNode>> {
-    let root_path: String = match conn.query_row(
-        "SELECT path FROM watched_folders WHERE id = ?1;",
+    let (root_path, last_scanned_at): (String, Option<i64>) = match conn.query_row(
+        "SELECT path, last_scanned_at FROM watched_folders WHERE id = ?1;",
         params![folder_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     ) {
         Ok(p) => p,
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
@@ -2520,9 +3088,16 @@ pub fn get_folder_hierarchy(
     let root_prefix = format!("{}/", norm_root);
     let root_prefix_lower = root_prefix.to_lowercase();
 
-    // 1. DB 内の file_path を1パス走査し、通常サブフォルダの画像数と、インデックス済みアーカイブの画像数・内部サブフォルダ、および表紙（1枚目）を集計
+    let ext_set: HashSet<String> = archive_extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    // 1. DB 内の file_path を1パス走査し、通常サブフォルダ・DB検出済みアーカイブ・展開済み内部階層・表紙を集計
     let mut dir_counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut archive_counts: HashMap<String, i64> = HashMap::new();
+    let mut db_archive_files: HashSet<String> = HashSet::new();
     let mut archive_sub_counts: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
     let mut archive_covers: HashMap<String, (String, i64, i64)> = HashMap::new(); // clean_arch -> (min_inner_path, id, rev)
 
@@ -2593,6 +3168,17 @@ pub fn get_folder_hierarchy(
                 }
             }
         } else {
+            let clean_rel = rel.trim_matches('/');
+            let is_archive_file = !ext_set.is_empty()
+                && Path::new(clean_rel)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| ext_set.contains(&e.to_ascii_lowercase()))
+                    .unwrap_or(false);
+            if is_archive_file && !clean_rel.is_empty() {
+                db_archive_files.insert(clean_rel.to_string());
+            }
+
             let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
             if parts.len() <= 1 {
                 continue;
@@ -2609,19 +3195,20 @@ pub fn get_folder_hierarchy(
         }
     }
 
-    // 2. 監視フォルダ配下のディスク上に存在するアーカイブファイル（未展開含む）を軽量走査してマージ
-    let ext_set: HashSet<String> = archive_extensions
-        .iter()
-        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-        .filter(|e| !e.is_empty())
-        .collect();
-
+    // 2. スキャン済みアーカイブおよび未展開アーカイブをマージ
+    // 変更理由: スキャン済みの監視フォルダでは WalkDir による毎回ディスク全走査を廃止し DB から O(N) 構築することで
+    // サイドバー開時の同期 I/O 詰まりを解消する（初回未スキャン時のみディスク走査フォールバックを残す）。
     let mut discovered_archives: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for (arch_rel, cnt) in &archive_counts {
         discovered_archives.insert(arch_rel.clone(), Some(*cnt));
     }
+    for arch_rel in db_archive_files {
+        discovered_archives
+            .entry(arch_rel.clone())
+            .or_insert_with(|| archive_counts.get(&arch_rel).copied());
+    }
 
-    if !ext_set.is_empty() && Path::new(&root_path).is_dir() {
+    if last_scanned_at.is_none() && !ext_set.is_empty() && Path::new(&root_path).is_dir() {
         for entry in walkdir::WalkDir::new(&root_path)
             .follow_links(false)
             .max_depth(8)
@@ -2677,47 +3264,38 @@ pub fn get_folder_hierarchy(
         }
     }
 
-    // 3. フラットなパス群から再帰的な FolderTreeNode ツリーを組み立てるヘルパー
+    // 3. 親パス→直下子ディレクトリ群の隣接マップを事前構築し、O(D) で再帰ツリーを組み立てる
+    let mut dir_children_by_parent: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
+    for (rel_path, &cnt) in &dir_counts {
+        let parent = rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        dir_children_by_parent
+            .entry(parent)
+            .or_default()
+            .push((rel_path.as_str(), cnt));
+    }
+
     fn build_nested_dir_tree(
         parent_rel: &str,
-        dir_map: &BTreeMap<String, i64>,
+        dir_children_by_parent: &HashMap<&str, Vec<(&str, i64)>>,
         archives_by_parent: &HashMap<String, Vec<FolderTreeNode>>,
     ) -> Vec<FolderTreeNode> {
         let mut nodes = Vec::new();
-        let target_depth = if parent_rel.is_empty() {
-            1
-        } else {
-            parent_rel.split('/').count() + 1
-        };
-        let prefix = if parent_rel.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", parent_rel)
-        };
 
-        for (rel_path, &cnt) in dir_map {
-            let depth = rel_path.split('/').count();
-            if depth != target_depth {
-                continue;
+        if let Some(child_dirs) = dir_children_by_parent.get(parent_rel) {
+            for &(rel_path, cnt) in child_dirs {
+                let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+                let children =
+                    build_nested_dir_tree(rel_path, dir_children_by_parent, archives_by_parent);
+                nodes.push(FolderTreeNode {
+                    kind: "directory".to_string(),
+                    path: rel_path.to_string(),
+                    name,
+                    image_count: Some(cnt),
+                    cover_image_id: None,
+                    cover_rev: None,
+                    children,
+                });
             }
-            if !prefix.is_empty() && !rel_path.starts_with(&prefix) {
-                continue;
-            }
-            let name = rel_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(rel_path)
-                .to_string();
-            let children = build_nested_dir_tree(rel_path, dir_map, archives_by_parent);
-            nodes.push(FolderTreeNode {
-                kind: "directory".to_string(),
-                path: rel_path.clone(),
-                name,
-                image_count: Some(cnt),
-                cover_image_id: None,
-                cover_rev: None,
-                children,
-            });
         }
 
         if let Some(arch_list) = archives_by_parent.get(parent_rel) {
@@ -2738,48 +3316,43 @@ pub fn get_folder_hierarchy(
 
     fn build_archive_inner_tree(
         arch_rel: &str,
-        parent_inner: &str,
         sub_map: &BTreeMap<String, i64>,
     ) -> Vec<FolderTreeNode> {
-        let mut nodes = Vec::new();
-        let target_depth = if parent_inner.is_empty() {
-            1
-        } else {
-            parent_inner.split('/').count() + 1
-        };
-        let prefix = if parent_inner.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", parent_inner)
-        };
-
+        let mut inner_by_parent: HashMap<&str, Vec<(&str, i64)>> = HashMap::new();
         for (inner_rel, &cnt) in sub_map {
-            let depth = inner_rel.split('/').count();
-            if depth != target_depth {
-                continue;
-            }
-            if !prefix.is_empty() && !inner_rel.starts_with(&prefix) {
-                continue;
-            }
-            let name = inner_rel
-                .rsplit('/')
-                .next()
-                .unwrap_or(inner_rel)
-                .to_string();
-            let children = build_archive_inner_tree(arch_rel, inner_rel, sub_map);
-            nodes.push(FolderTreeNode {
-                kind: "directory".to_string(),
-                path: format!("{}!/{}", arch_rel, inner_rel),
-                name,
-                image_count: Some(cnt),
-                cover_image_id: None,
-                cover_rev: None,
-                children,
-            });
+            let parent = inner_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            inner_by_parent
+                .entry(parent)
+                .or_default()
+                .push((inner_rel.as_str(), cnt));
         }
 
-        nodes.sort_by(|a, b| crate::plugins::compare_natural(&a.name, &b.name));
-        nodes
+        fn collect(
+            arch_rel: &str,
+            parent_inner: &str,
+            inner_by_parent: &HashMap<&str, Vec<(&str, i64)>>,
+        ) -> Vec<FolderTreeNode> {
+            let mut nodes = Vec::new();
+            if let Some(child_dirs) = inner_by_parent.get(parent_inner) {
+                for &(inner_rel, cnt) in child_dirs {
+                    let name = inner_rel.rsplit('/').next().unwrap_or(inner_rel).to_string();
+                    let children = collect(arch_rel, inner_rel, inner_by_parent);
+                    nodes.push(FolderTreeNode {
+                        kind: "directory".to_string(),
+                        path: format!("{}!/{}", arch_rel, inner_rel),
+                        name,
+                        image_count: Some(cnt),
+                        cover_image_id: None,
+                        cover_rev: None,
+                        children,
+                    });
+                }
+            }
+            nodes.sort_by(|a, b| crate::plugins::compare_natural(&a.name, &b.name));
+            nodes
+        }
+
+        collect(arch_rel, "", &inner_by_parent)
     }
 
     let mut archives_by_parent: HashMap<String, Vec<FolderTreeNode>> = HashMap::new();
@@ -2791,7 +3364,7 @@ pub fn get_folder_hierarchy(
 
         let inner_children = archive_sub_counts
             .get(&arch_rel)
-            .map(|sub_map| build_archive_inner_tree(&arch_rel, "", sub_map))
+            .map(|sub_map| build_archive_inner_tree(&arch_rel, sub_map))
             .unwrap_or_default();
 
         let cover_info = archive_covers.get(&arch_rel);
@@ -2812,7 +3385,7 @@ pub fn get_folder_hierarchy(
             });
     }
 
-    Ok(build_nested_dir_tree("", &dir_counts, &archives_by_parent))
+    Ok(build_nested_dir_tree("", &dir_children_by_parent, &archives_by_parent))
 }
 
 /// 登録されている全タグ一覧（付与されている画像枚数付き）を取得する
@@ -3176,7 +3749,7 @@ mod tests {
     #[test]
     fn test_boards_stable_ordering() {
         let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
-        let conn = db.writer();
+        let mut conn = db.writer();
 
         // 1. ボードを3つ順番に作成
         let b1 = create_board(&conn, &CreateBoardPayload { name: "Board A".to_string(), background_color: None }, 1000).expect("作成失敗");
@@ -3191,7 +3764,7 @@ mod tests {
 
         // 2. 先頭のボード（b1）を後から閲覧・パン操作し、updated_at が最も新しくなったとする
         update_board(
-            &conn,
+            &mut conn,
             b1.id,
             &crate::models::UpdateBoardPayload {
                 name: None,
@@ -3336,7 +3909,7 @@ mod tests {
         .expect("ボード作成失敗");
 
         let items = add_board_items_at(
-            &conn,
+            &mut conn,
             board.id,
             &[drop_img_id, clip_img_id],
             Some(200.0),
@@ -3381,7 +3954,7 @@ mod tests {
         assert_eq!(tl_after[0].id, drop_img_id);
 
         // 6. 監視フォルダを解除しても、ムードボード上に配置されている画像は folder_id = 0 に退避して残ることを確認
-        remove_watched_folder(&conn, watched.id).expect("監視フォルダ削除失敗");
+        remove_watched_folder(&mut conn, watched.id).expect("監視フォルダ削除失敗");
         let detail_after_remove = get_image_detail(&conn, drop_img_id)
             .expect("詳細取得失敗")
             .expect("ボード上の画像が誤って削除された");
@@ -3900,7 +4473,7 @@ mod tests {
     #[test]
     fn test_watched_folder_add_and_remove_preserves_board_images() {
         let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
-        let conn = db.writer();
+        let mut conn = db.writer();
 
         // 1. 監視フォルダを追加して一覧から取得できること
         let folder = add_watched_folder(&conn, "D:/photos/test_watch", 1700001000)
@@ -3960,7 +4533,7 @@ mod tests {
             1700001003,
         )
         .expect("ボード作成失敗");
-        add_board_items(&conn, board.id, &[img_on_board], 1700001004)
+        add_board_items(&mut conn, board.id, &[img_on_board], 1700001004)
             .expect("ボードアイテム追加失敗");
 
         // 解除前はタイムライン・サムネ総数ともに2件
@@ -3968,7 +4541,7 @@ mod tests {
         assert_eq!(get_thumb_progress(&conn).unwrap(), (0, 0, 2));
 
         // 3. 監視フォルダを解除
-        remove_watched_folder(&conn, folder.id).expect("監視フォルダ解除失敗");
+        remove_watched_folder(&mut conn, folder.id).expect("監視フォルダ解除失敗");
 
         // 監視フォルダ・タイムライン・サムネイル進捗はすべて0件に同期すること
         assert!(get_watched_folders(&conn).unwrap().is_empty());
@@ -3999,7 +4572,7 @@ mod tests {
     #[test]
     fn test_board_create_update_delete_lifecycle() {
         let db = Database::open_in_memory().expect("インメモリDBのオープンに失敗");
-        let conn = db.writer();
+        let mut conn = db.writer();
 
         // 1. 作成
         let created = create_board(
@@ -4020,7 +4593,7 @@ mod tests {
 
         // 2. 更新（名前・背景色・カメラ位置）
         update_board(
-            &conn,
+            &mut conn,
             created.id,
             &crate::models::UpdateBoardPayload {
                 name: Some("背景資料ボード".to_string()),
@@ -4061,7 +4634,7 @@ mod tests {
             },
         )
         .expect("画像登録失敗");
-        add_board_items(&conn, created.id, &[img_id], 1700002016).expect("アイテム追加失敗");
+        add_board_items(&mut conn, created.id, &[img_id], 1700002016).expect("アイテム追加失敗");
         create_board_note(
             &conn,
             &CreateBoardNotePayload {
@@ -4083,6 +4656,334 @@ mod tests {
         assert!(get_boards(&conn).unwrap().is_empty());
         assert!(get_board_items(&conn, created.id).unwrap().is_empty());
         assert!(get_board_notes(&conn, created.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_migration_v12_schema_backfill_and_partial_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // v11 相当の最小スキーマと既存データを用意して v12 マイグレーションを適用検証
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE watched_folders (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL, last_scanned_at INTEGER);
+             CREATE TABLE images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL UNIQUE,
+                file_size INTEGER NOT NULL,
+                file_mtime INTEGER NOT NULL,
+                taken_at INTEGER NOT NULL,
+                taken_at_source INTEGER NOT NULL DEFAULT 0,
+                width INTEGER,
+                height INTEGER,
+                orientation INTEGER NOT NULL DEFAULT 1,
+                format TEXT,
+                quick_hash TEXT NOT NULL,
+                thumb_status INTEGER NOT NULL DEFAULT 0,
+                indexed_at INTEGER NOT NULL,
+                source_url TEXT
+             );
+             CREATE TABLE boards (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, background_color TEXT NOT NULL DEFAULT '#1e1e24', pan_x REAL NOT NULL DEFAULT 0.0, pan_y REAL NOT NULL DEFAULT 0.0, zoom REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE board_items (id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE, image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE, x REAL NOT NULL DEFAULT 0.0, y REAL NOT NULL DEFAULT 0.0, width REAL NOT NULL, height REAL NOT NULL, scale REAL NOT NULL DEFAULT 1.0, rotation REAL NOT NULL DEFAULT 0.0, z_index INTEGER NOT NULL DEFAULT 0, crop_x REAL NOT NULL DEFAULT 0.0, crop_y REAL NOT NULL DEFAULT 0.0, crop_w REAL NOT NULL DEFAULT 1.0, crop_h REAL NOT NULL DEFAULT 1.0, opacity REAL NOT NULL DEFAULT 1.0, is_locked INTEGER NOT NULL DEFAULT 0, flip_h INTEGER NOT NULL DEFAULT 0, flip_v INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             PRAGMA user_version = 11;
+             INSERT INTO watched_folders (id, path, added_at) VALUES (1, 'D:/root', 100);
+             INSERT INTO images (id, folder_id, file_path, file_size, file_mtime, taken_at, quick_hash, indexed_at)
+               VALUES (10, 1, 'D:/root/img10.png', 100, 1700000000, 1700000000, 'h10', 100),
+                      (11, 1, 'D:/root/book.zip!/page2.png', 200, 1700000000, 1700000000, 'h11', 100);",
+        ).unwrap();
+
+        crate::db::migrations::apply_migrations(&mut conn).unwrap();
+
+        let uv: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(uv, 12);
+
+        let (is_arch_10, day_10, key_10): (i64, i64, String) = conn
+            .query_row(
+                "SELECT is_archive_entry, taken_day, natural_sort_key FROM images WHERE id = 10;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(is_arch_10, 0);
+        assert_eq!(day_10, 1700000000_i64.div_euclid(86400));
+        assert_eq!(key_10, crate::plugins::compute_natural_sort_key("D:/root/img10.png"));
+
+        let is_arch_11: i64 = conn
+            .query_row("SELECT is_archive_entry FROM images WHERE id = 11;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(is_arch_11, 1);
+
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                    'idx_images_active_taken_at',
+                    'idx_images_active_folder_taken_at',
+                    'idx_images_active_taken_day',
+                    'idx_images_active_natural_sort_key',
+                    'idx_images_active_file_path'
+                 );",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 5, "v12 部分インデックス5件が作成されていること");
+        assert!(conn.prepare("SELECT id, board_id, name, color, z_index, is_locked FROM board_groups LIMIT 0;").is_ok());
+        assert!(conn.prepare("SELECT group_id FROM board_items LIMIT 0;").is_ok());
+    }
+
+    #[test]
+    fn test_board_groups_crud_auto_cleanup_and_batch_layout() {
+        let db = Database::open_in_memory().unwrap();
+        let mut conn = db.writer();
+        let folder = add_watched_folder(&conn, "D:/board_grp", 100).unwrap();
+        let make_img = |name: &str| {
+            upsert_single_image_and_get_id(
+                &conn,
+                &NewImageRecord {
+                    folder_id: folder.id,
+                    file_path: format!("D:/board_grp/{}", name),
+                    file_size: 100,
+                    file_mtime: 1000,
+                    taken_at: 1000,
+                    taken_at_source: 1,
+                    width: Some(100),
+                    height: Some(100),
+                    orientation: 1,
+                    format: Some("png".to_string()),
+                    quick_hash: format!("qh_{}", name),
+                    indexed_at: 1000,
+                    source_url: None,
+                },
+            )
+            .unwrap()
+        };
+        let img1 = make_img("1.png");
+        let img2 = make_img("2.png");
+
+        let board = create_board(
+            &conn,
+            &crate::models::CreateBoardPayload {
+                name: "GroupBoard".to_string(),
+                background_color: None,
+            },
+            1000,
+        )
+        .unwrap();
+        let items = add_board_items(&mut conn, board.id, &[img1, img2], 1001).unwrap();
+        assert_eq!(items.len(), 2);
+        let item1_id = items[0].id;
+        let item2_id = items[1].id;
+
+        // 1. item1 のみで G1 作成
+        let g1 = create_board_group(
+            &mut conn,
+            board.id,
+            &crate::models::CreateBoardGroupPayload {
+                board_id: board.id,
+                name: Some("ポーズ集".to_string()),
+                color: Some("sage".to_string()),
+                item_ids: vec![item1_id],
+            },
+            1002,
+        )
+        .unwrap();
+        assert_eq!(g1.name, "ポーズ集");
+        assert_eq!(g1.color, "sage");
+        assert_eq!(get_board_groups(&conn, board.id).unwrap().len(), 1);
+
+        // 2. item1, item2 をまとめて新規グループ G2 へ移動 -> 空になった G1 が自動削除されること
+        let g2 = create_board_group(
+            &mut conn,
+            board.id,
+            &crate::models::CreateBoardGroupPayload {
+                board_id: board.id,
+                name: None,
+                color: None,
+                item_ids: vec![item1_id, item2_id],
+            },
+            1003,
+        )
+        .unwrap();
+        let groups = get_board_groups(&conn, board.id).unwrap();
+        assert_eq!(groups.len(), 1, "空になった旧グループ G1 が自動削除されていること");
+        assert_eq!(groups[0].id, g2.id);
+
+        // 3. item1 をグループ解除しても item2 が残るため G2 は生存、その後 item2 も update_board_item(groupId: null) で解除すると G2 が自動削除されること
+        set_board_items_group(&mut conn, &[item1_id], None, 1004).unwrap();
+        assert_eq!(get_board_groups(&conn, board.id).unwrap().len(), 1);
+
+        let unassign_payload: crate::models::UpdateBoardItemPayload =
+            serde_json::from_str(&format!(r#"{{"id": {}, "groupId": null}}"#, item2_id)).unwrap();
+        update_board_item(&conn, &unassign_payload, 1005).unwrap();
+        assert!(
+            get_board_groups(&conn, board.id).unwrap().is_empty(),
+            "最後のアイテムがグループ解除されたら G2 が自動削除されること"
+        );
+
+        // 4. 新規 G3 を作成して batch_update_board_layout で一括更新 & delete_board_group で NULL 解除検証
+        let g3 = create_board_group(
+            &mut conn,
+            board.id,
+            &crate::models::CreateBoardGroupPayload {
+                board_id: board.id,
+                name: Some("背景".to_string()),
+                color: Some("steelBlue".to_string()),
+                item_ids: vec![item1_id, item2_id],
+            },
+            1006,
+        )
+        .unwrap();
+        let note = create_board_note(
+            &conn,
+            &crate::models::CreateBoardNotePayload {
+                board_id: board.id,
+                text: Some("before".to_string()),
+                x: Some(0.0),
+                y: Some(0.0),
+                width: None,
+                height: None,
+                color: None,
+                font_size: None,
+            },
+            1006,
+        )
+        .unwrap();
+
+        let batch_payload = crate::models::BatchUpdateBoardLayoutPayload {
+            items: vec![
+                serde_json::from_str(&format!(r#"{{"id": {}, "x": 123.5, "zIndex": 50}}"#, item1_id)).unwrap(),
+            ],
+            notes: vec![
+                serde_json::from_str(&format!(r#"{{"id": {}, "text": "after"}}"#, note.id)).unwrap(),
+            ],
+            groups: vec![crate::models::UpdateBoardGroupPayload {
+                id: g3.id,
+                name: Some("背景確定".to_string()),
+                color: Some("mauve".to_string()),
+                z_index: Some(12),
+                is_locked: Some(true),
+            }],
+        };
+        batch_update_board_layout(&mut conn, &batch_payload, 1007).unwrap();
+
+        let refreshed_items = get_board_items(&conn, board.id).unwrap();
+        assert_eq!(refreshed_items.iter().find(|i| i.id == item1_id).unwrap().x, 123.5);
+        assert_eq!(get_board_notes(&conn, board.id).unwrap()[0].text, "after");
+        let refreshed_g3 = &get_board_groups(&conn, board.id).unwrap()[0];
+        assert_eq!(refreshed_g3.name, "背景確定");
+        assert!(refreshed_g3.is_locked);
+
+        delete_board_group(&mut conn, g3.id).unwrap();
+        assert!(get_board_groups(&conn, board.id).unwrap().is_empty());
+        assert!(get_board_items(&conn, board.id).unwrap().iter().all(|i| i.group_id.is_none()));
+    }
+
+    #[test]
+    fn test_subfolder_windows_bracket_upper_bound_and_like_escape() {
+        let db = Database::open_in_memory().unwrap();
+        let mut conn = db.writer();
+        let folder = add_watched_folder(&conn, r"D:\Photos", 100).unwrap();
+
+        let rec = |fp: &str, size: u64| NewImageRecord {
+            folder_id: folder.id,
+            file_path: fp.to_string(),
+            file_size: size,
+            file_mtime: 1000,
+            taken_at: 1000,
+            taken_at_source: 1,
+            width: Some(10),
+            height: Some(10),
+            orientation: 1,
+            format: Some("png".to_string()),
+            quick_hash: format!("qh_{}", fp),
+            indexed_at: 1000,
+            source_url: None,
+        };
+        // `\`(92) の次文字は `]`(93) であり、`sub_other` (`_`(95)) や `sub]` や `sub~` (`~`(126)) が範囲外になること
+        upsert_images(
+            &mut conn,
+            &[
+                rec(r"D:\Photos\sub\a.png", 100),
+                rec(r"D:\Photos\sub_other\b.png", 100),
+                rec(r"D:\Photos\sub]\c.png", 100),
+                rec(r"D:\Photos\sub~1\d.png", 100),
+                rec(r"D:\Photos\100%_test.png", 777),
+                rec(r"D:\Photos\100X_test.png", 777),
+            ],
+        )
+        .unwrap();
+
+        let filter = TimelineFilter {
+            sub_folder_path: Some("sub".to_string()),
+            ..Default::default()
+        };
+        let list = get_timeline_images_filtered(&conn, 0, 100, Some(folder.id), None, Some(&filter)).unwrap();
+        assert_eq!(list.len(), 1);
+        let matched_detail = get_image_detail(&conn, list[0].id).unwrap().unwrap();
+        assert_eq!(matched_detail.file_path, r"D:\Photos\sub\a.png");
+
+        // find_image_by_filename_and_size の LIKE エスケープ検証（`%` が `100X_test.png` に誤爆しないこと）
+        let matched = find_image_by_filename_and_size(&conn, "100%_test.png", 777, None)
+            .unwrap()
+            .expect("エスケープ済み検索がヒットすること");
+        assert_eq!(matched.1, r"D:\Photos\100%_test.png");
+    }
+
+    #[test]
+    fn test_resolve_bookmark_target_all_sorts_and_filters() {
+        let db = Database::open_in_memory().unwrap();
+        let mut conn = db.writer();
+        let folder = add_watched_folder(&conn, "D:/bm_sort", 100).unwrap();
+
+        let add = |conn: &mut Connection, name: &str, taken_at: i64| {
+            upsert_single_image_and_get_id(
+                conn,
+                &NewImageRecord {
+                    folder_id: folder.id,
+                    file_path: format!("D:/bm_sort/{}", name),
+                    file_size: 100,
+                    file_mtime: taken_at,
+                    taken_at,
+                    taken_at_source: 1,
+                    width: Some(10),
+                    height: Some(10),
+                    orientation: 1,
+                    format: Some("png".to_string()),
+                    quick_hash: format!("qh_{}", name),
+                    indexed_at: taken_at,
+                    source_url: None,
+                },
+            )
+            .unwrap()
+        };
+        let id_p10 = add(&mut conn, "page10.png", 1700000100);
+        let id_p2 = add(&mut conn, "page2.png", 1700000200);
+        let id_p1 = add(&mut conn, "page1.png", 1700000300);
+
+        // NameAsc 順序: page1.png (0), page2.png (1), page10.png (2)
+        let r_asc = resolve_bookmark_target(&conn, Some(id_p10), None, Some(folder.id), Some(TimelineSort::NameAsc), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_asc.image_index, 2);
+        assert_eq!(r_asc.day_label, "ファイル名 (A → Z)");
+
+        // NameDesc 順序: page10.png (0), page2.png (1), page1.png (2)
+        let r_desc = resolve_bookmark_target(&conn, Some(id_p2), None, Some(folder.id), Some(TimelineSort::NameDesc), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_desc.image_index, 1);
+
+        // TakenAtAsc 順序: p10(100)->0, p2(200)->1, p1(300)->2
+        let r_ta = resolve_bookmark_target(&conn, Some(id_p1), None, Some(folder.id), Some(TimelineSort::TakenAtAsc), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ta.image_index, 2);
+
+        // Folder 順序: TakenAtDesc と同じく新しいものが先 (p1->0, p2->1, p10->2)
+        let r_fld = resolve_bookmark_target(&conn, Some(id_p2), None, Some(folder.id), Some(TimelineSort::Folder), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_fld.image_index, 1);
+        assert_eq!(r_fld.day_label, "D:/bm_sort");
     }
 }
 

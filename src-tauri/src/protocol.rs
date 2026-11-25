@@ -94,76 +94,89 @@ pub async fn handle_thumb_protocol(
         }
     };
 
-    // 変更理由: state.get_thumb_source_cached によりインメモリキャッシュまたは単一クエリで一括取得。
-    // DBクエリの重複（get_image_file_info + get_image_detail）を排除し、
-    // images テーブルに保持されている正確な EXIF orientation（1〜8）をパイプラインへ渡す。
-    let source = {
+    // 1. 最速パス: lookupキャッシュ & LRUバイナリキャッシュの両方がヒット時は spawn_blocking なしで即座に返却
+    if let Some(mem_source) = state.try_get_thumb_source_memory(image_id) {
+        if let Some(cached_bytes) = state.get_thumbnail_bytes(&mem_source.quick_hash) {
+            return Ok(cors_response_builder(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/webp")
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .body((*cached_bytes).clone())?);
+        }
+    }
+
+    // 2. メモリミス時のみ単一 spawn_blocking 内で DB参照・thumb_store・旧キャッシュ・原寸存在確認をまとめて実施
+    enum LookupOutcome {
+        ImageNotFound,
+        OriginalNotFound(String),
+        Hit(Vec<u8>),
+        NeedGenerate(crate::db::repo::ThumbSource),
+    }
+
+    let lookup = {
         let state_clone = Arc::clone(&state);
-        tokio::task::spawn_blocking(move || state_clone.get_thumb_source_cached(image_id)).await?
+        tokio::task::spawn_blocking(move || {
+            let source = match state_clone.get_thumb_source_cached(image_id) {
+                Some(s) => s,
+                None => return LookupOutcome::ImageNotFound,
+            };
+
+            if let Some(cached_bytes) = state_clone.get_thumbnail_bytes(&source.quick_hash) {
+                return LookupOutcome::Hit((*cached_bytes).clone());
+            }
+
+            if let Ok(Some(bytes)) = state_clone.thumb_store.get(&source.quick_hash) {
+                let arc_bytes = Arc::new(bytes.clone());
+                state_clone.put_thumbnail_bytes(source.quick_hash.clone(), arc_bytes);
+                return LookupOutcome::Hit(bytes);
+            }
+
+            // 旧ディスクキャッシュが存在する場合は読み込んで thumbnails.db へ移行しつつ返却
+            let thumb_path = get_thumbnail_path(&state_clone.cache_dir, &source.quick_hash);
+            if thumb_path.exists() {
+                if let Ok(bytes) = fs::read(&thumb_path) {
+                    state_clone.thumb_store.put(&source.quick_hash, &bytes).ok();
+                    let arc_bytes = Arc::new(bytes.clone());
+                    state_clone.put_thumbnail_bytes(source.quick_hash.clone(), arc_bytes);
+                    return LookupOutcome::Hit(bytes);
+                }
+            }
+
+            let file_exists =
+                if let Some((archive_path, _)) = crate::plugins::split_archive_virtual_path(&source.file_path) {
+                    Path::new(archive_path).exists()
+                } else {
+                    Path::new(&source.file_path).exists()
+                };
+            if !file_exists {
+                return LookupOutcome::OriginalNotFound(source.file_path);
+            }
+
+            LookupOutcome::NeedGenerate(source)
+        })
+        .await?
     };
 
-    let source = match source {
-        Some(s) => s,
-        None => {
+    let source = match lookup {
+        LookupOutcome::ImageNotFound => {
             warn!("Thumbnail target image record not found: id={}", image_id);
             return Ok(cors_response_builder(StatusCode::NOT_FOUND)
                 .body(b"Image not found".to_vec())?);
         }
-    };
-
-    // 1. メモリキャッシュチェック (インメモリのため即時)
-    if let Some(cached_bytes) = state.get_thumbnail_bytes(&source.quick_hash) {
-        return Ok(cors_response_builder(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/webp")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body((*cached_bytes).clone())?);
-    }
-
-    // 2. サムネイル専用DB (thumbnails.db) から BLOB 取得 (spawn_blocking)
-    let blob_res = {
-        let thumb_store = Arc::clone(&state.thumb_store);
-        let q_hash = source.quick_hash.clone();
-        tokio::task::spawn_blocking(move || thumb_store.get(&q_hash)).await?
-    };
-    if let Ok(Some(bytes)) = blob_res {
-        let arc_bytes = Arc::new(bytes.clone());
-        state.put_thumbnail_bytes(source.quick_hash.clone(), arc_bytes);
-        return Ok(cors_response_builder(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/webp")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(bytes)?);
-    }
-
-    // 3. 旧ディスクキャッシュ (thumbs/v1/{hash[0..2]}/{hash}.webp) があれば読み込んでDB移行＆返却 (spawn_blocking)
-    let thumb_path = get_thumbnail_path(&state.cache_dir, &source.quick_hash);
-    if thumb_path.exists() {
-        let tp = thumb_path.clone();
-        let read_res = tokio::task::spawn_blocking(move || fs::read(&tp)).await?;
-        if let Ok(bytes) = read_res {
-            state.thumb_store.put(&source.quick_hash, &bytes).ok();
-            let arc_bytes = Arc::new(bytes.clone());
-            state.put_thumbnail_bytes(source.quick_hash.clone(), arc_bytes);
+        LookupOutcome::OriginalNotFound(path) => {
+            warn!("Thumbnail original file not found: path={}", path);
+            return Ok(cors_response_builder(StatusCode::NOT_FOUND)
+                .body(b"Original file not found".to_vec())?);
+        }
+        LookupOutcome::Hit(bytes) => {
             return Ok(cors_response_builder(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "image/webp")
                 .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
                 .body(bytes)?);
         }
-    }
-
-    // 4. キャッシュ未存在の場合、原寸画像ファイルまたはアーカイブ内エントリからオンデマンド生成
-    let file_exists = if let Some((archive_path, _)) = crate::plugins::split_archive_virtual_path(&source.file_path) {
-        Path::new(archive_path).exists()
-    } else {
-        Path::new(&source.file_path).exists()
+        LookupOutcome::NeedGenerate(src) => src,
     };
-    if !file_exists {
-        warn!("Thumbnail original file not found: path={}", source.file_path);
-        return Ok(cors_response_builder(StatusCode::NOT_FOUND)
-            .body(b"Original file not found".to_vec())?);
-    }
 
     let file_path = Path::new(&source.file_path);
-
     let success = state
         .thumb_pipeline
         .request_and_wait(
@@ -177,6 +190,15 @@ pub async fn handle_thumb_protocol(
         .await;
 
     if success {
+        // 3. 完了通知直後はワーカースレッドが格納済みのメモリキャッシュから即座に直接返却（二重 thumb_store.get() 回避）
+        if let Some(cached_bytes) = state.get_thumbnail_bytes(&source.quick_hash) {
+            return Ok(cors_response_builder(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/webp")
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .body((*cached_bytes).clone())?);
+        }
+
+        // キャッシュから追い出された極稀なケースのみ DB フォールバック
         let blob_res = {
             let thumb_store = Arc::clone(&state.thumb_store);
             let q_hash = source.quick_hash.clone();
@@ -320,6 +342,8 @@ pub async fn handle_original_protocol(
                         new_meta.height,
                         new_meta.orientation,
                     );
+                    // 変更理由: bump_catalog_version() 内部でも db.writer() をロックするため、先に解放して自己デッドロックを防ぐ
+                    drop(conn);
                     state_clone.invalidate_thumbnail_cache(&old_hash);
                     if let Some(mut updated_src) = state_clone.get_thumb_source_cached(image_id) {
                         updated_src.file_size = cur_size;

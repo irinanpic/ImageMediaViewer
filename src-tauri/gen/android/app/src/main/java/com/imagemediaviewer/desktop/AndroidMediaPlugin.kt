@@ -175,7 +175,8 @@ class AndroidMediaPlugin(private val activity: Activity) : Plugin(activity) {
       val externalStorage = Environment.getExternalStorageDirectory()
       if (folder.absolutePath.startsWith(externalStorage.absolutePath)) {
         val relPath = folder.absolutePath.removePrefix(externalStorage.absolutePath).trimStart('/')
-        val encodedRel = Uri.encode(relPath, "/")
+        // 変更理由: Android DocumentsProvider のドキュメントIDではパス区切りの `/` も `%2F` へエンコードする必要がある
+        val encodedRel = Uri.encode(relPath)
         val docUri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3A$encodedRel")
 
         val docIntent = Intent(Intent.ACTION_VIEW).apply {

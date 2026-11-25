@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { backendApi } from "../lib/ipc";
+import { emitThumbReadyBatch } from "../lib/thumbReadyBus";
 import { isTauriEnvironment } from "../lib/thumbUrl";
 import { useAppStore } from "../store";
 import { isTimelineFilterActive, serializeTimelineFilter } from "../types/filter";
@@ -11,9 +12,12 @@ import type { ThumbProgress } from "../types/generated/ThumbProgress";
 /**
  * バックエンドからのイベント通知を購読しストアを更新するフック
  *
- * 変更理由: 仕様書§9のイベント('scan-progress', 'thumb-progress', 'catalog-changed')を反映。
+ * 変更理由: 仕様書§9のイベント('scan-progress', 'thumb-progress', 'catalog-changed', 'thumb-ready')を反映。
  * Tauri環境外（Electron/ブラウザ）でも安全に初期サマリを取得し、エラーにならないよう保護する。
- * また、フィルタ条件（filterState）およびタグ一覧（fetchTags）の同期も行う。
+ * また、フィルタ条件（filterState）およびタグ一覧（fetchTags）の同期、非同期リスナーの
+ * キャンセルガードによるリーク防止も行う。
+ *
+ * @return なし
  */
 export function useBackendEvents() {
   const setScanProgress = useAppStore((state) => state.setScanProgress);
@@ -38,6 +42,7 @@ export function useBackendEvents() {
   const refreshSummary = useCallback(async () => {
     try {
       const latestState = useAppStore.getState();
+      const requestScopeKey = `${latestState.selectedFolderId ?? "all"}:${latestState.timelineSort}:${serializeTimelineFilter(latestState.filterState)}`;
       const activeFilter = isTimelineFilterActive(latestState.filterState)
         ? latestState.filterState
         : undefined;
@@ -46,7 +51,14 @@ export function useBackendEvents() {
         latestState.timelineSort,
         activeFilter
       );
-      setCatalogSummary(summary.total, summary.buckets, summary.version);
+      // 待機中にフォルダ・ソート・フィルタ条件が切り替わった場合は古いサマリで上書きしない
+      const afterState = useAppStore.getState();
+      const currentScopeKey = `${afterState.selectedFolderId ?? "all"}:${afterState.timelineSort}:${serializeTimelineFilter(afterState.filterState)}`;
+      if (currentScopeKey !== requestScopeKey) {
+        return;
+      }
+
+      setCatalogSummary(summary.total, summary.buckets, summary.version, requestScopeKey);
       const folders = await backendApi.getWatchFolders();
       setFolders(folders);
       fetchTags();
@@ -70,29 +82,50 @@ export function useBackendEvents() {
       return () => clearInterval(interval);
     }
 
-    let unlistenScan: (() => void) | undefined;
-    let unlistenThumb: (() => void) | undefined;
-    let unlistenCatalog: (() => void) | undefined;
+    // 非同期 listen 完了前にアンマウント・再実行された場合のリスナーリークを防ぐキャンセルフラグ
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    const registerListener = async <T,>(
+      eventName: string,
+      handler: (payload: T) => void
+    ) => {
+      const unlisten = await listen<T>(eventName, (event) => {
+        if (!cancelled) {
+          handler(event.payload);
+        }
+      });
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
 
     const setupListeners = async () => {
       try {
-        unlistenScan = await listen<ScanProgress>("scan-progress", (event) => {
-          setScanProgress(event.payload);
-          if (event.payload.phase === "done") {
+        await registerListener<ScanProgress>("scan-progress", (payload) => {
+          setScanProgress(payload);
+          if (payload.phase === "done") {
             refreshSummary();
           }
         });
 
-        unlistenThumb = await listen<ThumbProgress>("thumb-progress", (event) => {
-          setThumbProgress(event.payload);
+        await registerListener<ThumbProgress>("thumb-progress", (payload) => {
+          setThumbProgress(payload);
           // 全件完了時にフォルダの生成数表示も同期
-          if (event.payload.total > 0 && event.payload.done + event.payload.failed >= event.payload.total) {
+          if (payload.total > 0 && payload.done + payload.failed >= payload.total) {
             backendApi.getWatchFolders().then(setFolders).catch(() => {});
           }
         });
 
-        unlistenCatalog = await listen<CatalogChangedPayload>("catalog-changed", (_event) => {
+        await registerListener<CatalogChangedPayload>("catalog-changed", () => {
           refreshSummary();
+        });
+
+        // バックエンドの40msバッチ通知を受け、該当サムネイルを表示中のセルだけ即座に再読込させる
+        await registerListener<number[]>("thumb-ready", (payload) => {
+          emitThumbReadyBatch(payload);
         });
       } catch (e) {
         console.warn("イベントリスナー登録スキップ:", e);
@@ -102,9 +135,10 @@ export function useBackendEvents() {
     setupListeners();
 
     return () => {
-      unlistenScan?.();
-      unlistenThumb?.();
-      unlistenCatalog?.();
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
-  }, [selectedFolderId]);
+  }, [refreshSummary, setScanProgress, setThumbProgress, setFolders]);
 }

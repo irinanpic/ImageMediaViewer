@@ -65,6 +65,71 @@ export interface FloatingMenuPositionResult {
   submenuPlacement: "right" | "left" | "inline";
 }
 
+/**
+ * サブメニュー展開方向を判定する対象となる親メニュー行の矩形領域 (px)
+ *
+ * 変更理由: Portal で `document.body` 直下へ描画される横展開サブメニューが、
+ * 親行の `getBoundingClientRect()` を基準に左右・上下の配置と自動反転を算出できるようにするため。
+ */
+export interface SubmenuAnchorRect {
+  /** 親行の左端X座標 (px) */
+  left: number;
+  /** 親行の右端X座標 (px) */
+  right: number;
+  /** 親行の上端Y座標 (px) */
+  top: number;
+  /** 親行の下端Y座標 (px) */
+  bottom: number;
+}
+
+/**
+ * 横展開サブメニュー配置計算への入力パラメータ
+ *
+ * 変更理由: 親メニューの現在位置に依存せず、ビューポート余白と実測サブメニュー寸法から
+ * サブメニュー自身の画面内クランプ・自動左右反転・スクロール要否を算出するため。
+ */
+export interface SubmenuPositionInput {
+  /** 起点となる親メニュー行のビューポート相対矩形 */
+  anchorRect: SubmenuAnchorRect;
+  /** サブメニュー本体の計測幅 (px) */
+  submenuWidth: number;
+  /** サブメニュー本体の計測高さ (px) */
+  submenuHeight: number;
+  /** 優先する横展開方向 */
+  preferredPlacement: "right" | "left";
+  /** ビューポート全体の幅 (px) */
+  viewportWidth: number;
+  /** ビューポート全体の高さ (px) */
+  viewportHeight: number;
+  /** 四辺のセーフエリア余白（省略時は各辺 0） */
+  safeArea?: Partial<ViewportSafeArea>;
+  /** 画面端からの最小余白 (px、既定 12) */
+  padding?: number;
+  /** 親行とサブメニュー間の隙間余白 (px、既定 4) */
+  gap?: number;
+}
+
+/**
+ * 横展開サブメニュー配置計算の出力結果
+ *
+ * 変更理由: Portal 側サブメニューへ適用する `fixed` 座標・最大寸法・スクロール要否・
+ * 最終決定された展開方向を一貫した構造で返すため。
+ */
+export interface SubmenuPositionResult {
+  /** クランプ後の左端X座標 (px) */
+  x: number;
+  /** クランプ後の上端Y座標 (px) */
+  y: number;
+  /** サブメニューに許容される最大幅 (px) */
+  maxWidth: number;
+  /** サブメニューに許容される最大高さ (px) */
+  maxHeight: number;
+  /** サブメニュー高さが最大許容高さを超えて内部スクロールが必要かどうか */
+  needsScroll: boolean;
+  /** 最終的に決定された横展開方向 */
+  placement: "right" | "left";
+}
+
 /** 既定の画面端余白 (px) */
 const DEFAULT_EDGE_PADDING = 12;
 
@@ -73,6 +138,9 @@ const DEFAULT_SUBMENU_WIDTH = 200;
 
 /** 親メニューとサブメニュー間の隙間余白 (px) */
 const SUBMENU_GAP = 8;
+
+/** 横展開サブメニューと親行間の既定隙間余白 (px) */
+const DEFAULT_SUBMENU_POSITION_GAP = 4;
 
 /** メニューに保証する最小最大幅 (px) */
 const MIN_MAX_WIDTH = 160;
@@ -119,6 +187,57 @@ function parseCssPxVar(style: CSSStyleDeclaration, propName: string): number {
 }
 
 /**
+ * セーフエリアと画面端余白を除いた利用可能ビューポート領域を算出する内部ヘルパー
+ *
+ * 変更理由: メニュー本体 (`computeFloatingMenuPosition`) と横展開サブメニュー (`computeSubmenuPosition`) で
+ * 利用可能領域・最小最大幅/高さの算出ロジックが重複しないように共通化するため。
+ *
+ * @param viewportWidth ビューポート幅 (px)
+ * @param viewportHeight ビューポート高さ (px)
+ * @param safeArea 四辺のセーフエリア余白
+ * @param padding 画面端からの最小余白 (px)
+ * @return 利用可能境界および最大許可寸法
+ */
+function resolveAvailableViewportBounds(
+  viewportWidth: number,
+  viewportHeight: number,
+  safeArea: Partial<ViewportSafeArea> | undefined,
+  padding: number
+): {
+  availLeft: number;
+  availTop: number;
+  availRight: number;
+  availBottom: number;
+  maxWidth: number;
+  maxHeight: number;
+} {
+  const safeTop = toNonNegativeFinite(safeArea?.top, 0);
+  const safeRight = toNonNegativeFinite(safeArea?.right, 0);
+  const safeBottom = toNonNegativeFinite(safeArea?.bottom, 0);
+  const safeLeft = toNonNegativeFinite(safeArea?.left, 0);
+
+  const safeViewportW = toNonNegativeFinite(viewportWidth, 0);
+  const safeViewportH = toNonNegativeFinite(viewportHeight, 0);
+
+  const availLeft = safeLeft + padding;
+  const availTop = safeTop + padding;
+  const availRight = safeViewportW - safeRight - padding;
+  const availBottom = safeViewportH - safeBottom - padding;
+
+  const maxWidth = Math.max(MIN_MAX_WIDTH, availRight - availLeft);
+  const maxHeight = Math.max(MIN_MAX_HEIGHT, availBottom - availTop);
+
+  return {
+    availLeft,
+    availTop,
+    availRight,
+    availBottom,
+    maxWidth,
+    maxHeight,
+  };
+}
+
+/**
  * ビューポート寸法とセーフエリアを考慮してフローティングメニューの表示位置と制約を算出する
  *
  * 変更理由: 小型画面・横向きスマホ・ノッチ端末・長大メニューにおいて、
@@ -130,30 +249,22 @@ function parseCssPxVar(style: CSSStyleDeclaration, propName: string): number {
 export function computeFloatingMenuPosition(
   input: FloatingMenuPositionInput
 ): FloatingMenuPositionResult {
-  const safeTop = toNonNegativeFinite(input.safeArea?.top, 0);
-  const safeRight = toNonNegativeFinite(input.safeArea?.right, 0);
-  const safeBottom = toNonNegativeFinite(input.safeArea?.bottom, 0);
-  const safeLeft = toNonNegativeFinite(input.safeArea?.left, 0);
-
   const padding = toNonNegativeFinite(input.padding, DEFAULT_EDGE_PADDING);
   const submenuWidth = toNonNegativeFinite(input.submenuWidth, DEFAULT_SUBMENU_WIDTH);
   const isCompact = Boolean(input.isCompact);
 
-  const viewportWidth = toNonNegativeFinite(input.viewportWidth, 0);
-  const viewportHeight = toNonNegativeFinite(input.viewportHeight, 0);
   const menuWidth = toNonNegativeFinite(input.menuWidth, 0);
   const menuHeight = toNonNegativeFinite(input.menuHeight, 0);
   const anchorX = toFinite(input.anchorX, 0);
   const anchorY = toFinite(input.anchorY, 0);
 
-  // セーフエリアと画面端余白を除いた利用可能領域を算出
-  const availLeft = safeLeft + padding;
-  const availTop = safeTop + padding;
-  const availRight = viewportWidth - safeRight - padding;
-  const availBottom = viewportHeight - safeBottom - padding;
-
-  const maxWidth = Math.max(MIN_MAX_WIDTH, availRight - availLeft);
-  const maxHeight = Math.max(MIN_MAX_HEIGHT, availBottom - availTop);
+  const { availLeft, availTop, availRight, availBottom, maxWidth, maxHeight } =
+    resolveAvailableViewportBounds(
+      input.viewportWidth,
+      input.viewportHeight,
+      input.safeArea,
+      padding
+    );
 
   const effW = Math.min(menuWidth, maxWidth);
   const effH = Math.min(menuHeight, maxHeight);
@@ -188,6 +299,82 @@ export function computeFloatingMenuPosition(
     maxHeight,
     needsScroll,
     submenuPlacement,
+  };
+}
+
+/**
+ * 親行矩形と実測サブメニュー寸法から横展開サブメニューの固定表示位置・自動反転・スクロール要否を算出する
+ *
+ * 変更理由: Portal で `document.body` 直下へ展開するサブメニューが、親メニューの位置・寸法に影響を与えず
+ * ビューポートとセーフエリアの範囲内に正確に配置・反転・クランプされるようにするため。
+ *
+ * @param input 親行矩形・サブメニュー実寸・優先方向・ビューポート情報 {@link SubmenuPositionInput}
+ * @return クランプ済み座標・最大サイズ・スクロール要否・確定展開方向 {@link SubmenuPositionResult}
+ */
+export function computeSubmenuPosition(
+  input: SubmenuPositionInput
+): SubmenuPositionResult {
+  const padding = toNonNegativeFinite(input.padding, DEFAULT_EDGE_PADDING);
+  const gap = toNonNegativeFinite(input.gap, DEFAULT_SUBMENU_POSITION_GAP);
+  const submenuWidth = toNonNegativeFinite(input.submenuWidth, 0);
+  const submenuHeight = toNonNegativeFinite(input.submenuHeight, 0);
+
+  const anchorLeft = toFinite(input.anchorRect.left, 0);
+  const anchorRight = toFinite(input.anchorRect.right, 0);
+  const anchorTop = toFinite(input.anchorRect.top, 0);
+
+  const { availLeft, availTop, availRight, availBottom, maxWidth, maxHeight } =
+    resolveAvailableViewportBounds(
+      input.viewportWidth,
+      input.viewportHeight,
+      input.safeArea,
+      padding
+    );
+
+  const effW = Math.min(submenuWidth, maxWidth);
+  const effH = Math.min(submenuHeight, maxHeight);
+
+  const requiredSpace = effW + gap;
+  const rightSpace = availRight - anchorRight;
+  const leftSpace = anchorLeft - availLeft;
+  const rightFits = rightSpace >= requiredSpace;
+  const leftFits = leftSpace >= requiredSpace;
+
+  // 優先方向へ収まらなければ反対側へ自動反転し、両方不足時は利用可能幅が広い側を選択
+  let placement: "right" | "left";
+  if (input.preferredPlacement === "left") {
+    if (leftFits) {
+      placement = "left";
+    } else if (rightFits) {
+      placement = "right";
+    } else {
+      placement = leftSpace >= rightSpace ? "left" : "right";
+    }
+  } else {
+    if (rightFits) {
+      placement = "right";
+    } else if (leftFits) {
+      placement = "left";
+    } else {
+      placement = rightSpace >= leftSpace ? "right" : "left";
+    }
+  }
+
+  const rawX = placement === "right" ? anchorRight + gap : anchorLeft - gap - effW;
+  const maxAllowedX = Math.max(availLeft, availRight - effW);
+  const x = Math.max(availLeft, Math.min(maxAllowedX, rawX));
+
+  const maxAllowedY = Math.max(availTop, availBottom - effH);
+  const y = Math.max(availTop, Math.min(maxAllowedY, anchorTop));
+  const needsScroll = submenuHeight > maxHeight;
+
+  return {
+    x,
+    y,
+    maxWidth,
+    maxHeight,
+    needsScroll,
+    placement,
   };
 }
 

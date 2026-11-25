@@ -83,3 +83,25 @@
   - `SharedPageCacheManager.getAllLoadedIds()` を新設し、`Ctrl+A` 全選択時の `totalImages` ループと LRU 順序破壊を解消。
   - `action.trash_file` に確認ダイアログ（モバイルでは端末から削除の警告）と削除後のビューア・選択状態クリーンアップを実装。
   - Android 11+ Scoped Storage 向けの `MANAGE_EXTERNAL_STORAGE` 権限確認・設定誘導コマンド、および `extractNativeLibs="true"` / `useLegacyPackaging = true` によるプラグイン `.so` 展開を構成。
+
+---
+
+### M3: タイムライン高速化・DB Migration v12・サムネイルパイプライン＆フロントエンド描画最適化
+- **環境**: Windows 11 (Tauri v2 / SQLite WAL / Rust / React 18 / Vitest 3.2)
+- **データベース & クエリ最適化 (`migrations.rs`, `repo.rs`, `db/mod.rs`, `db/thumb_store.rs`)**:
+  - **Migration v12 部分インデックスと事前計算カラム**: `images` テーブルに `is_archive_entry`、`taken_day`（UTC エポック日数）、およびゼロアロケーション `compare_natural` と完全同値な辞書順比較キー `natural_sort_key`（`compute_natural_sort_key`）を追加して既存行をバックフィル。`WHERE folder_id > 0 AND is_archive_entry = 0` の部分インデックス5本および `(folder_id, natural_sort_key, id)` インデックスを作成し、`NOT GLOB '*!/*'` 条件やカスタム Collation による全件走査・全件ソートを排除。
+  - **サマリ集計・しおり解決・フォルダ階層の高速化**: `get_timeline_summary_filtered` における重複 `COUNT(*)` クエリを廃止して `taken_day` 集計バケットの合計値を再利用。タグ AND 絞り込みを `GROUP BY ... HAVING COUNT(DISTINCT tag_id) = ?` へ集約。`resolve_bookmark_target` の全件走査を廃止し、ソートキー比較による単一 `SELECT COUNT(*)`（$O(\log N)$ インデックスカウント）へ刷新。`get_folder_hierarchy` におけるスキャン済みフォルダの毎回 `WalkDir` ディスク走査を廃止。
+  - **SQLite PRAGMA 順序適正化と `ReaderSemaphore`**: `catalog.db` および `thumbnails.db` の初期化時に `PRAGMA page_size = 8192;` と `PRAGMA auto_vacuum = INCREMENTAL;` を `PRAGMA journal_mode = WAL;` より先に実行し、`catalog.db` リーダー接続にも `PRAGMA mmap_size`（PC: 128MB / Android: 32MB）と `PRAGMA temp_store = MEMORY;` を適用。両 DB の `reader()` に軽量セマフォ（`ReaderSemaphore`、上限 16）を導入して高負荷時の接続・mmap スパイクを防止。
+  - **ムードボード一括レイアウト更新 (`batch_update_board_layout`)**: 自動並べ替えやグループ移動時の複数アイテム・メモ・グループ更新を単一 SQLite トランザクションに集約。
+- **サムネイル配信・生成パイプライン最適化 (`protocol.rs`, `state.rs`, `pipeline/queue.rs`, `pipeline/thumbnail.rs`)**:
+  - **`set_viewport` ウォームアップと未生成限定投入**: `get_thumb_sources_with_status` でメタデータを2世代バケットキャッシュ（`TwoGenLookupCache`：満杯時の20,000件全消去ストームを解消）へ一括ウォームアップし、未生成（`thumb_status == 0`）の画像のみをキューへ投入（対象0件時は `condvar.notify_all()` をスキップ）。
+  - **`thumb://` メモリ直返却と `thumb-ready` 40ms バッチ通知**: `handle_thumb_protocol` でメモリキャッシュヒット時は `spawn_blocking` なしで即時返却し、生成完了時もメモリキャッシュから直接返却して二重 `thumb_store.get()` を撤廃。High/Mid ジョブ完了時は `thumb_store.put` より先にインメモリ LRU 格納と待機スレッド解放を行い、40ms バッチの `thumb-ready` イベントでフロントエンドへ完了画像 ID 群を通知。
+  - **サムネイル画像処理の軽量化**: `try_extract_exif_thumbnail` の対象を JPEG/TIFF に限定。フルデコード時は「先に目標サイズへ縮小リサイズ → 縮小後の小画像に `apply_orientation` 回転を適用」する順序へ変更し、アルファチャンネルを持たない画像は RGBA8 へ拡張せず RGB8（`U8x3`）のままリサイズ＆WebP エンコードを実行。さらに `fast_image_resize::Resizer` を `thread_local!` で再利用。
+- **フロントエンド描画・ページキャッシュ最適化 (`usePagedImages.ts`, `GridCell.tsx`, `VirtualTimeline.tsx`, `TimelineScrubber.tsx`, `TimelineToolbar.tsx`)**:
+  - **`SharedPageCacheManager`**: スコープ世代トークン（`scopeToken`）による非同期フォルダ切替時の混入防止、LRU 順序を書き換えない副作用なし参照 `peek()`、`p-1`/`p+1` 両方向プリフェッチ、および更新時の非表示ページ破棄＋可視ページのみ再検証を実装。
+  - **再レンダリング連鎖の排除**: `store` に `selectedImageIdSet`（$O(1)$ 選択判定）を同期保持し、`GridCell` のフォーカス判定を boolean セレクタ化、`thumbReadyBus.ts` による該当セル限定の即時再読込を実装。`VirtualTimeline` のスクロール位置・可視情報更新を 150ms デバウンス（アンマウント時フラッシュ）化し、`TimelineScrubber` の過去行ループを廃止して `row.day` 直接参照＋`requestAnimationFrame` スロットリングへ刷新、`TimelineToolbar` の `usePagedImages` 購読を除去。
+  - **ムードボード (`MoodboardCanvas.tsx`)**: `getImageDetail` の依存対象を選択アイテムの `imageId` に限定してドラッグ中の IPC 連打を解消し、ネイティブ `wheel` リスナーと `panRef`/`zoomRef` 参照による滑らかなズームを実装。
+- **自動テスト・ビルド検証結果**:
+  - Rust ユニット＆結合テスト (`CARGO_INCREMENTAL=0 cargo test --manifest-path src-tauri/Cargo.toml`): **153 / 153 tests passed**（lib 145 + integrity 1 + pipeline 2 + plugins_sample 4 + server 1）
+  - フロントエンド Vitest テスト (`npm test`): **25 test files / 210 tests passed**
+  - TypeScript & Vite プロダクションビルド (`npm run build`): **エラー 0 件**

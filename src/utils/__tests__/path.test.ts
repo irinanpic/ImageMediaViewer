@@ -25,4 +25,12 @@ describe("getFileName 単体テスト", () => {
     expect(getFileName(null)).toBe("");
     expect(getFileName(undefined)).toBe("");
   });
+
+  it("末尾にスラッシュやバックスラッシュが付与されたパスでも末尾要素を抽出できること", () => {
+    expect(getFileName("C:\\Users\\test\\Pictures\\")).toBe("Pictures");
+    expect(getFileName("/home/user/Pictures/")).toBe("Pictures");
+    expect(getFileName("C:/Users/test/mixed///\\\\")).toBe("mixed");
+    expect(getFileName("/")).toBe("");
+    expect(getFileName("\\\\\\")).toBe("");
+  });
 });

@@ -1,13 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  Check,
-  ChevronDown,
   ChevronsDown,
   ChevronsUp,
+  ChevronDown,
   ChevronUp,
   Clipboard,
-  ClipboardPaste,
   Crop,
   Download,
   Edit3,
@@ -18,23 +15,17 @@ import {
   ImagePlus,
   Info,
   Layers,
-  LayoutGrid,
   Lock,
-  Maximize2,
   Minus,
   MoreVertical,
   Palette,
-  Pencil,
   Plus,
   RotateCcw,
   RotateCw,
-  Share,
   StickyNote,
   Trash2,
   Unlock,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { backendApi } from "../../lib/ipc";
@@ -54,13 +45,12 @@ import { useAppStore } from "../../store";
 import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 import { alertDialog } from "../../utils/dialog";
 import { computeFloatingMenuPosition, readViewportMetrics } from "../../utils/menuPosition";
-import type { Board, BoardItem, BoardNote } from "../../types/board";
+import type { Board, BoardGroup, BoardItem, BoardNote } from "../../types/board";
 import type { ImageDetail } from "../../types/generated/ImageDetail";
 import type { PluginActionDefinition } from "../../types/generated/PluginActionDefinition";
 import { ImageDetailPanel } from "../Common/ImageDetailPanel";
 import { renderMoodboardToPngBytes } from "../../utils/moodboardExporter";
 import {
-  type EffectiveItemRect,
   computeCropUpdateWithPositionCompensation,
   computeResizedItemTransform,
   getEffectiveItemRect,
@@ -70,6 +60,20 @@ import {
   MIN_CROP_RATIO,
   screenPointToVisualNormalized,
 } from "../../utils/boardCrop";
+import {
+  computeGroupBounds,
+  computeGroupMoveUpdates,
+  computeGroupRenderZIndex,
+  computeGroupZShiftUpdates,
+  getGroupColorStyle,
+  GROUP_COLOR_LIST,
+  GROUP_HEADER_HEIGHT,
+  type GroupColorKey,
+} from "../../utils/moodboardGroup";
+import {
+  computeMoodboardAutoLayout,
+  type MoodboardLayoutMode,
+} from "../../utils/moodboardLayout";
 import {
   calculateCenter,
   calculateDistance,
@@ -82,6 +86,8 @@ import {
   readBlobAsDataUrl,
   resolveDroppedLocalPaths,
 } from "../../utils/webDropParser";
+import { MoodboardToolbar } from "./MoodboardToolbar";
+import { GroupActionBar } from "./GroupActionBar";
 
 /** 付箋メモのカラーパレット定義 */
 const NOTE_COLORS = [
@@ -97,8 +103,10 @@ const NOTE_COLORS = [
  * 資料参照用ムードボード／キャンバス画面コンポーネント (PureRefライク)
  *
  * 変更理由: イラストやデザインの参考資料として、選択した画像を自由な位置に配置し、
- * 非破壊で拡大・縮小・回転・クリッピング（トリミング）して閲覧できるようにするため。
- * また、画像詳細情報の確認やテキストメモ（付箋）の自由配置・編集機能を提供する。
+ * 非破壊で拡大・縮小・回転・クリッピング（トリミング）・複数選択・グループ化して閲覧できるようにするため。
+ * また、画像詳細情報の確認やテキストメモ（付箋）の自由配置・編集機能、信頼性の高いIPC・ズーム制御を提供する。
+ *
+ * @return ムードボードキャンバス画面要素
  */
 export const MoodboardCanvas: React.FC = () => {
   const { t, locale } = useTranslation();
@@ -133,8 +141,11 @@ export const MoodboardCanvas: React.FC = () => {
   const [headerBoardNameInput, setHeaderBoardNameInput] = useState<string>("");
   const [items, setItems] = useState<BoardItem[]>([]);
   const [notes, setNotes] = useState<BoardNote[]>([]);
-  const [selectedItemId, setSelectedItemId] = useState<number | null>(null);
+  const [groups, setGroups] = useState<BoardGroup[]>([]);
+  const [selectedItemIds, setSelectedItemIds] = useState<number[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [selectedNoteId, setSelectedNoteId] = useState<number | null>(null);
+  const [isMultiSelectMode, setIsMultiSelectMode] = useState<boolean>(false);
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState<string>("");
   const [noteContextMenu, setNoteContextMenu] = useState<{
@@ -152,6 +163,12 @@ export const MoodboardCanvas: React.FC = () => {
   const editingTextRef = useRef<string>("");
   const [isCropping, setIsCropping] = useState<boolean>(false);
 
+  // 単一選択時の導出アイテムID（2枚以上選択時や未選択時は null）
+  const selectedItemId = selectedItemIds.length === 1 ? selectedItemIds[0] : null;
+  const selectedItem =
+    selectedItemId !== null ? items.find((it) => it.id === selectedItemId) ?? null : null;
+  const selectedImageId = selectedItem?.imageId ?? null;
+
   // 詳細情報パネル用ステート
   const [showImageDetail, setShowImageDetail] = useState<boolean>(false);
   const [selectedImageDetail, setSelectedImageDetail] = useState<ImageDetail | null>(null);
@@ -165,6 +182,29 @@ export const MoodboardCanvas: React.FC = () => {
   const zoomRef = useRef(zoom);
   const itemsRef = useRef(items);
   const notesRef = useRef(notes);
+  const groupsRef = useRef(groups);
+  const selectedItemIdsRef = useRef(selectedItemIds);
+  const selectedGroupIdRef = useRef(selectedGroupId);
+  const selectedNoteIdRef = useRef(selectedNoteId);
+  const isBoardLoadedRef = useRef(false);
+  const loadedBoardIdRef = useRef<number | null>(null);
+
+  // ラバーバンド矩形選択用ステートとRef
+  const [marqueeBox, setMarqueeBox] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
+  const isDraggingMarqueeRef = useRef(false);
+  const marqueeStartScreenRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const marqueeBaseSelectionRef = useRef<number[]>([]);
+
+  // グループ枠ドラッグ移動用Ref
+  const isDraggingGroupRef = useRef(false);
+  const draggingGroupIdRef = useRef<number | null>(null);
+  const groupDragStartMembersRef = useRef<BoardItem[]>([]);
+  const groupMoveUpdatesRef = useRef<Array<{ id: number; x: number; y: number }>>([]);
 
   // マウス操作用のRef
   const isDraggingCanvasRef = useRef(false);
@@ -268,45 +308,90 @@ export const MoodboardCanvas: React.FC = () => {
     notesRef.current = notes;
   }, [notes]);
   useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
+  useEffect(() => {
+    selectedItemIdsRef.current = selectedItemIds;
+  }, [selectedItemIds]);
+  useEffect(() => {
+    selectedGroupIdRef.current = selectedGroupId;
+  }, [selectedGroupId]);
+  useEffect(() => {
+    selectedNoteIdRef.current = selectedNoteId;
+  }, [selectedNoteId]);
+  useEffect(() => {
     editingNoteIdRef.current = editingNoteId;
   }, [editingNoteId]);
   useEffect(() => {
     editingTextRef.current = editingText;
   }, [editingText]);
 
-
-  // ボードおよびアイテムデータのロード
-  const loadBoardData = useCallback(async () => {
-    if (!activeBoardId) return;
-    try {
-      const allBoards = await backendApi.getBoards();
-      setBoards(allBoards);
-      const current = allBoards.find((b) => b.id === activeBoardId);
-      if (current) {
-        setBoard(current);
-        setPan({ x: current.panX, y: current.panY });
-        setZoom(current.zoom || 1);
-        panRef.current = { x: current.panX, y: current.panY };
-        zoomRef.current = current.zoom || 1;
-      }
-      const [boardItems, boardNotes] = await Promise.all([
-        backendApi.getBoardItems(activeBoardId),
-        backendApi.getBoardNotes(activeBoardId),
-      ]);
-      setItems(boardItems);
-      itemsRef.current = boardItems;
-      setNotes(boardNotes);
-      notesRef.current = boardNotes;
-    } catch (err) {
-      console.error("ボードデータの取得に失敗しました:", err);
-    }
-  }, [activeBoardId, setBoards]);
-
+  // ボード・アイテム・メモ・グループデータのロード（キャンセル制御・カメラ上書き防止付き）
   useEffect(() => {
-    loadBoardData();
+    if (!activeBoardId) {
+      isBoardLoadedRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    const isBoardChanged = loadedBoardIdRef.current !== activeBoardId;
+    if (isBoardChanged) {
+      isBoardLoadedRef.current = false;
+      setSelectedItemIds([]);
+      setSelectedGroupId(null);
+      setSelectedNoteId(null);
+      setIsCropping(false);
+      setShowImageDetail(false);
+      setIsMultiSelectMode(false);
+    }
+
     setIsRenamingHeaderBoard(false);
     setNoteContextMenu(null);
-  }, [loadBoardData, timelineRefreshTick]);
+
+    const runLoad = async () => {
+      try {
+        const [allBoards, boardItems, boardNotes, boardGroups] = await Promise.all([
+          backendApi.getBoards(),
+          backendApi.getBoardItems(activeBoardId),
+          backendApi.getBoardNotes(activeBoardId),
+          backendApi.getBoardGroups(activeBoardId),
+        ]);
+        if (cancelled) return;
+
+        setBoards(allBoards);
+        const current = allBoards.find((b) => b.id === activeBoardId);
+        if (current) {
+          setBoard(current);
+          if (isBoardChanged || !isBoardLoadedRef.current) {
+            const nextPan = { x: current.panX, y: current.panY };
+            const nextZoom = current.zoom || 1;
+            setPan(nextPan);
+            setZoom(nextZoom);
+            panRef.current = nextPan;
+            zoomRef.current = nextZoom;
+          }
+        }
+        itemsRef.current = boardItems;
+        setItems(boardItems);
+        notesRef.current = boardNotes;
+        setNotes(boardNotes);
+        groupsRef.current = boardGroups;
+        setGroups(boardGroups);
+        loadedBoardIdRef.current = activeBoardId;
+        isBoardLoadedRef.current = true;
+      } catch (err) {
+        if (!cancelled) {
+          console.error("ボードデータの取得に失敗しました:", err);
+        }
+      }
+    };
+
+    runLoad();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBoardId, timelineRefreshTick, setBoards]);
 
   // サイドバー等でのボード名変更を現在表示中のヘッダーにも即時反映する
   useEffect(() => {
@@ -347,7 +432,7 @@ export const MoodboardCanvas: React.FC = () => {
     );
   }, [noteContextMenu, isCompact, locale]);
 
-  // アンマウント時に長押し検知タイマーを確実に解放
+  // アンマウント時に長押し検知・右ドラッグ抑止タイマーを確実に解放
   useEffect(() => {
     return () => {
       if (itemLongPressTimerRef.current !== null) {
@@ -357,6 +442,10 @@ export const MoodboardCanvas: React.FC = () => {
       if (noteLongPressTimerRef.current !== null) {
         window.clearTimeout(noteLongPressTimerRef.current);
         noteLongPressTimerRef.current = null;
+      }
+      if (suppressContextMenuTimerRef.current !== null) {
+        window.clearTimeout(suppressContextMenuTimerRef.current);
+        suppressContextMenuTimerRef.current = null;
       }
     };
   }, []);
@@ -407,33 +496,43 @@ export const MoodboardCanvas: React.FC = () => {
     return () => window.removeEventListener("pointerdown", handlePointerDownOutside);
   }, [isExportMenuOpen]);
 
-  // 選択画像アイテムの詳細情報を自動取得
+  // 選択画像アイテムの詳細情報を自動取得（ドラッグ中60fps連打を防ぐため imageId のみに依存）
   useEffect(() => {
-    if (selectedItemId !== null) {
-      const item = items.find((it) => it.id === selectedItemId);
-      if (item) {
-        backendApi
-          .getImageDetail(item.imageId)
-          .then((d) => setSelectedImageDetail(d))
-          .catch((err) => console.error("画像詳細取得失敗:", err));
-      } else {
-        setSelectedImageDetail(null);
-      }
-    } else {
+    if (selectedImageId === null) {
       setSelectedImageDetail(null);
       setShowImageDetail(false);
+      return;
     }
-  }, [selectedItemId, items]);
+
+    let cancelled = false;
+    backendApi
+      .getImageDetail(selectedImageId)
+      .then((d) => {
+        if (!cancelled) {
+          setSelectedImageDetail(d);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error("画像詳細取得失敗:", err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedImageId]);
 
   // カメラ状態の自動保存（デバウンス500msおよびアンマウント時即時フラッシュ）
   const saveCameraTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleSaveCamera = useCallback(
     (newPan: { x: number; y: number }, newZoom: number) => {
-      if (!activeBoardId) return;
+      if (!activeBoardId || !isBoardLoadedRef.current) return;
       panRef.current = newPan;
       zoomRef.current = newZoom;
       if (saveCameraTimerRef.current) clearTimeout(saveCameraTimerRef.current);
       saveCameraTimerRef.current = setTimeout(() => {
+        if (!isBoardLoadedRef.current) return;
         backendApi.updateBoard(activeBoardId, {
           panX: newPan.x,
           panY: newPan.y,
@@ -444,13 +543,14 @@ export const MoodboardCanvas: React.FC = () => {
     [activeBoardId]
   );
 
-  // アンマウント時に未保存のカメラ位置を即時フラッシュ保存
+  // アンマウント時に未保存のカメラ位置を即時フラッシュ保存（ロード完了前の {0,0,1} 上書きを抑止）
   useEffect(() => {
     return () => {
       if (saveCameraTimerRef.current) {
         clearTimeout(saveCameraTimerRef.current);
+        saveCameraTimerRef.current = null;
       }
-      if (activeBoardId) {
+      if (activeBoardId && isBoardLoadedRef.current && loadedBoardIdRef.current === activeBoardId) {
         backendApi.updateBoard(activeBoardId, {
           panX: panRef.current.x,
           panY: panRef.current.y,
@@ -498,30 +598,46 @@ export const MoodboardCanvas: React.FC = () => {
     }
   }, [handleSaveNoteText]);
 
-  // マウスホイールによるズーム（カーソル中心）
-  const handleWheel = useCallback(
-    (e: React.WheelEvent) => {
+  // マウスホイールによるズーム（カーソル中心・passive:false＋Ref直接参照で高頻度入力を滑らかに追従）
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const handleNativeWheel = (e: WheelEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest("[data-allow-scroll='true']")) {
+        return;
+      }
+
       e.preventDefault();
       e.stopPropagation();
 
+      const curZoom = zoomRef.current || 1;
+      const curPan = panRef.current;
       const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
-      const newZoom = Math.max(0.08, Math.min(6.0, zoom * zoomFactor));
+      const newZoom = Math.max(0.08, Math.min(6.0, curZoom * zoomFactor));
 
-      if (!containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
 
       // マウス位置を中心に拡縮するパン調整
-      const newPanX = mouseX - (mouseX - pan.x) * (newZoom / zoom);
-      const newPanY = mouseY - (mouseY - pan.y) * (newZoom / zoom);
+      const newPanX = mouseX - (mouseX - curPan.x) * (newZoom / curZoom);
+      const newPanY = mouseY - (mouseY - curPan.y) * (newZoom / curZoom);
+      const nextPan = { x: newPanX, y: newPanY };
 
+      zoomRef.current = newZoom;
+      panRef.current = nextPan;
       setZoom(newZoom);
-      setPan({ x: newPanX, y: newPanY });
-      scheduleSaveCamera({ x: newPanX, y: newPanY }, newZoom);
-    },
-    [pan, zoom, scheduleSaveCamera]
-  );
+      setPan(nextPan);
+      scheduleSaveCamera(nextPan, newZoom);
+    };
+
+    el.addEventListener("wheel", handleNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", handleNativeWheel);
+    };
+  }, [scheduleSaveCamera]);
 
   /**
    * キャンバス視点移動（パン）を開始する共通ヘルパー
@@ -563,9 +679,9 @@ export const MoodboardCanvas: React.FC = () => {
   }, []);
 
   /**
-   * 全アイテムとメモが画面内に収まるようにズーム・パンを自動調整する（Fit All）
+   * 全アイテムとメモ・グループ枠が画面内に収まるようにズーム・パンを自動調整する（Fit All）
    *
-   * 変更理由: クリッピングおよび回転適用後の実効バウンディングボックスを基準にフィットさせるため。
+   * 変更理由: クリッピング・回転適用後の実効バウンディングボックスおよびグループ枠を基準にフィットさせるため。
    */
   const handleFitAll = useCallback(() => {
     const boxes: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [
@@ -577,6 +693,13 @@ export const MoodboardCanvas: React.FC = () => {
         maxY: n.y + n.height * n.scale,
       })),
     ];
+    for (const g of groupsRef.current) {
+      const members = itemsRef.current.filter((it) => it.groupId === g.id);
+      const gb = computeGroupBounds(g, members);
+      if (gb) {
+        boxes.push({ minX: gb.minX, minY: gb.minY, maxX: gb.maxX, maxY: gb.maxY });
+      }
+    }
     if (boxes.length === 0) {
       setZoom(1);
       setPan({ x: 0, y: 0 });
@@ -608,7 +731,7 @@ export const MoodboardCanvas: React.FC = () => {
     scheduleSaveCamera(nextPan, fitZoom);
   }, [isCompact, scheduleSaveCamera]);
 
-  // キャンバス全体のドラッグ（パン）開始
+  // キャンバス全体のドラッグ（パン）またはラバーバンド矩形選択開始
   const handleCanvasPointerDown = useCallback(
     (e: React.PointerEvent) => {
       // 2本指ピンチ中は単一ポインターのキャンバスパンをスキップ
@@ -628,20 +751,254 @@ export const MoodboardCanvas: React.FC = () => {
         return;
       }
 
-      // 余白の左クリックドラッグでパン開始（選択解除＋メモ編集確定）
+      // 余白の左クリックドラッグ：Shift押下または複数選択モード時はラバーバンド選択、通常時はパン開始
       if (e.button === 0) {
         if (e.target === containerRef.current || (e.target as HTMLElement).dataset.canvasBg) {
-          startCanvasPan(e.clientX, e.clientY, e.pointerId);
-          setSelectedItemId(null);
-          setSelectedNoteId(null);
           flushSaveEditingNote();
           setIsCropping(false);
           setShowImageDetail(false);
+          setSelectedGroupId(null);
+          setSelectedNoteId(null);
+
+          if (e.shiftKey || isMultiSelectMode) {
+            const rect = containerRef.current?.getBoundingClientRect();
+            const sx = e.clientX - (rect?.left ?? 0);
+            const sy = e.clientY - (rect?.top ?? 0);
+            try {
+              containerRef.current?.setPointerCapture(e.pointerId);
+            } catch {
+              // フォールバック
+            }
+            isDraggingMarqueeRef.current = true;
+            marqueeStartScreenRef.current = { x: sx, y: sy };
+            marqueeBaseSelectionRef.current = e.shiftKey ? [...selectedItemIdsRef.current] : [];
+            if (!e.shiftKey) {
+              setSelectedItemIds([]);
+            }
+            setMarqueeBox({ startX: sx, startY: sy, currentX: sx, currentY: sy });
+          } else {
+            startCanvasPan(e.clientX, e.clientY, e.pointerId);
+            setSelectedItemIds([]);
+          }
         }
       }
     },
-    [beginRightPanCandidate, startCanvasPan, flushSaveEditingNote]
+    [beginRightPanCandidate, startCanvasPan, flushSaveEditingNote, isMultiSelectMode]
   );
+
+  /**
+   * ボードのアイテム・グループ一覧をバックエンドと同期する内部ヘルパー
+   *
+   * 変更理由: グループ移動・削除・メンバー追加時に空になったグループの自動削除結果を
+   * フロントエンド状態へ即座に反映させるため。
+   *
+   * @param boardId 対象ボードID
+   */
+  const syncBoardItemsAndGroups = useCallback(async (boardId: number) => {
+    const [freshItems, freshGroups] = await Promise.all([
+      backendApi.getBoardItems(boardId),
+      backendApi.getBoardGroups(boardId),
+    ]);
+    itemsRef.current = freshItems;
+    setItems(freshItems);
+    groupsRef.current = freshGroups;
+    setGroups(freshGroups);
+    return { freshItems, freshGroups };
+  }, []);
+
+  /**
+   * 指定されたアイテムID群から新規グループを作成する
+   *
+   * @param explicitItemIds 明示指定するアイテムID配列（省略時は現在複数選択中のアイテムID群）
+   */
+  const handleCreateGroup = useCallback(
+    async (explicitItemIds?: number[]) => {
+      if (!activeBoardId) return;
+      const targetIds = Array.from(
+        new Set(explicitItemIds ?? selectedItemIdsRef.current)
+      ).filter((id) => itemsRef.current.some((it) => it.id === id));
+      if (targetIds.length === 0) return;
+
+      const defaultName = t("moodboard.defaultGroupName");
+      const groupName = `${defaultName} ${groupsRef.current.length + 1}`;
+      const colorKey =
+        GROUP_COLOR_LIST[groupsRef.current.length % GROUP_COLOR_LIST.length].key;
+
+      try {
+        const created = await backendApi.createBoardGroup(activeBoardId, {
+          boardId: activeBoardId,
+          name: groupName,
+          color: colorKey,
+          itemIds: targetIds,
+        });
+        await syncBoardItemsAndGroups(activeBoardId);
+        setSelectedItemIds([]);
+        setSelectedNoteId(null);
+        setSelectedGroupId(created.id);
+        setIsMultiSelectMode(false);
+        setIsCropping(false);
+        setShowImageDetail(false);
+      } catch (err) {
+        console.error("グループ作成に失敗しました:", err);
+      }
+    },
+    [activeBoardId, syncBoardItemsAndGroups, t]
+  );
+
+  /**
+   * 指定グループを解除し、所属していたアイテムを単独アイテムへ戻す
+   *
+   * @param groupId 解除対象のグループID
+   */
+  const handleUngroup = useCallback(async (groupId: number) => {
+    const targetGroup = groupsRef.current.find((g) => g.id === groupId);
+    if (!targetGroup || targetGroup.isLocked) return;
+
+    try {
+      await backendApi.deleteBoardGroup(groupId);
+      const nextGroups = groupsRef.current.filter((g) => g.id !== groupId);
+      const nextItems = itemsRef.current.map((it) =>
+        it.groupId === groupId ? { ...it, groupId: null } : it
+      );
+      groupsRef.current = nextGroups;
+      setGroups(nextGroups);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
+      setSelectedGroupId((curr) => (curr === groupId ? null : curr));
+    } catch (err) {
+      console.error("グループ解除に失敗しました:", err);
+    }
+  }, []);
+
+  /**
+   * グループ名を変更する
+   *
+   * @param groupId 対象グループID
+   * @param name 新しいグループ名
+   */
+  const handleRenameGroup = useCallback((groupId: number, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setGroups((prev) => {
+      const next = prev.map((g) => (g.id === groupId ? { ...g, name: trimmed } : g));
+      groupsRef.current = next;
+      return next;
+    });
+    backendApi.updateBoardGroup(groupId, { name: trimmed }).catch((err) =>
+      console.error("グループ名の保存に失敗しました:", err)
+    );
+  }, []);
+
+  /**
+   * グループの枠カラーを変更する
+   *
+   * @param groupId 対象グループID
+   * @param color 低彩度カラーパレット識別キー
+   */
+  const handleChangeGroupColor = useCallback((groupId: number, color: GroupColorKey) => {
+    setGroups((prev) => {
+      const next = prev.map((g) => (g.id === groupId ? { ...g, color } : g));
+      groupsRef.current = next;
+      return next;
+    });
+    backendApi.updateBoardGroup(groupId, { color }).catch((err) =>
+      console.error("グループカラーの保存に失敗しました:", err)
+    );
+  }, []);
+
+  /**
+   * グループのロック状態を切り替える
+   *
+   * @param groupId 対象グループID
+   */
+  const handleToggleGroupLock = useCallback((groupId: number) => {
+    const target = groupsRef.current.find((g) => g.id === groupId);
+    if (!target) return;
+    const nextLocked = !target.isLocked;
+    setGroups((prev) => {
+      const next = prev.map((g) => (g.id === groupId ? { ...g, isLocked: nextLocked } : g));
+      groupsRef.current = next;
+      return next;
+    });
+    backendApi.updateBoardGroup(groupId, { isLocked: nextLocked }).catch((err) =>
+      console.error("グループロックの保存に失敗しました:", err)
+    );
+  }, []);
+
+  /**
+   * グループ全体（枠＋所属メンバー）を最前面または最背面へ移動する
+   *
+   * @param groupId 対象グループID
+   * @param direction 移動方向 (`"front"` | `"back"`)
+   */
+  const handleShiftGroupZ = useCallback(
+    (groupId: number, direction: "front" | "back") => {
+      const group = groupsRef.current.find((g) => g.id === groupId);
+      if (!group) return;
+      const members = itemsRef.current.filter((it) => it.groupId === groupId);
+      const { groupUpdate, itemUpdates } = computeGroupZShiftUpdates(
+        group,
+        members,
+        itemsRef.current,
+        notesRef.current,
+        groupsRef.current,
+        direction
+      );
+
+      const itemZMap = new Map(itemUpdates.map((u) => [u.id, u.zIndex]));
+      const nextGroups = groupsRef.current.map((g) =>
+        g.id === groupUpdate.id ? { ...g, zIndex: groupUpdate.zIndex } : g
+      );
+      const nextItems = itemsRef.current.map((it) => {
+        const z = itemZMap.get(it.id);
+        return z !== undefined ? { ...it, zIndex: z } : it;
+      });
+      groupsRef.current = nextGroups;
+      setGroups(nextGroups);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
+
+      backendApi
+        .batchUpdateBoardLayout({
+          items: itemUpdates,
+          notes: [],
+          groups: [groupUpdate],
+        })
+        .catch((err) => console.error("グループ重なり順の保存に失敗しました:", err));
+    },
+    []
+  );
+
+  /**
+   * 選択中アイテム（単一または複数、ロック済み除く）をボードから一括削除する
+   */
+  const handleDeleteSelectedItems = useCallback(async () => {
+    const deletableIds = selectedItemIdsRef.current.filter((id) => {
+      const target = itemsRef.current.find((it) => it.id === id);
+      return target && !target.isLocked;
+    });
+    if (deletableIds.length === 0) return;
+
+    try {
+      await Promise.all(deletableIds.map((id) => backendApi.deleteBoardItem(id)));
+      setSelectedItemIds((curr) => curr.filter((id) => !deletableIds.includes(id)));
+      setIsCropping(false);
+      setShowImageDetail(false);
+      if (activeBoardId) {
+        await syncBoardItemsAndGroups(activeBoardId);
+      } else {
+        const deletedSet = new Set(deletableIds);
+        setItems((prev) => {
+          const next = prev.filter((it) => !deletedSet.has(it.id));
+          itemsRef.current = next;
+          return next;
+        });
+      }
+      backendApi.getBoards().then(setBoards).catch(() => {});
+    } catch (err) {
+      console.error("アイテム削除に失敗しました:", err);
+    }
+  }, [activeBoardId, syncBoardItemsAndGroups, setBoards]);
 
   /**
    * 指定アイテムのクリッピングを位置補正付きでリセットする内部共通ヘルパー
@@ -653,7 +1010,7 @@ export const MoodboardCanvas: React.FC = () => {
    */
   const resetCropForItem = useCallback((targetItemId: number) => {
     const target = itemsRef.current.find((it) => it.id === targetItemId);
-    if (!target) return;
+    if (!target || target.isLocked) return;
 
     const updated = computeCropUpdateWithPositionCompensation(target, {
       x: 0,
@@ -677,7 +1034,7 @@ export const MoodboardCanvas: React.FC = () => {
    *
    * 変更理由: タイムラインやビューアと同様に、ムードボード上の画像に対しても
    * 外部連携（CLIP STUDIO PAINT等）・フォルダ表示・パスコピー・別ボードへの追加・ゴミ箱移動、
-   * およびムードボード固有の配置操作・クロップ／反転情報を連携するため。
+   * およびムードボード固有の配置操作・グループ操作・クロップ／反転情報を連携するため。
    *
    * @param e マウスイベントまたは座標情報
    * @param item 対象ボードアイテム
@@ -688,7 +1045,8 @@ export const MoodboardCanvas: React.FC = () => {
       e.stopPropagation?.();
 
       flushSaveEditingNote();
-      setSelectedItemId(item.id);
+      setSelectedItemIds([item.id]);
+      setSelectedGroupId(null);
       setSelectedNoteId(null);
 
       const eff = getEffectiveItemRect(item);
@@ -709,8 +1067,33 @@ export const MoodboardCanvas: React.FC = () => {
           crop: isCropActive(eff.crop) ? eff.crop : null,
           flipH: item.flipH,
           flipV: item.flipV,
+          groupId: item.groupId ?? null,
+          availableGroups: groupsRef.current.map((g) => ({
+            id: g.id,
+            name: g.name,
+            color: g.color,
+          })),
+          onAddToGroup: (targetGroupId: number) => {
+            if (!activeBoardId) return;
+            backendApi
+              .setBoardItemsGroup([item.id], targetGroupId)
+              .then(() => syncBoardItemsAndGroups(activeBoardId))
+              .catch(console.error);
+          },
+          onCreateGroupFromItem: () => {
+            handleCreateGroup([item.id]);
+          },
+          onRemoveFromGroup: () => {
+            if (!activeBoardId) return;
+            backendApi
+              .setBoardItemsGroup([item.id], null)
+              .then(() => syncBoardItemsAndGroups(activeBoardId))
+              .catch(console.error);
+          },
           onStartCrop: () => {
-            setSelectedItemId(item.id);
+            if (item.isLocked) return;
+            setSelectedItemIds([item.id]);
+            setSelectedGroupId(null);
             setSelectedNoteId(null);
             setIsCropping(true);
           },
@@ -721,57 +1104,81 @@ export const MoodboardCanvas: React.FC = () => {
             openViewer(item.imageId, null);
           },
           onBringToFront: () => {
-            const currentItems = itemsRef.current;
-            const maxZ = currentItems.reduce((max, it) => Math.max(max, it.zIndex), 0);
+            const allZ = [
+              ...itemsRef.current.map((it) => it.zIndex),
+              ...notesRef.current.map((n) => n.zIndex),
+              ...groupsRef.current.map((g) => g.zIndex),
+            ];
+            const maxZ = allZ.length > 0 ? Math.max(0, ...allZ) : 0;
             const nextZ = maxZ + 1;
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, zIndex: nextZ } : it))
-            );
+            setItems((prev) => {
+              const next = prev.map((it) => (it.id === item.id ? { ...it, zIndex: nextZ } : it));
+              itemsRef.current = next;
+              return next;
+            });
             backendApi.updateBoardItem(item.id, { zIndex: nextZ }).catch(console.error);
           },
           onSendToBack: () => {
-            const currentItems = itemsRef.current;
-            const minZ = currentItems.reduce((min, it) => Math.min(min, it.zIndex), 0);
-            const nextZ = Math.min(0, minZ - 1);
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, zIndex: nextZ } : it))
-            );
+            const allZ = [
+              ...itemsRef.current.map((it) => it.zIndex),
+              ...notesRef.current.map((n) => n.zIndex),
+              ...groupsRef.current.map((g) => g.zIndex),
+            ];
+            const minZ = allZ.length > 0 ? Math.min(0, ...allZ) : 0;
+            const nextZ = minZ - 1;
+            setItems((prev) => {
+              const next = prev.map((it) => (it.id === item.id ? { ...it, zIndex: nextZ } : it));
+              itemsRef.current = next;
+              return next;
+            });
             backendApi.updateBoardItem(item.id, { zIndex: nextZ }).catch(console.error);
           },
           onToggleFlipH: () => {
             const current = itemsRef.current.find((it) => it.id === item.id);
-            if (!current) return;
+            if (!current || current.isLocked) return;
             const nextFlipH = !current.flipH;
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, flipH: nextFlipH } : it))
-            );
+            setItems((prev) => {
+              const next = prev.map((it) => (it.id === item.id ? { ...it, flipH: nextFlipH } : it));
+              itemsRef.current = next;
+              return next;
+            });
             backendApi.updateBoardItem(item.id, { flipH: nextFlipH }).catch(console.error);
           },
           onToggleFlipV: () => {
             const current = itemsRef.current.find((it) => it.id === item.id);
-            if (!current) return;
+            if (!current || current.isLocked) return;
             const nextFlipV = !current.flipV;
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, flipV: nextFlipV } : it))
-            );
+            setItems((prev) => {
+              const next = prev.map((it) => (it.id === item.id ? { ...it, flipV: nextFlipV } : it));
+              itemsRef.current = next;
+              return next;
+            });
             backendApi.updateBoardItem(item.id, { flipV: nextFlipV }).catch(console.error);
           },
           onToggleLock: () => {
             const current = itemsRef.current.find((it) => it.id === item.id);
             if (!current) return;
             const nextLocked = !current.isLocked;
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, isLocked: nextLocked } : it))
-            );
+            setItems((prev) => {
+              const next = prev.map((it) => (it.id === item.id ? { ...it, isLocked: nextLocked } : it));
+              itemsRef.current = next;
+              return next;
+            });
             backendApi.updateBoardItem(item.id, { isLocked: nextLocked }).catch(console.error);
           },
           onRemoveFromBoard: () => {
+            const current = itemsRef.current.find((it) => it.id === item.id);
+            if (!current || current.isLocked) return;
             backendApi
               .deleteBoardItem(item.id)
-              .then(() => {
-                setItems((prev) => prev.filter((it) => it.id !== item.id));
-                setSelectedItemId((curr) => (curr === item.id ? null : curr));
+              .then(async () => {
+                setSelectedItemIds((curr) => curr.filter((id) => id !== item.id));
                 setIsCropping(false);
+                if (activeBoardId) {
+                  await syncBoardItemsAndGroups(activeBoardId);
+                } else {
+                  setItems((prev) => prev.filter((it) => it.id !== item.id));
+                }
                 backendApi.getBoards().then(setBoards).catch(() => {});
               })
               .catch(console.error);
@@ -780,10 +1187,68 @@ export const MoodboardCanvas: React.FC = () => {
         },
       });
     },
-    [flushSaveEditingNote, openContextMenu, openViewer, resetCropForItem, setBoards]
+    [
+      activeBoardId,
+      flushSaveEditingNote,
+      handleCreateGroup,
+      openContextMenu,
+      openViewer,
+      resetCropForItem,
+      setBoards,
+      syncBoardItemsAndGroups,
+    ]
   );
 
-  // アイテムのドラッグ移動開始
+  // グループ枠の選択・ドラッグ移動開始
+  const handleGroupPointerDown = useCallback(
+    (e: React.PointerEvent, group: BoardGroup) => {
+      if (isCanvasPinchingRef.current) return;
+
+      if (e.button === 1 || (e.button === 0 && isSpacePressedRef.current)) {
+        e.preventDefault();
+        e.stopPropagation();
+        startCanvasPan(e.clientX, e.clientY, e.pointerId);
+        return;
+      }
+
+      if (e.button === 2) {
+        e.stopPropagation();
+        beginRightPanCandidate(e);
+        return;
+      }
+
+      if (e.button !== 0 || isCropping) return;
+      e.stopPropagation();
+
+      setNoteContextMenu(null);
+      flushSaveEditingNote();
+      setShowImageDetail(false);
+      setSelectedGroupId(group.id);
+      setSelectedItemIds([]);
+      setSelectedNoteId(null);
+
+      const members = itemsRef.current.filter((it) => it.groupId === group.id);
+      if (group.isLocked || members.some((m) => m.isLocked) || members.length === 0) {
+        return;
+      }
+
+      e.preventDefault();
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {
+        // フォールバック
+      }
+
+      isDraggingGroupRef.current = true;
+      draggingGroupIdRef.current = group.id;
+      dragStartRef.current = { x: e.clientX, y: e.clientY };
+      groupDragStartMembersRef.current = members.map((m) => ({ ...m }));
+      groupMoveUpdatesRef.current = [];
+    },
+    [isCropping, flushSaveEditingNote, startCanvasPan, beginRightPanCandidate]
+  );
+
+  // アイテムの選択・ドラッグ移動開始
   const handleItemPointerDown = useCallback(
     (e: React.PointerEvent, item: BoardItem) => {
       if (isCanvasPinchingRef.current) return;
@@ -808,7 +1273,20 @@ export const MoodboardCanvas: React.FC = () => {
 
       setNoteContextMenu(null);
       flushSaveEditingNote();
-      setSelectedItemId(item.id);
+
+      // Shift+クリック / Ctrl(Cmd)+クリック / 複数選択モード時はトグル選択
+      if (e.shiftKey || e.ctrlKey || e.metaKey || isMultiSelectMode) {
+        setSelectedGroupId(null);
+        setSelectedNoteId(null);
+        setShowImageDetail(false);
+        setSelectedItemIds((prev) =>
+          prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id]
+        );
+        return;
+      }
+
+      setSelectedItemIds([item.id]);
+      setSelectedGroupId(null);
       setSelectedNoteId(null);
       if (item.isLocked) return;
 
@@ -931,7 +1409,8 @@ export const MoodboardCanvas: React.FC = () => {
       }
 
       setSelectedNoteId(note.id);
-      setSelectedItemId(null);
+      setSelectedItemIds([]);
+      setSelectedGroupId(null);
       setShowImageDetail(false);
 
       // 編集中の場合はテキストエリアの入力・OS標準長押しメニューを優先し、ドラッグやメニューを開始しない
@@ -958,7 +1437,8 @@ export const MoodboardCanvas: React.FC = () => {
             flushSaveEditingNote();
           }
           setSelectedNoteId(note.id);
-          setSelectedItemId(null);
+          setSelectedItemIds([]);
+          setSelectedGroupId(null);
           setShowImageDetail(false);
           setNoteContextMenu({
             x: clientX,
@@ -1054,7 +1534,8 @@ export const MoodboardCanvas: React.FC = () => {
         notesRef.current = next;
         return next;
       });
-      setSelectedItemId(null);
+      setSelectedItemIds([]);
+      setSelectedGroupId(null);
       setSelectedNoteId(newNote.id);
       setEditingNoteId(newNote.id);
       setEditingText(initialText);
@@ -1089,7 +1570,8 @@ export const MoodboardCanvas: React.FC = () => {
 
       isRotatingItemRef.current = true;
       rotatingItemIdRef.current = item.id;
-      setSelectedItemId(item.id);
+      setSelectedItemIds([item.id]);
+      setSelectedGroupId(null);
 
       // クロップ後の実効中心座標（ワールド座標）を回転軸として使用
       const eff = getEffectiveItemRect(item);
@@ -1236,6 +1718,40 @@ export const MoodboardCanvas: React.FC = () => {
         }
       }
 
+      // 0-C. ラバーバンド複数選択ドラッグ中
+      if (isDraggingMarqueeRef.current) {
+        const rect = containerRef.current?.getBoundingClientRect();
+        const sx = e.clientX - (rect?.left ?? 0);
+        const sy = e.clientY - (rect?.top ?? 0);
+        const nextBox = {
+          startX: marqueeStartScreenRef.current.x,
+          startY: marqueeStartScreenRef.current.y,
+          currentX: sx,
+          currentY: sy,
+        };
+        setMarqueeBox(nextBox);
+
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current || 1;
+        const wMinX = (Math.min(nextBox.startX, nextBox.currentX) - curPan.x) / curZoom;
+        const wMaxX = (Math.max(nextBox.startX, nextBox.currentX) - curPan.x) / curZoom;
+        const wMinY = (Math.min(nextBox.startY, nextBox.currentY) - curPan.y) / curZoom;
+        const wMaxY = (Math.max(nextBox.startY, nextBox.currentY) - curPan.y) / curZoom;
+
+        const hitIds = itemsRef.current
+          .filter((it) => {
+            const b = getRotatedEffectiveBounds(it);
+            return !(b.maxX < wMinX || b.minX > wMaxX || b.maxY < wMinY || b.minY > wMaxY);
+          })
+          .map((it) => it.id);
+
+        const mergedIds = Array.from(
+          new Set([...marqueeBaseSelectionRef.current, ...hitIds])
+        );
+        setSelectedItemIds(mergedIds);
+        return;
+      }
+
       // 1. キャンバスのパン
       if (isDraggingCanvasRef.current) {
         const nextPan = {
@@ -1244,6 +1760,24 @@ export const MoodboardCanvas: React.FC = () => {
         };
         setPan(nextPan);
         scheduleSaveCamera(nextPan, zoomRef.current);
+        return;
+      }
+
+      const curZoom = zoomRef.current || 1;
+
+      // 1-B. グループ枠ドラッグ移動（全所属メンバーを均一平行移動）
+      if (isDraggingGroupRef.current && draggingGroupIdRef.current !== null) {
+        const dx = Math.round((e.clientX - dragStartRef.current.x) / curZoom);
+        const dy = Math.round((e.clientY - dragStartRef.current.y) / curZoom);
+        const updates = computeGroupMoveUpdates(groupDragStartMembersRef.current, dx, dy);
+        groupMoveUpdatesRef.current = updates;
+        const updateMap = new Map(updates.map((u) => [u.id, u]));
+        const nextItems = itemsRef.current.map((it) => {
+          const u = updateMap.get(it.id);
+          return u ? { ...it, x: u.x, y: u.y } : it;
+        });
+        itemsRef.current = nextItems;
+        setItems(nextItems);
         return;
       }
 
@@ -1276,9 +1810,7 @@ export const MoodboardCanvas: React.FC = () => {
         return;
       }
 
-      const curZoom = zoomRef.current || 1;
-
-      // 3. アイテムの移動
+      // 3. アイテムの移動（通常ドラッグ時は位置 (x, y) のみ更新し暗黙的なグループ編入は行わない）
       if (isDraggingItemRef.current && draggingItemIdRef.current !== null) {
         const itemId = draggingItemIdRef.current;
         const dx = (e.clientX - dragStartRef.current.x) / curZoom;
@@ -1396,6 +1928,24 @@ export const MoodboardCanvas: React.FC = () => {
     if (isDraggingCanvasRef.current) {
       isDraggingCanvasRef.current = false;
       setIsPanning(false);
+    }
+
+    if (isDraggingMarqueeRef.current) {
+      isDraggingMarqueeRef.current = false;
+      setMarqueeBox(null);
+    }
+
+    if (isDraggingGroupRef.current) {
+      isDraggingGroupRef.current = false;
+      draggingGroupIdRef.current = null;
+      const updates = groupMoveUpdatesRef.current;
+      groupMoveUpdatesRef.current = [];
+      groupDragStartMembersRef.current = [];
+      if (updates.length > 0) {
+        backendApi
+          .batchUpdateBoardLayout({ items: updates, notes: [], groups: [] })
+          .catch((err) => console.error("グループ移動の保存に失敗:", err));
+      }
     }
 
     // ドラッグ後にcontextmenuイベントが抑止されなかった場合の安全リセット
@@ -1540,6 +2090,12 @@ export const MoodboardCanvas: React.FC = () => {
         }
         isCanvasPinchingRef.current = true;
         isDraggingCanvasRef.current = false;
+        isDraggingMarqueeRef.current = false;
+        isDraggingGroupRef.current = false;
+        draggingGroupIdRef.current = null;
+        groupDragStartMembersRef.current = [];
+        groupMoveUpdatesRef.current = [];
+        setMarqueeBox(null);
         isDraggingItemRef.current = false;
         isResizingItemRef.current = false;
         isRotatingItemRef.current = false;
@@ -1621,7 +2177,7 @@ export const MoodboardCanvas: React.FC = () => {
   /**
    * 選択アイテムを最前面へ移動
    *
-   * 変更理由: ユーザー要求に基づき、ムードボード上の画像の重なり順（上下関係）を自由に変更可能にするため。
+   * 変更理由: メモやグループ枠も含めたボード全体の最大 Z インデックスより上に配置するため。
    */
   const handleBringToFront = useCallback(() => {
     if (selectedItemId === null) return;
@@ -1629,12 +2185,19 @@ export const MoodboardCanvas: React.FC = () => {
     const target = currentItems.find((it) => it.id === selectedItemId);
     if (!target) return;
 
-    const maxZ = currentItems.reduce((max, it) => Math.max(max, it.zIndex), 0);
+    const allZ = [
+      ...currentItems.map((it) => it.zIndex),
+      ...notesRef.current.map((n) => n.zIndex),
+      ...groupsRef.current.map((g) => g.zIndex),
+    ];
+    const maxZ = allZ.length > 0 ? Math.max(0, ...allZ) : 0;
     const nextZ = maxZ + 1;
 
-    setItems((prev) =>
-      prev.map((it) => (it.id === target.id ? { ...it, zIndex: nextZ } : it))
-    );
+    setItems((prev) => {
+      const next = prev.map((it) => (it.id === target.id ? { ...it, zIndex: nextZ } : it));
+      itemsRef.current = next;
+      return next;
+    });
     backendApi.updateBoardItem(target.id, { zIndex: nextZ }).catch((err) =>
       console.error("最前面移動の保存に失敗:", err)
     );
@@ -1649,112 +2212,193 @@ export const MoodboardCanvas: React.FC = () => {
     const target = currentItems.find((it) => it.id === selectedItemId);
     if (!target) return;
 
-    const minZ = currentItems.reduce((min, it) => Math.min(min, it.zIndex), 0);
-    const nextZ = Math.min(0, minZ - 1);
+    const allZ = [
+      ...currentItems.map((it) => it.zIndex),
+      ...notesRef.current.map((n) => n.zIndex),
+      ...groupsRef.current.map((g) => g.zIndex),
+    ];
+    const minZ = allZ.length > 0 ? Math.min(0, ...allZ) : 0;
+    const nextZ = minZ - 1;
 
-    setItems((prev) =>
-      prev.map((it) => (it.id === target.id ? { ...it, zIndex: nextZ } : it))
-    );
+    setItems((prev) => {
+      const next = prev.map((it) => (it.id === target.id ? { ...it, zIndex: nextZ } : it));
+      itemsRef.current = next;
+      return next;
+    });
     backendApi.updateBoardItem(target.id, { zIndex: nextZ }).catch((err) =>
       console.error("最背面移動の保存に失敗:", err)
     );
   }, [selectedItemId]);
 
   /**
-   * 選択アイテムを前面へ移動（1段階手前へ）
+   * 選択アイテムを前面へ移動（1段階手前へ、メモ・グループを含む重なり順で計算）
    */
   const handleBringForward = useCallback(() => {
     if (selectedItemId === null) return;
-    const currentItems = [...itemsRef.current].sort((a, b) => a.zIndex - b.zIndex);
-    const targetIdx = currentItems.findIndex((it) => it.id === selectedItemId);
+    type LayerRef =
+      | { kind: "item"; id: number; zIndex: number }
+      | { kind: "note"; id: number; zIndex: number };
+
+    const layers: LayerRef[] = [
+      ...itemsRef.current.map((it) => ({ kind: "item" as const, id: it.id, zIndex: it.zIndex })),
+      ...notesRef.current.map((n) => ({ kind: "note" as const, id: n.id, zIndex: n.zIndex })),
+    ].sort((a, b) => (a.zIndex !== b.zIndex ? a.zIndex - b.zIndex : a.id - b.id));
+
+    const targetIdx = layers.findIndex((l) => l.kind === "item" && l.id === selectedItemId);
     if (targetIdx === -1) return;
-    if (targetIdx === currentItems.length - 1) {
+    if (targetIdx === layers.length - 1) {
       handleBringToFront();
       return;
     }
 
-    const target = currentItems[targetIdx];
-    const above = currentItems[targetIdx + 1];
+    const target = layers[targetIdx];
+    const above = layers[targetIdx + 1];
 
     let newTargetZ = above.zIndex;
-    let newAboveZ = target.zIndex;
+    const newAboveZ = target.zIndex;
     if (newTargetZ <= newAboveZ) {
       newTargetZ = newAboveZ + 1;
     }
 
-    setItems((prev) =>
-      prev.map((it) => {
-        if (it.id === target.id) return { ...it, zIndex: newTargetZ };
-        if (it.id === above.id) return { ...it, zIndex: newAboveZ };
-        return it;
-      })
-    );
-    backendApi.updateBoardItem(target.id, { zIndex: newTargetZ }).catch(console.error);
-    backendApi.updateBoardItem(above.id, { zIndex: newAboveZ }).catch(console.error);
+    const itemUpdates: Array<{ id: number; zIndex: number }> = [
+      { id: target.id, zIndex: newTargetZ },
+    ];
+    const noteUpdates: Array<{ id: number; zIndex: number }> = [];
+
+    if (above.kind === "item") {
+      itemUpdates.push({ id: above.id, zIndex: newAboveZ });
+    } else {
+      noteUpdates.push({ id: above.id, zIndex: newAboveZ });
+    }
+
+    const itemZMap = new Map(itemUpdates.map((u) => [u.id, u.zIndex]));
+    const noteZMap = new Map(noteUpdates.map((u) => [u.id, u.zIndex]));
+
+    setItems((prev) => {
+      const next = prev.map((it) => {
+        const z = itemZMap.get(it.id);
+        return z !== undefined ? { ...it, zIndex: z } : it;
+      });
+      itemsRef.current = next;
+      return next;
+    });
+    if (noteUpdates.length > 0) {
+      setNotes((prev) => {
+        const next = prev.map((n) => {
+          const z = noteZMap.get(n.id);
+          return z !== undefined ? { ...n, zIndex: z } : n;
+        });
+        notesRef.current = next;
+        return next;
+      });
+    }
+
+    backendApi
+      .batchUpdateBoardLayout({ items: itemUpdates, notes: noteUpdates, groups: [] })
+      .catch(console.error);
   }, [selectedItemId, handleBringToFront]);
 
   /**
-   * 選択アイテムを背面へ移動（1段階奥へ）
+   * 選択アイテムを背面へ移動（1段階奥へ、負の zIndex も許容）
    */
   const handleSendBackward = useCallback(() => {
     if (selectedItemId === null) return;
-    const currentItems = [...itemsRef.current].sort((a, b) => a.zIndex - b.zIndex);
-    const targetIdx = currentItems.findIndex((it) => it.id === selectedItemId);
+    type LayerRef =
+      | { kind: "item"; id: number; zIndex: number }
+      | { kind: "note"; id: number; zIndex: number };
+
+    const layers: LayerRef[] = [
+      ...itemsRef.current.map((it) => ({ kind: "item" as const, id: it.id, zIndex: it.zIndex })),
+      ...notesRef.current.map((n) => ({ kind: "note" as const, id: n.id, zIndex: n.zIndex })),
+    ].sort((a, b) => (a.zIndex !== b.zIndex ? a.zIndex - b.zIndex : a.id - b.id));
+
+    const targetIdx = layers.findIndex((l) => l.kind === "item" && l.id === selectedItemId);
     if (targetIdx === -1) return;
     if (targetIdx === 0) {
       handleSendToBack();
       return;
     }
 
-    const target = currentItems[targetIdx];
-    const below = currentItems[targetIdx - 1];
+    const target = layers[targetIdx];
+    const below = layers[targetIdx - 1];
 
     let newTargetZ = below.zIndex;
-    let newBelowZ = target.zIndex;
+    const newBelowZ = target.zIndex;
     if (newTargetZ >= newBelowZ) {
-      newTargetZ = Math.max(0, newBelowZ - 1);
+      newTargetZ = newBelowZ - 1;
     }
 
-    setItems((prev) =>
-      prev.map((it) => {
-        if (it.id === target.id) return { ...it, zIndex: newTargetZ };
-        if (it.id === below.id) return { ...it, zIndex: newBelowZ };
-        return it;
-      })
-    );
-    backendApi.updateBoardItem(target.id, { zIndex: newTargetZ }).catch(console.error);
-    backendApi.updateBoardItem(below.id, { zIndex: newBelowZ }).catch(console.error);
+    const itemUpdates: Array<{ id: number; zIndex: number }> = [
+      { id: target.id, zIndex: newTargetZ },
+    ];
+    const noteUpdates: Array<{ id: number; zIndex: number }> = [];
+
+    if (below.kind === "item") {
+      itemUpdates.push({ id: below.id, zIndex: newBelowZ });
+    } else {
+      noteUpdates.push({ id: below.id, zIndex: newBelowZ });
+    }
+
+    const itemZMap = new Map(itemUpdates.map((u) => [u.id, u.zIndex]));
+    const noteZMap = new Map(noteUpdates.map((u) => [u.id, u.zIndex]));
+
+    setItems((prev) => {
+      const next = prev.map((it) => {
+        const z = itemZMap.get(it.id);
+        return z !== undefined ? { ...it, zIndex: z } : it;
+      });
+      itemsRef.current = next;
+      return next;
+    });
+    if (noteUpdates.length > 0) {
+      setNotes((prev) => {
+        const next = prev.map((n) => {
+          const z = noteZMap.get(n.id);
+          return z !== undefined ? { ...n, zIndex: z } : n;
+        });
+        notesRef.current = next;
+        return next;
+      });
+    }
+
+    backendApi
+      .batchUpdateBoardLayout({ items: itemUpdates, notes: noteUpdates, groups: [] })
+      .catch(console.error);
   }, [selectedItemId, handleSendToBack]);
 
   /**
    * 選択アイテムの左右反転（水平反転）
    *
-   * 変更理由: ユーザー要求に基づき、ムードボード上の画像を左右反転できるようにするため。
+   * 変更理由: ユーザー要求に基づき、ムードボード上の画像を左右反転できるようにするため（ロック中は抑止）。
    */
   const handleToggleFlipH = useCallback(() => {
     if (selectedItemId === null) return;
     const target = itemsRef.current.find((it) => it.id === selectedItemId);
-    if (!target) return;
+    if (!target || target.isLocked) return;
     const nextFlipH = !target.flipH;
-    setItems((prev) =>
-      prev.map((it) => (it.id === target.id ? { ...it, flipH: nextFlipH } : it))
-    );
+    setItems((prev) => {
+      const next = prev.map((it) => (it.id === target.id ? { ...it, flipH: nextFlipH } : it));
+      itemsRef.current = next;
+      return next;
+    });
     backendApi.updateBoardItem(target.id, { flipH: nextFlipH }).catch(console.error);
   }, [selectedItemId]);
 
   /**
    * 選択アイテムの上下反転（垂直反転）
    *
-   * 変更理由: ユーザー要求に基づき、ムードボード上の画像を上下反転できるようにするため。
+   * 変更理由: ユーザー要求に基づき、ムードボード上の画像を上下反転できるようにするため（ロック中は抑止）。
    */
   const handleToggleFlipV = useCallback(() => {
     if (selectedItemId === null) return;
     const target = itemsRef.current.find((it) => it.id === selectedItemId);
-    if (!target) return;
+    if (!target || target.isLocked) return;
     const nextFlipV = !target.flipV;
-    setItems((prev) =>
-      prev.map((it) => (it.id === target.id ? { ...it, flipV: nextFlipV } : it))
-    );
+    setItems((prev) => {
+      const next = prev.map((it) => (it.id === target.id ? { ...it, flipV: nextFlipV } : it));
+      itemsRef.current = next;
+      return next;
+    });
     backendApi.updateBoardItem(target.id, { flipV: nextFlipV }).catch(console.error);
   }, [selectedItemId]);
 
@@ -1849,7 +2493,8 @@ export const MoodboardCanvas: React.FC = () => {
         flushSaveEditingNote();
       }
       setSelectedNoteId(note.id);
-      setSelectedItemId(null);
+      setSelectedItemIds([]);
+      setSelectedGroupId(null);
       setShowImageDetail(false);
       setNoteContextMenu({
         x: e.clientX,
@@ -1861,7 +2506,7 @@ export const MoodboardCanvas: React.FC = () => {
   );
 
   /**
-   * メモを最前面へ移動
+   * メモを最前面へ移動（グループ枠も含めた全要素の最大Z超え）
    */
   const handleBringNoteToFront = useCallback(
     (noteIdOverride?: number) => {
@@ -1870,20 +2515,26 @@ export const MoodboardCanvas: React.FC = () => {
       const target = notesRef.current.find((n) => n.id === targetId);
       if (!target) return;
 
-      const maxItemZ = itemsRef.current.reduce((max, it) => Math.max(max, it.zIndex), 0);
-      const maxNoteZ = notesRef.current.reduce((max, n) => Math.max(max, n.zIndex), 0);
-      const nextZ = Math.max(maxItemZ, maxNoteZ) + 1;
+      const allZ = [
+        ...itemsRef.current.map((it) => it.zIndex),
+        ...notesRef.current.map((n) => n.zIndex),
+        ...groupsRef.current.map((g) => g.zIndex),
+      ];
+      const maxZ = allZ.length > 0 ? Math.max(0, ...allZ) : 0;
+      const nextZ = maxZ + 1;
 
-      setNotes((prev) =>
-        prev.map((n) => (n.id === target.id ? { ...n, zIndex: nextZ } : n))
-      );
+      setNotes((prev) => {
+        const next = prev.map((n) => (n.id === target.id ? { ...n, zIndex: nextZ } : n));
+        notesRef.current = next;
+        return next;
+      });
       backendApi.updateBoardNote(target.id, { zIndex: nextZ }).catch(console.error);
     },
     [selectedNoteId]
   );
 
   /**
-   * メモを最背面へ移動
+   * メモを最背面へ移動（グループ枠も含めた全要素の最小Z未満へ）
    */
   const handleSendNoteToBack = useCallback(
     (noteIdOverride?: number) => {
@@ -1892,13 +2543,19 @@ export const MoodboardCanvas: React.FC = () => {
       const target = notesRef.current.find((n) => n.id === targetId);
       if (!target) return;
 
-      const minItemZ = itemsRef.current.reduce((min, it) => Math.min(min, it.zIndex), 0);
-      const minNoteZ = notesRef.current.reduce((min, n) => Math.min(min, n.zIndex), 0);
-      const nextZ = Math.min(0, Math.min(minItemZ, minNoteZ) - 1);
+      const allZ = [
+        ...itemsRef.current.map((it) => it.zIndex),
+        ...notesRef.current.map((n) => n.zIndex),
+        ...groupsRef.current.map((g) => g.zIndex),
+      ];
+      const minZ = allZ.length > 0 ? Math.min(0, ...allZ) : 0;
+      const nextZ = minZ - 1;
 
-      setNotes((prev) =>
-        prev.map((n) => (n.id === target.id ? { ...n, zIndex: nextZ } : n))
-      );
+      setNotes((prev) => {
+        const next = prev.map((n) => (n.id === target.id ? { ...n, zIndex: nextZ } : n));
+        notesRef.current = next;
+        return next;
+      });
       backendApi.updateBoardNote(target.id, { zIndex: nextZ }).catch(console.error);
     },
     [selectedNoteId]
@@ -1913,152 +2570,90 @@ export const MoodboardCanvas: React.FC = () => {
   }, [selectedItemId]);
 
   /**
-   * ボード上の全要素（画像アイテムおよびテキストメモ）の自動並び替え
+   * ボード上の全要素（画像アイテム・テキストメモ・グループ枠）の統合自動並び替え
    *
-   * 変更理由: ユーザー要求に基づき、ムードボード上の画像やメモが互いに被らないよう、
-   * 手動操作で一括して自動整列（行ベースのパッキング配置）し、画面中央にフィットさせるため。
+   * 変更理由: `preserveSize` と `uniformWidth`（中央値横幅揃え）の2モードを提供し、
+   * ロック済み要素の保護およびグループ単位の構造維持を実現した上で `batchUpdateBoardLayout` で一括永続化するため。
+   *
+   * @param mode 自動並べ替えモード
    */
-  const handleAutoArrange = useCallback(async () => {
-    const currentItems = itemsRef.current;
-    const currentNotes = notesRef.current;
-    if (currentItems.length === 0 && currentNotes.length === 0) return;
+  const handleAutoArrange = useCallback(
+    async (mode: MoodboardLayoutMode = "preserveSize") => {
+      const currentItems = itemsRef.current;
+      const currentNotes = notesRef.current;
+      const currentGroups = groupsRef.current;
+      if (currentItems.length === 0 && currentNotes.length === 0) return;
 
-    // 全要素を統合し、z_index 順（昇順）に並べる
-    // 変更理由: クロップ後の実効幅・高さでパッキングし、クロップ枠左上が配置グリッドへ揃うようにする
-    type SortableElement =
-      | {
-          type: "item";
-          raw: BoardItem;
-          eff: EffectiveItemRect;
-          width: number;
-          height: number;
-          zIndex: number;
-        }
-      | { type: "note"; raw: BoardNote; width: number; height: number; zIndex: number };
+      const { itemUpdates, noteUpdates, overallBounds } = computeMoodboardAutoLayout({
+        items: currentItems,
+        notes: currentNotes,
+        groups: currentGroups,
+        mode,
+      });
 
-    const elements: SortableElement[] = [
-      ...currentItems.map((it) => {
-        const eff = getEffectiveItemRect(it);
-        return {
-          type: "item" as const,
-          raw: it,
-          eff,
-          width: Math.max(1, Math.round(eff.width)),
-          height: Math.max(1, Math.round(eff.height)),
-          zIndex: it.zIndex,
-        };
-      }),
-      ...currentNotes.map((n) => ({
-        type: "note" as const,
-        raw: n,
-        width: Math.round(n.width * n.scale),
-        height: Math.round(n.height * n.scale),
-        zIndex: n.zIndex,
-      })),
-    ];
+      const itemUpdateMap = new Map(itemUpdates.map((u) => [u.id, u]));
+      const noteUpdateMap = new Map(noteUpdates.map((u) => [u.id, u]));
 
-    // z_index 昇順でソート（追加順・レイヤー順の自然な並び）
-    elements.sort((a, b) => a.zIndex - b.zIndex);
+      const nextItems = currentItems.map((it) => {
+        const u = itemUpdateMap.get(it.id);
+        return u ? { ...it, ...u } : it;
+      });
+      const nextNotes = currentNotes.map((n) => {
+        const u = noteUpdateMap.get(n.id);
+        return u ? { ...n, ...u } : n;
+      });
 
-    const GAP = 28;
-    const totalCount = elements.length;
+      setItems(nextItems);
+      itemsRef.current = nextItems;
+      setNotes(nextNotes);
+      notesRef.current = nextNotes;
 
-    // 列数の動的決定（アイテム数に応じて 2〜6 列）
-    const targetCols = Math.max(2, Math.min(6, Math.ceil(Math.sqrt(totalCount * 1.3))));
-    const avgWidth = elements.reduce((sum, el) => sum + el.width, 0) / totalCount;
-    const maxRowWidth = Math.max(800, targetCols * (avgWidth + GAP));
+      // カメラを配置後の全要素バウンディングボックス中央へ自動フィット
+      const container = containerRef.current;
+      if (container && overallBounds) {
+        const containerW = container.clientWidth || 1000;
+        const containerH = container.clientHeight || 700;
+        const padding = isCompact ? 48 : 80;
+        const contentW = Math.max(1, overallBounds.width);
+        const contentH = Math.max(1, overallBounds.height);
 
-    let curX = 0;
-    let curY = 0;
-    let rowMaxHeight = 0;
-    let maxOverallWidth = 0;
-
-    const itemUpdates: { id: number; x: number; y: number }[] = [];
-    const noteUpdates: { id: number; x: number; y: number }[] = [];
-
-    for (const el of elements) {
-      // 最初の要素でなく、行幅を超える場合は改行
-      if (curX > 0 && curX + el.width > maxRowWidth) {
-        maxOverallWidth = Math.max(maxOverallWidth, curX - GAP);
-        curX = 0;
-        curY += rowMaxHeight + GAP;
-        rowMaxHeight = 0;
-      }
-
-      if (el.type === "item") {
-        itemUpdates.push({
-          id: el.raw.id,
-          x: Math.round(curX - el.eff.crop.x * el.eff.fullWidth),
-          y: Math.round(curY - el.eff.crop.y * el.eff.fullHeight),
-        });
-      } else {
-        noteUpdates.push({ id: el.raw.id, x: curX, y: curY });
-      }
-
-      curX += el.width + GAP;
-      rowMaxHeight = Math.max(rowMaxHeight, el.height);
-    }
-
-    maxOverallWidth = Math.max(maxOverallWidth, curX - GAP);
-    const maxOverallHeight = curY + rowMaxHeight;
-
-    // ステートとRefを即座に更新（rotationも0°にリセットして重なりを排除）
-    const newItemPosMap = new Map(itemUpdates.map((u) => [u.id, u]));
-    const newNotePosMap = new Map(noteUpdates.map((u) => [u.id, u]));
-
-    const nextItems = currentItems.map((it) => {
-      const pos = newItemPosMap.get(it.id);
-      return pos ? { ...it, x: pos.x, y: pos.y, rotation: 0 } : it;
-    });
-    const nextNotes = currentNotes.map((n) => {
-      const pos = newNotePosMap.get(n.id);
-      return pos ? { ...n, x: pos.x, y: pos.y, rotation: 0 } : n;
-    });
-
-    setItems(nextItems);
-    itemsRef.current = nextItems;
-    setNotes(nextNotes);
-    notesRef.current = nextNotes;
-
-    // カメラを全要素の中央に自動フィット
-    const container = containerRef.current;
-    if (container) {
-      const containerW = container.clientWidth || 1000;
-      const containerH = container.clientHeight || 700;
-      const padding = 80;
-
-      const fitZoom = Math.min(
-        1.0,
-        Math.max(
-          0.12,
-          Math.min(
-            (containerW - padding * 2) / Math.max(1, maxOverallWidth),
-            (containerH - padding * 2) / Math.max(1, maxOverallHeight)
+        const fitZoom = Math.min(
+          1.0,
+          Math.max(
+            0.12,
+            Math.min(
+              (containerW - padding * 2) / contentW,
+              (containerH - padding * 2) / contentH
+            )
           )
-        )
-      );
+        );
 
-      const newPanX = Math.round((containerW - maxOverallWidth * fitZoom) / 2);
-      const newPanY = Math.round((containerH - maxOverallHeight * fitZoom) / 2);
+        const centerX = (overallBounds.minX + overallBounds.maxX) / 2;
+        const centerY = (overallBounds.minY + overallBounds.maxY) / 2;
+        const newPanX = Math.round(containerW / 2 - centerX * fitZoom);
+        const newPanY = Math.round(containerH / 2 - centerY * fitZoom);
 
-      setZoom(fitZoom);
-      setPan({ x: newPanX, y: newPanY });
-      scheduleSaveCamera({ x: newPanX, y: newPanY }, fitZoom);
-    }
+        setZoom(fitZoom);
+        setPan({ x: newPanX, y: newPanY });
+        scheduleSaveCamera({ x: newPanX, y: newPanY }, fitZoom);
+      }
 
-    // SQLite DB へ非同期一括永続化
-    try {
-      const itemPromises = itemUpdates.map((u) =>
-        backendApi.updateBoardItem(u.id, { x: u.x, y: u.y, rotation: 0 })
-      );
-      const notePromises = noteUpdates.map((u) =>
-        backendApi.updateBoardNote(u.id, { x: u.x, y: u.y, rotation: 0 })
-      );
-      await Promise.all([...itemPromises, ...notePromises]);
-    } catch (err) {
-      console.error("自動並び替えの保存に失敗しました:", err);
-    }
-  }, [scheduleSaveCamera]);
+      if (itemUpdates.length === 0 && noteUpdates.length === 0) {
+        return;
+      }
+
+      try {
+        await backendApi.batchUpdateBoardLayout({
+          items: itemUpdates,
+          notes: noteUpdates,
+          groups: [],
+        });
+      } catch (err) {
+        console.error("自動並び替えの保存に失敗しました:", err);
+      }
+    },
+    [isCompact, scheduleSaveCamera]
+  );
 
   /**
    * クライアント座標（省略時はキャンバス中央）をムードボード上のワールド座標へ変換する
@@ -2105,7 +2700,8 @@ export const MoodboardCanvas: React.FC = () => {
       itemsRef.current = updatedItems;
       if (added.length > 0) {
         const lastAdded = added[added.length - 1];
-        setSelectedItemId(lastAdded.id);
+        setSelectedItemIds([lastAdded.id]);
+        setSelectedGroupId(null);
         setSelectedNoteId(null);
       }
       backendApi.getBoards().then(setBoards).catch(() => {});
@@ -2213,6 +2809,7 @@ export const MoodboardCanvas: React.FC = () => {
       board,
       items: itemsRef.current,
       notes: notesRef.current,
+      groups: groupsRef.current,
       transparentBg: exportTransparentBg,
     });
   }, [board, exportTransparentBg, flushSaveEditingNote]);
@@ -2531,6 +3128,7 @@ export const MoodboardCanvas: React.FC = () => {
           />
           <div
             ref={exportPopoverRef}
+            data-allow-scroll="true"
             onPointerDown={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
@@ -2549,6 +3147,7 @@ export const MoodboardCanvas: React.FC = () => {
     return (
       <div
         ref={exportPopoverRef}
+        data-allow-scroll="true"
         onPointerDown={(e) => e.stopPropagation()}
         className="absolute top-full right-0 mt-1.5 w-72 bg-surface border border-border rounded-xl shadow-2xl py-1.5 z-50 text-xs text-textPrimary select-none animate-in fade-in duration-100 max-h-[70vh] overflow-y-auto"
       >
@@ -2557,15 +3156,18 @@ export const MoodboardCanvas: React.FC = () => {
     );
   };
 
-  // Tauri Webview ドラッグ＆ドロップイベント監視（外部画像ファイルの直接配置）
+  // Tauri Webview ドラッグ＆ドロップイベント監視（外部画像ファイルの直接配置・キャンセルガード付き）
   useEffect(() => {
     if (!isTauriEnvironment() || !activeBoardId) return;
 
+    let cancelled = false;
     let unlistenFn: (() => void) | null = null;
     import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) => {
+        if (cancelled) return;
         getCurrentWebview()
           .onDragDropEvent((event) => {
+            if (cancelled) return;
             if (useAppStore.getState().currentView !== "board" || useAppStore.getState().isViewerOpen) {
               setIsExternalFileDragOver(false);
               return;
@@ -2588,13 +3190,18 @@ export const MoodboardCanvas: React.FC = () => {
             }
           })
           .then((unlisten) => {
-            unlistenFn = unlisten;
+            if (cancelled) {
+              unlisten();
+            } else {
+              unlistenFn = unlisten;
+            }
           })
           .catch(console.error);
       })
       .catch(console.error);
 
     return () => {
+      cancelled = true;
       if (unlistenFn) unlistenFn();
     };
   }, [activeBoardId, handleDropFilePaths]);
@@ -2642,41 +3249,88 @@ export const MoodboardCanvas: React.FC = () => {
     };
   }, [handlePasteImageBlob]);
 
-  // キーボードショートカット（PureRef互換）
+  // キーボードショートカット（PureRef互換・macOS Cmd対応・修飾キー誤爆防止）
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // 単一画像ビューアモーダル表示中は裏のムードボード操作を無効化する
       if (useAppStore.getState().isViewerOpen) return;
-      if (["INPUT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (["INPUT", "TEXTAREA"].includes(targetEl.tagName) || targetEl.isContentEditable)
+      ) {
+        return;
+      }
 
-      // 削除
-      if (e.key === "Delete" || e.key === "Backspace") {
-        if (selectedItemId !== null && !isCropping) {
+      const hasNoModifiers = !e.ctrlKey && !e.metaKey && !e.altKey;
+
+      // Esc でクリッピング終了または選択解除
+      if (e.key === "Escape") {
+        if (isCropping) {
           e.preventDefault();
-          const target = itemsRef.current.find((it) => it.id === selectedItemId);
-          if (target && !target.isLocked) {
-            backendApi.deleteBoardItem(selectedItemId).then(() => {
-              setItems((prev) => prev.filter((it) => it.id !== selectedItemId));
-              setSelectedItemId(null);
-              backendApi.getBoards().then(setBoards).catch(() => {});
-            });
+          setIsCropping(false);
+          return;
+        }
+        if (
+          selectedItemIds.length > 0 ||
+          selectedGroupId !== null ||
+          selectedNoteId !== null ||
+          showImageDetail ||
+          isMultiSelectMode
+        ) {
+          e.preventDefault();
+          setSelectedItemIds([]);
+          setSelectedGroupId(null);
+          setSelectedNoteId(null);
+          setShowImageDetail(false);
+          setIsMultiSelectMode(false);
+        }
+        return;
+      }
+
+      // Ctrl(Cmd)+G でグループ作成、Ctrl(Cmd)+Shift+G でグループ解除
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "g" || e.key === "G")) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (selectedGroupId !== null) {
+            handleUngroup(selectedGroupId);
+          } else if (selectedItemId !== null) {
+            const targetItem = itemsRef.current.find((it) => it.id === selectedItemId);
+            if (targetItem?.groupId != null) {
+              handleUngroup(targetItem.groupId);
+            }
           }
-        } else if (selectedNoteId !== null && editingNoteId === null) {
+        } else if (selectedItemIds.length >= 2) {
+          handleCreateGroup();
+        }
+        return;
+      }
+
+      // 削除（複数選択・単一選択アイテム、およびメモ）
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedItemIds.length > 0 && !isCropping) {
+          e.preventDefault();
+          handleDeleteSelectedItems();
+          return;
+        }
+        if (selectedNoteId !== null && editingNoteId === null) {
           e.preventDefault();
           handleDeleteNote(selectedNoteId);
+          return;
         }
       }
 
-      // 詳細情報トグル (Iキー)
-      if (e.key === "i" || e.key === "I") {
+      // 詳細情報トグル (単体 Iキー)
+      if ((e.key === "i" || e.key === "I") && hasNoModifiers) {
         if (selectedItemId !== null) {
           e.preventDefault();
           handleToggleImageDetail();
         }
+        return;
       }
 
       // Ctrl + C / Cmd + C で選択中アイテムの画像本体（クロップ・反転反映）をシステムクリップボードへコピー
-      if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C")) {
         if (selectedItemId !== null) {
           const target = itemsRef.current.find((it) => it.id === selectedItemId);
           if (target) {
@@ -2694,62 +3348,81 @@ export const MoodboardCanvas: React.FC = () => {
         return;
       }
 
-      // クリッピングモード切替 (単体Cキー)
-      if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey) {
+      // クリッピングモード切替 (単体 Cキー、ロック中は無効)
+      if ((e.key === "c" || e.key === "C") && hasNoModifiers) {
         if (selectedItemId !== null) {
-          e.preventDefault();
-          setIsCropping((prev) => !prev);
+          const target = itemsRef.current.find((it) => it.id === selectedItemId);
+          if (target && !target.isLocked) {
+            e.preventDefault();
+            setIsCropping((prev) => !prev);
+          }
         }
+        return;
       }
 
       // Enterでクリッピング確定
       if (e.key === "Enter" && isCropping) {
         e.preventDefault();
         setIsCropping(false);
+        return;
       }
 
-      // 重なり順（上下関係）ショートカット: PageUp/PageDown, ]/[, Ctrl+]/Ctrl+[
+      // グループ選択時の重なり順ショートカット (PageUp / PageDown)
+      if (selectedGroupId !== null && !isCropping) {
+        if (e.key === "PageUp") {
+          e.preventDefault();
+          handleShiftGroupZ(selectedGroupId, "front");
+          return;
+        }
+        if (e.key === "PageDown") {
+          e.preventDefault();
+          handleShiftGroupZ(selectedGroupId, "back");
+          return;
+        }
+      }
+
+      // 単一アイテム選択時の重なり順・反転ショートカット
       if (selectedItemId !== null && !isCropping) {
-        if (e.key === "PageUp" || (e.ctrlKey && e.key === "]")) {
+        if (e.key === "PageUp" || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "]")) {
           e.preventDefault();
           if (e.shiftKey) {
             handleBringToFront();
           } else {
             handleBringForward();
           }
-        } else if (e.key === "PageDown" || (e.ctrlKey && e.key === "[")) {
+        } else if (e.key === "PageDown" || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "[")) {
           e.preventDefault();
           if (e.shiftKey) {
             handleSendToBack();
           } else {
             handleSendBackward();
           }
-        } else if (e.key === "]") {
+        } else if (e.key === "]" && hasNoModifiers) {
           e.preventDefault();
           handleBringForward();
-        } else if (e.key === "[") {
+        } else if (e.key === "[" && hasNoModifiers) {
           e.preventDefault();
           handleSendBackward();
         }
 
-        // 画像反転ショートカット: Hキー（左右反転）、Vキー（上下反転）
-        if (e.key === "h" || e.key === "H") {
+        // 画像反転ショートカット: Hキー（左右反転）、Vキー（上下反転）※ Ctrl+V 等を誤爆させない
+        if ((e.key === "h" || e.key === "H") && hasNoModifiers) {
           e.preventDefault();
           handleToggleFlipH();
-        } else if (e.key === "v" || e.key === "V") {
+        } else if ((e.key === "v" || e.key === "V") && hasNoModifiers) {
           e.preventDefault();
           handleToggleFlipV();
         }
       }
 
-      // クリッピング中のリセット (Rキー)
-      if (isCropping && (e.key === "r" || e.key === "R")) {
+      // クリッピング中のリセット (単体 Rキー)
+      if (isCropping && (e.key === "r" || e.key === "R") && hasNoModifiers) {
         e.preventDefault();
         handleResetCrop();
       }
 
       // Spaceキーによるキャンバスパン準備
-      if (e.code === "Space" && !["INPUT", "TEXTAREA"].includes((e.target as HTMLElement).tagName)) {
+      if (e.code === "Space") {
         isSpacePressedRef.current = true;
       }
     };
@@ -2760,15 +3433,33 @@ export const MoodboardCanvas: React.FC = () => {
       }
     };
 
+    const handleWindowBlur = () => {
+      isSpacePressedRef.current = false;
+    };
+
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleWindowBlur);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleWindowBlur);
     };
   }, [
     selectedItemId,
+    selectedItemIds,
+    selectedGroupId,
+    selectedNoteId,
+    editingNoteId,
     isCropping,
+    showImageDetail,
+    isMultiSelectMode,
+    handleCreateGroup,
+    handleUngroup,
+    handleDeleteSelectedItems,
+    handleDeleteNote,
+    handleToggleImageDetail,
+    handleShiftGroupZ,
     handleBringToFront,
     handleBringForward,
     handleSendBackward,
@@ -2789,6 +3480,8 @@ export const MoodboardCanvas: React.FC = () => {
       if (
         rightPanCandidateRef.current ||
         isDraggingCanvasRef.current ||
+        isDraggingMarqueeRef.current ||
+        isDraggingGroupRef.current ||
         isDraggingItemRef.current ||
         isResizingItemRef.current ||
         isRotatingItemRef.current ||
@@ -2810,17 +3503,27 @@ export const MoodboardCanvas: React.FC = () => {
     };
   }, [handlePointerUp]);
 
-  const selectedItem = items.find((it) => it.id === selectedItemId);
-  const selectedNote = notes.find((n) => n.id === selectedNoteId);
+  const selectedNote = notes.find((n) => n.id === selectedNoteId) ?? null;
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
+  const selectedGroupMemberCount = selectedGroup
+    ? items.filter((it) => it.groupId === selectedGroup.id).length
+    : 0;
+  const hasUnlockedSelectedItem = selectedItemIds.some((id) => {
+    const it = items.find((item) => item.id === id);
+    return Boolean(it && !it.isLocked);
+  });
+
   const maxZIndex = items.reduce(
     (max, it) => Math.max(max, it.zIndex),
-    notes.reduce((max, n) => Math.max(max, n.zIndex), 0)
+    notes.reduce(
+      (max, n) => Math.max(max, n.zIndex),
+      groups.reduce((max, g) => Math.max(max, g.zIndex), 0)
+    )
   );
 
   return (
     <div
       ref={containerRef}
-      onWheel={handleWheel}
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -2974,7 +3677,7 @@ export const MoodboardCanvas: React.FC = () => {
       data-canvas-bg="true"
       style={{
         backgroundColor: board?.backgroundColor || "#1a1a20",
-        cursor: isPanning ? "grabbing" : "grab",
+        cursor: isPanning ? "grabbing" : isMultiSelectMode ? "crosshair" : "grab",
       }}
       className="relative w-full h-full overflow-hidden select-none"
     >
@@ -2984,6 +3687,18 @@ export const MoodboardCanvas: React.FC = () => {
         style={{ touchAction: "none" }}
         className="absolute inset-0 z-0"
       />
+      {/* ラバーバンド複数選択矩形オーバーレイ */}
+      {marqueeBox && (
+        <div
+          style={{
+            left: Math.min(marqueeBox.startX, marqueeBox.currentX),
+            top: Math.min(marqueeBox.startY, marqueeBox.currentY),
+            width: Math.abs(marqueeBox.currentX - marqueeBox.startX),
+            height: Math.abs(marqueeBox.currentY - marqueeBox.startY),
+          }}
+          className="absolute z-40 pointer-events-none border border-accent bg-accent/15 rounded-sm"
+        />
+      )}
       {/* 外部画像ファイルドラッグ中のドロップガイドオーバーレイ */}
       {isExternalFileDragOver && (
         <div className="absolute inset-3 z-50 pointer-events-none rounded-2xl border-2 border-dashed border-accent bg-accent/10 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-center p-6 animate-in fade-in duration-100">
@@ -2997,318 +3712,62 @@ export const MoodboardCanvas: React.FC = () => {
         </div>
       )}
 
-      {/* 上部ツールバー: モバイル時はスリム一体型、大画面時は独立デュアル配置 */}
-      {isCompact ? (
-        <div
-          className="absolute z-50 flex items-center justify-between gap-2 bg-surface/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-border/50 shadow-xl text-xs"
-          style={{
-            top: "calc(0.5rem + var(--sat))",
-            left: "calc(0.5rem + var(--sal))",
-            right: "calc(0.5rem + var(--sar))",
-          }}
-        >
-          {/* 左側: タイムラインに戻る & ボード名 */}
-          <div className="flex items-center gap-2 min-w-0 truncate">
-            <button
-              onClick={() => setCurrentView("timeline")}
-              className="flex items-center gap-1 text-xs text-textSecondary hover:text-textPrimary bg-surfaceLight/50 hover:bg-surfaceLight px-2 py-1 rounded transition shrink-0 active:scale-95"
-              title={t("moodboard.backToTimeline")}
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            {isRenamingHeaderBoard ? (
-              <input
-                type="text"
-                autoFocus
-                value={headerBoardNameInput}
-                onPointerDown={(e) => e.stopPropagation()}
-                onChange={(e) => setHeaderBoardNameInput(e.target.value)}
-                onBlur={handleCommitHeaderRename}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleCommitHeaderRename();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    setIsRenamingHeaderBoard(false);
-                  }
-                  e.stopPropagation();
-                }}
-                className="min-w-0 w-32 bg-background border border-accent rounded px-1.5 py-0.5 text-xs font-semibold text-textPrimary focus:outline-none"
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setHeaderBoardNameInput(board?.name || "");
-                  setIsRenamingHeaderBoard(true);
-                }}
-                title={t("moodboard.renameBoardTooltip")}
-                className="flex items-center gap-1 font-semibold text-xs text-textPrimary hover:text-accent truncate transition cursor-pointer"
-              >
-                <span className="truncate">{board?.name || t("moodboard.defaultBoardName")}</span>
-                <Pencil className="w-3 h-3 opacity-60 shrink-0" />
-              </button>
-            )}
-            <span className="text-[10px] text-textSecondary shrink-0">
-              ({items.length})
-            </span>
-          </div>
-
-          {/* 右側: 貼り付け、メモ追加、自動整列、ズーム倍率＆リセット */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              onClick={handleToolbarPasteClick}
-              className="flex items-center gap-1 text-xs text-textPrimary bg-surfaceLight/60 hover:bg-surfaceLight border border-border/60 px-2 py-1 rounded transition active:scale-95 shrink-0"
-              title={t("moodboard.pasteTooltip")}
-            >
-              <ClipboardPaste className="w-3.5 h-3.5 text-accent" />
-              <span className="hidden sm:inline">{t("moodboard.pasteBtn")}</span>
-            </button>
-
-            <button
-              onClick={handleCreateNote}
-              className="flex items-center gap-1 text-xs text-white bg-accent hover:bg-accent/90 px-2 py-1 rounded shadow-sm transition active:scale-95 font-medium shrink-0"
-              title={t("moodboard.addNoteTooltip")}
-            >
-              <StickyNote className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t("moodboard.addNoteBtn")}</span>
-            </button>
-
-            {(items.length > 0 || notes.length > 0) && (
-              <>
-                <button
-                  onClick={handleAutoArrange}
-                  className="p-1.5 text-textPrimary bg-surfaceLight/60 hover:bg-surfaceLight border border-border/60 rounded transition active:scale-95 shrink-0"
-                  title={t("moodboard.autoArrangeTooltip")}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5 text-accent" />
-                </button>
-
-                {/* 1枚画像にまとめる（エクスポート＆ドローソフト連携）メニュー（モバイル時は backdrop-blur-md ツールバー外に描画） */}
-                <div ref={exportMenuRef} className="relative shrink-0">
-                  <button
-                    onClick={() => setIsExportMenuOpen((prev) => !prev)}
-                    disabled={isExporting}
-                    className={`flex items-center gap-1 p-1.5 text-textPrimary bg-surfaceLight/60 hover:bg-surfaceLight border rounded transition active:scale-95 shrink-0 ${
-                      isExportMenuOpen ? "border-accent bg-surfaceLight" : "border-border/60"
-                    }`}
-                    title={t("moodboard.exportTooltip")}
-                  >
-                    <Share className="w-3.5 h-3.5 text-accent" />
-                    <span className="hidden md:inline text-xs">{t("moodboard.exportBtn")}</span>
-                    <ChevronDown className="w-3 h-3 opacity-70" />
-                  </button>
-                </div>
-              </>
-            )}
-
-            {/* ズーム倍率ボタン（タップで100%・中央へリセット） */}
-            <button
-              onClick={() => {
-                setZoom(1);
-                setPan({ x: 0, y: 0 });
-                scheduleSaveCamera({ x: 0, y: 0 }, 1);
-              }}
-              title={t("moodboard.zoomResetTooltip")}
-              className="flex items-center gap-1 px-2 py-1 bg-surfaceLight/60 hover:bg-surfaceLight rounded text-textSecondary hover:text-textPrimary font-mono text-[11px] transition active:scale-95 shrink-0 border border-border/40"
-            >
-              <span>{Math.round(zoom * 100)}%</span>
-              <span className="text-[9px] text-textSecondary/70 font-sans">{t("moodboard.zoomResetBtn")}</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          {/* 1. デスクトップ用上部コントロールバー */}
-          <div
-            className="absolute z-50 flex items-center gap-3 bg-surface/90 backdrop-blur-md px-4 py-2 rounded-lg border border-border/40 shadow-xl"
-            style={{
-              top: "calc(1rem + var(--sat))",
-              left: "calc(1rem + var(--sal))",
-            }}
-          >
-            <button
-              onClick={() => setCurrentView("timeline")}
-              className="flex items-center gap-1.5 text-xs text-textSecondary hover:text-textPrimary bg-surfaceLight/30 hover:bg-surfaceLight/60 px-3 py-1.5 rounded transition"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              {t("moodboard.backToTimeline")}
-            </button>
-
-            <div className="h-4 w-px bg-border/40" />
-
-            <div className="flex items-center gap-2">
-              {isRenamingHeaderBoard ? (
-                <div
-                  className="flex items-center gap-1"
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={headerBoardNameInput}
-                    onChange={(e) => setHeaderBoardNameInput(e.target.value)}
-                    onBlur={handleCommitHeaderRename}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        handleCommitHeaderRename();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        setIsRenamingHeaderBoard(false);
-                      }
-                      e.stopPropagation();
-                    }}
-                    className="w-44 bg-background border border-accent rounded px-2 py-0.5 text-sm font-semibold text-textPrimary focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={handleCommitHeaderRename}
-                    className="p-1 text-accent hover:bg-accent/15 rounded transition"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHeaderBoardNameInput(board?.name || "");
-                    setIsRenamingHeaderBoard(true);
-                  }}
-                  title={t("moodboard.renameBoardTooltip")}
-                  className="group flex items-center gap-1.5 font-semibold text-sm text-textPrimary hover:text-accent transition cursor-pointer"
-                >
-                  <span>{board?.name || t("moodboard.defaultBoardName")}</span>
-                  <Pencil className="w-3.5 h-3.5 opacity-40 group-hover:opacity-100 transition-opacity" />
-                </button>
-              )}
-              <span className="text-xs text-textSecondary">
-                {t("moodboard.itemCountSummary", {
-                  images: items.length,
-                  notes: notes.length > 0 ? t("moodboard.notesCountSuffix", { count: notes.length }) : "",
-                })}
-              </span>
-            </div>
-
-            <div className="h-4 w-px bg-border/40" />
-
-            {/* クリップボード貼り付けボタン */}
-            <button
-              onClick={handleToolbarPasteClick}
-              className="flex items-center gap-1.5 text-xs text-textPrimary bg-surfaceLight/50 hover:bg-surfaceLight/80 border border-border/60 hover:border-accent px-3 py-1.5 rounded shadow-sm transition active:scale-95 cursor-pointer font-medium"
-              title={t("moodboard.pasteTooltip")}
-            >
-              <ClipboardPaste className="w-3.5 h-3.5 text-accent" />
-              {t("moodboard.pasteBtn")}
-            </button>
-
-            {/* メモ追加ボタン */}
-            <button
-              onClick={handleCreateNote}
-              className="flex items-center gap-1.5 text-xs text-white bg-accent hover:bg-accent/90 px-3 py-1.5 rounded shadow-sm transition active:scale-95 cursor-pointer font-medium"
-              title={t("moodboard.addNoteTooltip")}
-            >
-              <StickyNote className="w-3.5 h-3.5" />
-              {t("moodboard.addNoteBtn")}
-            </button>
-
-            {/* 自動並び替えボタン（被り解消・タイル整列）＆ 1枚画像エクスポート */}
-            {(items.length > 0 || notes.length > 0) && (
-              <>
-                <button
-                  onClick={handleAutoArrange}
-                  className="flex items-center gap-1.5 text-xs text-textPrimary bg-surfaceLight/50 hover:bg-surfaceLight/80 border border-border/60 hover:border-accent px-3 py-1.5 rounded shadow-sm transition active:scale-95 cursor-pointer font-medium"
-                  title={t("moodboard.autoArrangeTooltip")}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5 text-accent" />
-                  {t("moodboard.autoArrangeBtn")}
-                </button>
-
-                {/* 1枚画像にまとめる（エクスポート＆ドローソフト連携）ボタン */}
-                <div ref={exportMenuRef} className="relative">
-                  <button
-                    onClick={() => setIsExportMenuOpen((prev) => !prev)}
-                    disabled={isExporting}
-                    className={`flex items-center gap-1.5 text-xs text-textPrimary bg-surfaceLight/50 hover:bg-surfaceLight/80 border hover:border-accent px-3 py-1.5 rounded shadow-sm transition active:scale-95 cursor-pointer font-medium ${
-                      isExportMenuOpen ? "border-accent bg-surfaceLight/80" : "border-border/60"
-                    }`}
-                    title={t("moodboard.exportTooltip")}
-                  >
-                    <Share className="w-3.5 h-3.5 text-accent" />
-                    <span>{t("moodboard.exportBtn")}</span>
-                    <ChevronDown className="w-3.5 h-3.5 opacity-70" />
-                  </button>
-                  {renderExportPopoverMenu()}
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* 2. デスクトップ用ズーム & ツールバー（右上） */}
-          <div
-            className="absolute z-50 flex items-center gap-2 bg-surface/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-border/40 shadow-xl text-xs"
-            style={{
-              top: "calc(1rem + var(--sat))",
-              right: "calc(1rem + var(--sar))",
-            }}
-          >
-            <button
-              onClick={() => {
-                const nextZoom = Math.max(0.1, zoom * 0.85);
-                setZoom(nextZoom);
-                scheduleSaveCamera(pan, nextZoom);
-              }}
-              title={t("moodboard.zoomOutTooltip")}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
-            >
-              <ZoomOut className="w-4 h-4" />
-            </button>
-            <span className="w-12 text-center text-textSecondary font-mono">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              onClick={() => {
-                const nextZoom = Math.min(5.0, zoom * 1.15);
-                setZoom(nextZoom);
-                scheduleSaveCamera(pan, nextZoom);
-              }}
-              title={t("moodboard.zoomInTooltip")}
-              className="p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
-            >
-              <ZoomIn className="w-4 h-4" />
-            </button>
-            <button
-              onClick={handleFitAll}
-              title={t("moodboard.fitAllTooltip")}
-              className="flex items-center gap-1 px-2 py-0.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-              <span>{t("moodboard.fitAllLabel")}</span>
-            </button>
-            <button
-              onClick={() => {
-                setZoom(1);
-                setPan({ x: 0, y: 0 });
-                scheduleSaveCamera({ x: 0, y: 0 }, 1);
-              }}
-              title={t("moodboard.zoomResetTooltip")}
-              className="px-2 py-0.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition ml-1"
-            >
-              {t("moodboard.zoomResetBtn")}
-            </button>
-          </div>
-        </>
-      )}
+      {/* 上部ツールバー（デスクトップ・モバイル共通化） */}
+      <MoodboardToolbar
+        isCompact={isCompact}
+        boardName={board?.name || ""}
+        itemsCount={items.length}
+        notesCount={notes.length}
+        isRenamingBoard={isRenamingHeaderBoard}
+        boardNameInput={headerBoardNameInput}
+        onStartRenameBoard={() => {
+          setHeaderBoardNameInput(board?.name || "");
+          setIsRenamingHeaderBoard(true);
+        }}
+        onChangeBoardNameInput={setHeaderBoardNameInput}
+        onCommitRenameBoard={handleCommitHeaderRename}
+        onCancelRenameBoard={() => setIsRenamingHeaderBoard(false)}
+        onBackToTimeline={() => setCurrentView("timeline")}
+        onPasteClick={handleToolbarPasteClick}
+        onCreateNote={handleCreateNote}
+        isMultiSelectMode={isMultiSelectMode}
+        onToggleMultiSelectMode={() => setIsMultiSelectMode((prev) => !prev)}
+        onAutoArrange={handleAutoArrange}
+        isExportMenuOpen={isExportMenuOpen}
+        isExporting={isExporting}
+        exportMenuRef={exportMenuRef}
+        onToggleExportMenu={() => setIsExportMenuOpen((prev) => !prev)}
+        exportPopoverContent={!isCompact ? renderExportPopoverMenu() : undefined}
+        zoom={zoom}
+        onZoomOut={() => {
+          const nextZoom = Math.max(0.1, zoom * 0.85);
+          zoomRef.current = nextZoom;
+          setZoom(nextZoom);
+          scheduleSaveCamera(panRef.current, nextZoom);
+        }}
+        onZoomIn={() => {
+          const nextZoom = Math.min(5.0, zoom * 1.15);
+          zoomRef.current = nextZoom;
+          setZoom(nextZoom);
+          scheduleSaveCamera(panRef.current, nextZoom);
+        }}
+        onFitAll={handleFitAll}
+        onZoomReset={() => {
+          zoomRef.current = 1;
+          panRef.current = { x: 0, y: 0 };
+          setZoom(1);
+          setPan({ x: 0, y: 0 });
+          scheduleSaveCamera({ x: 0, y: 0 }, 1);
+        }}
+      />
 
       {/* モバイル時エクスポートメニュー（上部ツールバーの backdrop-blur による fixed 座標基準ズレを防ぐため外側に描画） */}
       {isCompact && renderExportPopoverMenu()}
 
-      {/* 3-A. 選択画像アイテム用アクションバー（画面下中央） */}
+      {/* 3-A. 単一選択画像アイテム用アクションバー（画面下中央） */}
       {selectedItem && (
         <div
+          onPointerDown={(e) => e.stopPropagation()}
           className={`absolute z-50 flex items-center bg-surface/95 backdrop-blur-md rounded-xl border border-border/60 shadow-2xl max-w-[calc(100vw-1rem-var(--sal)-var(--sar))] overflow-x-auto ${
             isCompact ? "gap-1.5 px-2.5 py-1.5" : "gap-3 px-4 py-2"
           }`}
@@ -3320,8 +3779,12 @@ export const MoodboardCanvas: React.FC = () => {
           }}
         >
           <button
-            onClick={() => setIsCropping((c) => !c)}
-            className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition ${
+            disabled={selectedItem.isLocked}
+            onClick={() => {
+              if (selectedItem.isLocked) return;
+              setIsCropping((c) => !c);
+            }}
+            className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition disabled:opacity-40 ${
               isCropping
                 ? "bg-accent text-white shadow-md shadow-accent/30"
                 : "bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textPrimary"
@@ -3341,28 +3804,40 @@ export const MoodboardCanvas: React.FC = () => {
               {Math.round(selectedItem.rotation)}°
             </span>
             <button
+              disabled={selectedItem.isLocked}
               onClick={() => {
+                if (selectedItem.isLocked) return;
                 const nextRot = (selectedItem.rotation + 90) % 360;
-                setItems((prev) =>
-                  prev.map((it) => (it.id === selectedItem.id ? { ...it, rotation: nextRot } : it))
-                );
-                backendApi.updateBoardItem(selectedItem.id, { rotation: nextRot });
+                setItems((prev) => {
+                  const next = prev.map((it) =>
+                    it.id === selectedItem.id ? { ...it, rotation: nextRot } : it
+                  );
+                  itemsRef.current = next;
+                  return next;
+                });
+                backendApi.updateBoardItem(selectedItem.id, { rotation: nextRot }).catch(console.error);
               }}
               title={t("moodboard.rotate90Tooltip")}
-              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
+              className="shrink-0 p-1 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary disabled:opacity-40 transition"
             >
               <RotateCw className="w-3.5 h-3.5" />
             </button>
             {selectedItem.rotation !== 0 && (
               <button
+                disabled={selectedItem.isLocked}
                 onClick={() => {
-                  setItems((prev) =>
-                    prev.map((it) => (it.id === selectedItem.id ? { ...it, rotation: 0 } : it))
-                  );
-                  backendApi.updateBoardItem(selectedItem.id, { rotation: 0 });
+                  if (selectedItem.isLocked) return;
+                  setItems((prev) => {
+                    const next = prev.map((it) =>
+                      it.id === selectedItem.id ? { ...it, rotation: 0 } : it
+                    );
+                    itemsRef.current = next;
+                    return next;
+                  });
+                  backendApi.updateBoardItem(selectedItem.id, { rotation: 0 }).catch(console.error);
                 }}
                 title={t("moodboard.rotationResetTooltip")}
-                className="shrink-0 whitespace-nowrap text-[10px] text-accent hover:underline px-1"
+                className="shrink-0 whitespace-nowrap text-[10px] text-accent hover:underline disabled:opacity-40 px-1"
               >
                 0°
               </button>
@@ -3375,8 +3850,9 @@ export const MoodboardCanvas: React.FC = () => {
             title={t("moodboard.flipGroupTooltip")}
           >
             <button
+              disabled={selectedItem.isLocked}
               onClick={handleToggleFlipH}
-              className={`shrink-0 p-1 rounded transition cursor-pointer ${
+              className={`shrink-0 p-1 rounded transition cursor-pointer disabled:opacity-40 ${
                 selectedItem.flipH
                   ? "bg-accent text-white shadow-xs"
                   : "hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary"
@@ -3386,8 +3862,9 @@ export const MoodboardCanvas: React.FC = () => {
               <FlipHorizontal className="w-3.5 h-3.5" />
             </button>
             <button
+              disabled={selectedItem.isLocked}
               onClick={handleToggleFlipV}
-              className={`shrink-0 p-1 rounded transition cursor-pointer ${
+              className={`shrink-0 p-1 rounded transition cursor-pointer disabled:opacity-40 ${
                 selectedItem.flipV
                   ? "bg-accent text-white shadow-xs"
                   : "hover:bg-surfaceLight/50 text-textSecondary hover:text-textPrimary"
@@ -3425,8 +3902,9 @@ export const MoodboardCanvas: React.FC = () => {
           {/* クリッピング中専用: リセットボタン */}
           {isCropping && (
             <button
+              disabled={selectedItem.isLocked}
               onClick={handleResetCrop}
-              className="shrink-0 whitespace-nowrap flex items-center gap-1 bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary px-2.5 py-1 rounded text-xs transition border border-border/40"
+              className="shrink-0 whitespace-nowrap flex items-center gap-1 bg-surfaceLight/40 hover:bg-surfaceLight/80 text-textSecondary hover:text-textPrimary disabled:opacity-40 px-2.5 py-1 rounded text-xs transition border border-border/40"
               title={t("moodboard.resetCropTooltip")}
             >
               <RotateCcw className="w-3 h-3 shrink-0" />
@@ -3437,10 +3915,17 @@ export const MoodboardCanvas: React.FC = () => {
           <button
             onClick={() => {
               const nextLocked = !selectedItem.isLocked;
-              setItems((prev) =>
-                prev.map((it) => (it.id === selectedItem.id ? { ...it, isLocked: nextLocked } : it))
-              );
-              backendApi.updateBoardItem(selectedItem.id, { isLocked: nextLocked });
+              setItems((prev) => {
+                const next = prev.map((it) =>
+                  it.id === selectedItem.id ? { ...it, isLocked: nextLocked } : it
+                );
+                itemsRef.current = next;
+                return next;
+              });
+              if (nextLocked) {
+                setIsCropping(false);
+              }
+              backendApi.updateBoardItem(selectedItem.id, { isLocked: nextLocked }).catch(console.error);
             }}
             title={selectedItem.isLocked ? t("moodboard.unlockTooltip") : t("moodboard.lockTooltip")}
             className="shrink-0 p-1.5 hover:bg-surfaceLight/50 rounded text-textSecondary hover:text-textPrimary transition"
@@ -3513,24 +3998,56 @@ export const MoodboardCanvas: React.FC = () => {
           </button>
 
           <button
+            disabled={selectedItem.isLocked}
             onClick={() => {
-              backendApi.deleteBoardItem(selectedItem.id).then(() => {
-                setItems((prev) => prev.filter((it) => it.id !== selectedItem.id));
-                setSelectedItemId(null);
-                setIsCropping(false);
-              });
+              if (selectedItem.isLocked) return;
+              backendApi
+                .deleteBoardItem(selectedItem.id)
+                .then(async () => {
+                  setSelectedItemIds([]);
+                  setIsCropping(false);
+                  if (activeBoardId) {
+                    await syncBoardItemsAndGroups(activeBoardId);
+                  } else {
+                    setItems((prev) => prev.filter((it) => it.id !== selectedItem.id));
+                  }
+                  backendApi.getBoards().then(setBoards).catch(() => {});
+                })
+                .catch(console.error);
             }}
             title={t("moodboard.deleteItemTooltip")}
-            className="shrink-0 p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 rounded transition"
+            className="shrink-0 p-1.5 hover:bg-red-500/20 text-textSecondary hover:text-red-400 disabled:opacity-40 rounded transition"
           >
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
       )}
 
+      {/* 3-A2. 複数選択・グループ枠選択時アクションバー（画面下中央） */}
+      <GroupActionBar
+        isCompact={isCompact}
+        selectedItemIds={selectedItemIds}
+        hasUnlockedSelectedItem={hasUnlockedSelectedItem}
+        selectedGroup={selectedGroup}
+        selectedGroupMemberCount={selectedGroupMemberCount}
+        onGroupSelected={() => handleCreateGroup()}
+        onDeleteSelected={handleDeleteSelectedItems}
+        onClearSelection={() => {
+          setSelectedItemIds([]);
+          setIsMultiSelectMode(false);
+        }}
+        onRenameGroup={handleRenameGroup}
+        onChangeGroupColor={handleChangeGroupColor}
+        onToggleGroupLock={handleToggleGroupLock}
+        onBringGroupToFront={(gid) => handleShiftGroupZ(gid, "front")}
+        onSendGroupToBack={(gid) => handleShiftGroupZ(gid, "back")}
+        onUngroup={handleUngroup}
+      />
+
       {/* 3-B. 選択メモ用アクションバー（画面下中央） */}
       {selectedNote && (
         <div
+          onPointerDown={(e) => e.stopPropagation()}
           className={`absolute z-50 flex items-center bg-surface/95 backdrop-blur-md rounded-xl border border-border/60 shadow-2xl max-w-[calc(100vw-1rem-var(--sal)-var(--sar))] overflow-x-auto ${
             isCompact ? "gap-1.5 px-2.5 py-1.5" : "gap-3 px-4 py-2"
           }`}
@@ -3664,7 +4181,7 @@ export const MoodboardCanvas: React.FC = () => {
         </div>
       )}
 
-      {/* 4. キャンバスワールド（アイテム群のトランスフォームコンテナ） */}
+      {/* 4. キャンバスワールド（グループ枠・アイテム群・メモのトランスフォームコンテナ） */}
       <div
         data-canvas-bg="true"
         style={{
@@ -3673,17 +4190,75 @@ export const MoodboardCanvas: React.FC = () => {
         }}
         className="absolute inset-0 z-10 pointer-events-none"
       >
+        {/* グループ枠一覧の描画（低彩度背景・枠線・左上ヘッダバー） */}
+        {groups.map((group) => {
+          const members = items.filter((it) => it.groupId === group.id);
+          const bounds = computeGroupBounds(group, members);
+          if (!bounds) return null;
+
+          const colorStyle = getGroupColorStyle(group.color);
+          const renderZ = computeGroupRenderZIndex(group, members);
+          const isGroupSelected = selectedGroupId === group.id;
+          const isGroupMoveLocked = group.isLocked || members.some((m) => m.isLocked);
+
+          return (
+            <div
+              key={`group-${group.id}`}
+              onPointerDown={(e) => handleGroupPointerDown(e, group)}
+              style={{
+                position: "absolute",
+                left: bounds.x,
+                top: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+                zIndex: renderZ,
+                backgroundColor: colorStyle.fill,
+                borderColor: isGroupSelected ? undefined : colorStyle.border,
+                borderWidth: isGroupSelected ? 2 : 1.5,
+                borderStyle: "solid",
+                touchAction: "none",
+                cursor: isGroupMoveLocked ? "default" : "grab",
+              }}
+              className={`pointer-events-auto rounded-xl select-none overflow-hidden transition-shadow ${
+                isGroupSelected
+                  ? "border-accent ring-2 ring-accent/60 shadow-2xl shadow-accent/15"
+                  : "hover:brightness-110 shadow-sm"
+              }`}
+            >
+              {/* 左上ヘッダバー */}
+              <div
+                style={{
+                  height: GROUP_HEADER_HEIGHT,
+                  backgroundColor: colorStyle.headerBg,
+                  color: colorStyle.headerText,
+                  borderBottom: `1px solid ${colorStyle.border}`,
+                }}
+                className="flex items-center justify-between gap-2 px-3 text-xs font-semibold truncate"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 truncate">
+                  {group.isLocked && <Lock className="w-3 h-3 shrink-0 opacity-80" />}
+                  <span className="truncate">{group.name}</span>
+                  <span className="text-[10px] opacity-65 font-normal shrink-0">
+                    ({members.length})
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
         {items.map((item) => {
-          const isSelected = selectedItemId === item.id;
-          const isCroppingThis = isCropping && isSelected;
+          const isSelected = selectedItemIds.includes(item.id);
+          const isSingleSelected = selectedItemId === item.id;
+          const isCroppingThis = isCropping && isSingleSelected;
           const eff = getEffectiveItemRect(item);
           const visualCrop = getVisualCropRect(eff.crop, item.flipH, item.flipV);
 
           // LOD (Level of Detail) 最適化:
-          // 選択中、クロップ中、またはキャンバスズーム・実効表示サイズが大きい場合は高精細な元画像（rawSrc）をロード。
+          // 単一選択中、クロップ中、またはキャンバスズーム・実効表示サイズが大きい場合は高精細な元画像（rawSrc）をロード。
           // 多数の画像を俯瞰配置している通常時は高速・軽量なサムネイル（thumbUrl）を表示し、メモリ枯渇と描画遅延を防止。
           const shouldLoadFullRes =
-            isSelected ||
+            isSingleSelected ||
             isCroppingThis ||
             zoom * item.scale >= 1.2 ||
             eff.fullWidth * zoom >= 512;
@@ -3708,7 +4283,10 @@ export const MoodboardCanvas: React.FC = () => {
               onPointerDown={(e) => handleItemPointerDown(e, item)}
               onContextMenu={(e) => handleItemContextMenu(e, item)}
               onDoubleClick={() => {
-                setSelectedItemId(item.id);
+                if (item.isLocked) return;
+                setSelectedItemIds([item.id]);
+                setSelectedGroupId(null);
+                setSelectedNoteId(null);
                 setIsCropping(true);
               }}
               style={{
@@ -3816,8 +4394,8 @@ export const MoodboardCanvas: React.FC = () => {
                 </div>
               )}
 
-              {/* 回転ハンドル（上辺中央の上部に配置） */}
-              {isSelected && !item.isLocked && !isCropping && (
+              {/* 回転ハンドル（単一選択時・上辺中央の上部に配置） */}
+              {isSingleSelected && !item.isLocked && !isCropping && (
                 <div
                   className="absolute -top-7 left-1/2 -translate-x-1/2 flex flex-col items-center pointer-events-auto select-none z-20"
                   title={t("moodboard.rotateHandleTooltip")}
@@ -3841,8 +4419,8 @@ export const MoodboardCanvas: React.FC = () => {
                 </div>
               )}
 
-              {/* リサイズハンドル（右下：視覚サイズを維持しつつ擬似要素でタッチ用ヒット領域を拡大） */}
-              {isSelected && !item.isLocked && !isCropping && (
+              {/* リサイズハンドル（単一選択時・右下：視覚サイズを維持しつつ擬似要素でタッチ用ヒット領域を拡大） */}
+              {isSingleSelected && !item.isLocked && !isCropping && (
                 <div
                   onPointerDown={(e) => handleResizeHandlePointerDown(e, item)}
                   style={{ touchAction: "none" }}
@@ -3875,7 +4453,8 @@ export const MoodboardCanvas: React.FC = () => {
                   flushSaveEditingNote();
                 }
                 setSelectedNoteId(note.id);
-                setSelectedItemId(null);
+                setSelectedItemIds([]);
+                setSelectedGroupId(null);
                 setEditingNoteId(note.id);
                 setEditingText(note.text);
                 editingTextRef.current = note.text;
@@ -3921,6 +4500,7 @@ export const MoodboardCanvas: React.FC = () => {
                   <div className="w-full h-full flex flex-col">
                     <textarea
                       autoFocus
+                      data-allow-scroll="true"
                       value={editingText}
                       onMouseDown={(e) => e.stopPropagation()}
                       onChange={(e) => {
@@ -3956,7 +4536,10 @@ export const MoodboardCanvas: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <div className="w-full h-full whitespace-pre-wrap break-words select-none overflow-y-auto">
+                  <div
+                    data-allow-scroll="true"
+                    className="w-full h-full whitespace-pre-wrap break-words select-none overflow-y-auto"
+                  >
                     {note.text || <span className="opacity-40 italic">{t("moodboard.noteEmptyPlaceholder")}</span>}
                   </div>
                 )}
@@ -3978,6 +4561,8 @@ export const MoodboardCanvas: React.FC = () => {
       {/* 5. 画像詳細情報パネル (タイムラインと共通) */}
       {showImageDetail && selectedImageDetail && (
         <div
+          data-allow-scroll="true"
+          onPointerDown={(e) => e.stopPropagation()}
           style={{
             right: "calc(1rem + var(--sar))",
             bottom: "calc(5.5rem + var(--sab))",

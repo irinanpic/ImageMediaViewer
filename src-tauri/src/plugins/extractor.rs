@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "ios"))]
 use std::sync::{Arc, RwLock};
 
@@ -14,6 +15,28 @@ use std::sync::{Arc, RwLock};
 use std::ffi::CString;
 
 use super::manifest::PlatformBinaryConfig;
+
+/// 一時ファイル名の衝突を防ぐためのプロセス内単調増加シーケンス番号
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 外部プロセス起動時にコンソールウィンドウが表示されないよう制御フラグを付与する（Windows向け）
+///
+/// 変更理由: サムネイル生成やメタデータ抽出の裏で実行される CLI プラグインによって
+/// コマンドプロンプトウィンドウが一瞬表示されるちらつきを防ぐため。
+///
+/// @param cmd 設定対象の `std::process::Command`
+pub(crate) fn apply_no_window_flag(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
 
 // -------------------------------------------------------------------------------------------------
 // C-ABI 動的ライブラリシンボル定義（Windows, Linux, macOS, Android対応）
@@ -160,6 +183,8 @@ impl BinaryPluginHost {
                     }
                 );
                 tracing::warn!("{}", err);
+                // 変更理由: ロード失敗を毎回リトライしてI/O・システムコールを浪費しないよう失敗結果をキャッシュする
+                *write_guard = Some(Err(err.clone()));
                 return Err(err);
             }
         };
@@ -169,28 +194,36 @@ impl BinaryPluginHost {
             if let Ok(init_fn) = lib.get::<unsafe extern "C" fn() -> i32>(b"imv_plugin_init") {
                 let init_code = init_fn();
                 if init_code != 0 {
-                    return Err(format!("プラグイン初期化関数がエラーコードを出力しました: {}", init_code));
+                    let err = format!("プラグイン初期化関数がエラーコードを出力しました: {}", init_code);
+                    *write_guard = Some(Err(err.clone()));
+                    return Err(err);
                 }
             }
 
             let extract_metadata = match lib.get::<unsafe extern "C" fn(*const std::os::raw::c_char, *mut u32, *mut u32) -> i32>(b"imv_plugin_extract_metadata") {
                 Ok(sym) => *sym,
                 Err(e) => {
-                    return Err(format!("シンボル 'imv_plugin_extract_metadata' が見つかりません: {}", e));
+                    let err = format!("シンボル 'imv_plugin_extract_metadata' が見つかりません: {}", e);
+                    *write_guard = Some(Err(err.clone()));
+                    return Err(err);
                 }
             };
 
             let extract_preview = match lib.get::<unsafe extern "C" fn(*const std::os::raw::c_char, *mut *mut u8, *mut usize) -> i32>(b"imv_plugin_extract_preview") {
                 Ok(sym) => *sym,
                 Err(e) => {
-                    return Err(format!("シンボル 'imv_plugin_extract_preview' が見つかりません: {}", e));
+                    let err = format!("シンボル 'imv_plugin_extract_preview' が見つかりません: {}", e);
+                    *write_guard = Some(Err(err.clone()));
+                    return Err(err);
                 }
             };
 
             let free_buffer = match lib.get::<unsafe extern "C" fn(*mut u8, usize)>(b"imv_plugin_free_buffer") {
                 Ok(sym) => *sym,
                 Err(e) => {
-                    return Err(format!("シンボル 'imv_plugin_free_buffer' が見つかりません: {}", e));
+                    let err = format!("シンボル 'imv_plugin_free_buffer' が見つかりません: {}", e);
+                    *write_guard = Some(Err(err.clone()));
+                    return Err(err);
                 }
             };
 
@@ -233,9 +266,10 @@ impl BinaryPluginHost {
         // 2. 独立実行バイナリ（CLI）フォールバック
         if let Some(ref exe) = self.exe_path {
             if exe.is_file() {
-                let output = std::process::Command::new(exe)
-                    .arg("metadata")
-                    .arg(path)
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("metadata").arg(path);
+                apply_no_window_flag(&mut cmd);
+                let output = cmd
                     .output()
                     .map_err(|e| format!("プラグインバイナリの実行に失敗 ({}): {}", exe.display(), e))?;
 
@@ -296,10 +330,10 @@ impl BinaryPluginHost {
         if let Some(ref exe) = self.exe_path {
             if exe.is_file() {
                 // まず標準出力パイプ（preview-pipe）を試行
-                let pipe_res = std::process::Command::new(exe)
-                    .arg("preview-pipe")
-                    .arg(path)
-                    .output();
+                let mut pipe_cmd = std::process::Command::new(exe);
+                pipe_cmd.arg("preview-pipe").arg(path);
+                apply_no_window_flag(&mut pipe_cmd);
+                let pipe_res = pipe_cmd.output();
 
                 if let Ok(output) = pipe_res {
                     if output.status.success() && !output.stdout.is_empty() {
@@ -310,20 +344,21 @@ impl BinaryPluginHost {
                 }
 
                 // パイプ非対応時は一時ファイル経由（preview）を試行
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
                 let temp_output = std::env::temp_dir().join(format!(
-                    "imv_plugin_preview_{}_{}.png",
+                    "imv_plugin_preview_{}_{}_{}.png",
                     std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
-                        .unwrap_or(0)
+                        .unwrap_or(0),
+                    seq
                 ));
 
-                let file_res = std::process::Command::new(exe)
-                    .arg("preview")
-                    .arg(path)
-                    .arg(&temp_output)
-                    .status();
+                let mut file_cmd = std::process::Command::new(exe);
+                file_cmd.arg("preview").arg(path).arg(&temp_output);
+                apply_no_window_flag(&mut file_cmd);
+                let file_res = file_cmd.status();
 
                 if let Ok(status) = file_res {
                     if status.success() && temp_output.is_file() {
@@ -521,13 +556,15 @@ pub fn extract_via_command(
         .collect();
     let safe_ext = if safe_ext.is_empty() { "png" } else { &safe_ext };
 
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_output = std::env::temp_dir().join(format!(
-        "imv_ext_{}_{}.{}",
+        "imv_ext_{}_{}_{}.{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0),
+        seq,
         safe_ext
     ));
 
@@ -542,8 +579,10 @@ pub fn extract_via_command(
         );
     }
 
-    let status = std::process::Command::new(&cmd_path)
-        .args(&final_args)
+    let mut cmd = std::process::Command::new(&cmd_path);
+    cmd.args(&final_args);
+    apply_no_window_flag(&mut cmd);
+    let status = cmd
         .status()
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp_output);

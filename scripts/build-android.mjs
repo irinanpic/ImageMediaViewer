@@ -2,7 +2,7 @@ import { spawn, execSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import { cleanAllTargetReadOnly } from "./clean-target-readonly.mjs";
-import { buildAndroidPlugins } from "./build-plugins.mjs";
+import { buildAndroidPlugins, findAndroidHome, findNdkHome } from "./build-plugins.mjs";
 
 /**
  * モバイル版（Android）APK ビルド自動化スクリプト
@@ -13,56 +13,7 @@ import { buildAndroidPlugins } from "./build-plugins.mjs";
  */
 
 /**
- * Android SDK パスを自動探索する
- *
- * @returns {string | null} 検出された Android SDK の絶対パス
- */
-function findAndroidHome() {
-  if (process.env.ANDROID_HOME && fs.existsSync(process.env.ANDROID_HOME)) {
-    return process.env.ANDROID_HOME;
-  }
-  const localAppData = process.env.LOCALAPPDATA;
-  if (localAppData) {
-    const candidate = path.join(localAppData, "Android", "Sdk");
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  const home = process.env.HOME || process.env.USERPROFILE;
-  if (home) {
-    const candidate = path.join(home, "Android", "Sdk");
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-/**
- * Android NDK パスを自動探索する
- *
- * @param {string} androidHome Android SDK のパス
- * @returns {string | null} 検出された NDK の絶対パス
- */
-function findNdkHome(androidHome) {
-  if (process.env.NDK_HOME && fs.existsSync(process.env.NDK_HOME)) {
-    return process.env.NDK_HOME;
-  }
-  if (!androidHome) return null;
-
-  const ndkDir = path.join(androidHome, "ndk");
-  if (fs.existsSync(ndkDir)) {
-    const versions = fs
-      .readdirSync(ndkDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => d.name)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-
-    if (versions.length > 0) {
-      return path.join(ndkDir, versions[0]);
-    }
-  }
-  return null;
-}
-
-/**
- * JDK / JBR (Java Home) パスを自動探索する
+ * JDK / JBR (Java Home) パスを自動探索する（Windows / macOS / Linux 対応）
  *
  * @returns {string | null} 検出された JAVA_HOME の絶対パス
  */
@@ -70,11 +21,40 @@ function findJavaHome() {
   if (process.env.JAVA_HOME && fs.existsSync(process.env.JAVA_HOME)) {
     return process.env.JAVA_HOME;
   }
-  // Android Studio 付属の JBR (Java Runtime) を優先探索
-  const programFiles = process.env["ProgramFiles"];
-  if (programFiles) {
-    const asJbr = path.join(programFiles, "Android", "Android Studio", "jbr");
-    if (fs.existsSync(asJbr)) return asJbr;
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const candidates = [];
+  if (process.platform === "win32") {
+    const programFiles = process.env["ProgramFiles"];
+    if (programFiles) {
+      candidates.push(path.join(programFiles, "Android", "Android Studio", "jbr"));
+    }
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+      path.join(home, "Applications", "Android Studio.app", "Contents", "jbr", "Contents", "Home"),
+      "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+      "/usr/local/opt/openjdk/libexec/openjdk.jdk/Contents/Home"
+    );
+    if (fs.existsSync("/Library/Java/JavaVirtualMachines")) {
+      const jdks = fs
+        .readdirSync("/Library/Java/JavaVirtualMachines")
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const jdk of jdks) {
+        candidates.push(path.join("/Library/Java/JavaVirtualMachines", jdk, "Contents", "Home"));
+      }
+    }
+  } else {
+    candidates.push(
+      "/opt/android-studio/jbr",
+      "/usr/local/android-studio/jbr",
+      path.join(home, "android-studio", "jbr"),
+      "/usr/lib/jvm/default-java",
+      "/usr/lib/jvm/java-21-openjdk-amd64",
+      "/usr/lib/jvm/java-17-openjdk-amd64"
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
   }
   return null;
 }
@@ -257,7 +237,9 @@ async function main() {
           const buildToolsDir = path.join(androidHome, "build-tools");
           let apksigner = null;
           if (fs.existsSync(buildToolsDir)) {
-            const versions = fs.readdirSync(buildToolsDir).sort().reverse();
+            const versions = fs
+              .readdirSync(buildToolsDir)
+              .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
             for (const ver of versions) {
               const candidate = path.join(
                 buildToolsDir,
@@ -279,9 +261,12 @@ async function main() {
                   console.log(`[署名] 未署名 APK を自動署名しています: ${path.basename(signedApk)}`);
                   execSync(
                     `"${apksigner}" sign --ks "${debugKeystore}" --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out "${signedApk}" "${apk}"`,
-                    { stdio: "ignore" }
+                    { stdio: "inherit" }
                   );
-                } catch (_) {}
+                } catch (signErr) {
+                  console.error(`[エラー] apksigner による APK 署名に失敗しました: ${signErr.message}`);
+                  process.exit(1);
+                }
               }
             }
           }
@@ -323,7 +308,9 @@ async function main() {
                   console.log(`  - ${m.trim()}`);
                 }
               }
-            } catch (_) {}
+            } catch (jarErr) {
+              console.warn(`[WARN] APK 内容検証 (jar tf) に失敗しました: ${jarErr.message}`);
+            }
           }
 
           console.log("\n【インストール手順】");

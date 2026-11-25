@@ -11,12 +11,16 @@ import type { PlatformInfo } from "../types/generated/PlatformInfo";
 import type { FailedImageRecord } from "../types/generated/FailedImageRecord";
 import type { LogEntry } from "../types/generated/LogEntry";
 import type {
+  BatchUpdateBoardLayoutPayload,
   Board,
+  BoardGroup,
   BoardItem,
   BoardNote,
+  CreateBoardGroupPayload,
   CreateBoardNotePayload,
   CreateBoardPayload,
   NormalizedCropRect,
+  UpdateBoardGroupPayload,
   UpdateBoardItemPayload,
   UpdateBoardNotePayload,
   UpdateBoardPayload,
@@ -158,16 +162,21 @@ export const backendApi = {
 
   /**
    * 表示範囲（画面内および周辺）の画像ID群をバックエンドの世代管理キューに通知
+   *
+   * 変更理由: Tauri v2 の引数 camelCase 規約（Rust 側 `visible_ids` / `nearby_ids` -> JS 側 `visibleIds` / `nearbyIds`）
+   * と一致させ、パラメータ受け渡し不整合を解消するため。
+   *
    * @param visibleIds 画面内セルID配列
    * @param nearbyIds 周辺セルID配列
+   * @return 世代番号および登録件数の情報
    */
   setViewport: (
     visibleIds: number[],
     nearbyIds: number[]
   ): Promise<{ generation: number; visibleCount: number; nearbyCount: number }> =>
     callIpc<{ generation: number; visibleCount: number; nearbyCount: number }>("set_viewport", {
-      visible_ids: visibleIds,
-      nearby_ids: nearbyIds,
+      visibleIds,
+      nearbyIds,
     }),
 
   /**
@@ -183,10 +192,14 @@ export const backendApi = {
     callIpc<{ success: boolean; resetCount: number }>("rescan_missing_thumbnails"),
 
   /**
-   * サムネイル生成完了・失敗・全体件数・処理中状態を取得
+   * サムネイル生成完了・失敗・全体件数を取得
+   *
+   * 変更理由: バックエンドの `ThumbProgress` 型（`{ done, failed, total }`）と戻り値契約を統一するため。
+   *
+   * @return 完了件数・失敗件数・全体件数
    */
-  getThumbProgress: (): Promise<{ done: number; failed: number; total: number; isGenerating: boolean }> =>
-    callIpc<{ done: number; failed: number; total: number; isGenerating: boolean }>("get_thumb_progress"),
+  getThumbProgress: (): Promise<{ done: number; failed: number; total: number }> =>
+    callIpc<{ done: number; failed: number; total: number }>("get_thumb_progress"),
 
   /**
    * OSのファイルマネージャ（エクスプローラ）でファイルを表示
@@ -458,6 +471,77 @@ export const backendApi = {
    */
   deleteBoardNote: (id: number): Promise<{ success: boolean }> =>
     callIpc<{ success: boolean }>("delete_board_note", { id }),
+
+  /**
+   * 指定ボードに紐づくグループ一覧を取得
+   *
+   * 変更理由: ムードボードのグループ枠・色・Z順・ロック状態をバックエンドから復元するため。
+   *
+   * @param boardId ボードID
+   * @return グループ情報配列
+   */
+  getBoardGroups: (boardId: number): Promise<BoardGroup[]> =>
+    callIpc<BoardGroup[]>("get_board_groups", { boardId }),
+
+  /**
+   * ボード上に新しいグループを作成し、指定アイテムを所属させる
+   *
+   * 変更理由: 複数選択または単一アイテムからのグループ作成を原子的に永続化するため。
+   *
+   * @param boardId ボードID
+   * @param payload グループ名・カラー・初期アイテムID一覧
+   * @return 作成されたグループ情報
+   */
+  createBoardGroup: (boardId: number, payload: CreateBoardGroupPayload): Promise<BoardGroup> =>
+    callIpc<BoardGroup>("create_board_group", { boardId, payload }),
+
+  /**
+   * グループの名前・カラー・Zインデックス・ロック状態を更新
+   *
+   * 変更理由: グループアクションバーからの属性変更をバックエンドへ永続化するため。
+   *
+   * @param id グループID
+   * @param payload 更新ペイロード
+   * @return 更新成否オブジェクト
+   */
+  updateBoardGroup: (id: number, payload: UpdateBoardGroupPayload): Promise<{ success: boolean }> =>
+    callIpc<{ success: boolean }>("update_board_group", { id, payload }),
+
+  /**
+   * グループを削除（所属アイテムの groupId は null へ解除）
+   *
+   * 変更理由: グループ解除操作を永続化するため。
+   *
+   * @param id グループID
+   * @return 削除成否オブジェクト
+   */
+  deleteBoardGroup: (id: number): Promise<{ success: boolean }> =>
+    callIpc<{ success: boolean }>("delete_board_group", { id }),
+
+  /**
+   * 複数ボードアイテムの所属グループを一括変更（または解除）
+   *
+   * 変更理由: コンテキストメニューや操作バーから複数画像の所属グループをまとめて切り替え、
+   * 空になった既存グループの整理もバックエンドに委ねるため。
+   *
+   * @param itemIds 対象ボードアイテムID配列
+   * @param groupId 移動先グループID（グループから外す場合は null）
+   * @return 更新成否オブジェクト
+   */
+  setBoardItemsGroup: (itemIds: number[], groupId: number | null): Promise<{ success: boolean }> =>
+    callIpc<{ success: boolean }>("set_board_items_group", { itemIds, groupId }),
+
+  /**
+   * アイテム・メモ・グループの座標やZインデックス等のレイアウトを一括更新
+   *
+   * 変更理由: 自動並べ替えやグループ単位ドラッグ移動の結果を単一トランザクションで保存し、
+   * 大量の個別IPC呼び出しと中間状態の不整合を回避するため。
+   *
+   * @param payload 更新対象アイテム・メモ・グループ配列
+   * @return 更新成否オブジェクト
+   */
+  batchUpdateBoardLayout: (payload: BatchUpdateBoardLayoutPayload): Promise<{ success: boolean }> =>
+    callIpc<{ success: boolean }>("batch_update_board_layout", { payload }),
 
   /**
    * タイムラインのしおり（ブックマーク）一覧を取得

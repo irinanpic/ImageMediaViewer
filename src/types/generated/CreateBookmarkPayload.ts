@@ -3,4 +3,4 @@
 /**
  * しおり作成ペイロード
  */
-export type CreateBookmarkPayload = { id: string | null, title: string, folderId: number | null, folderName: string | null, sort: string, scrollTop: number, rowIndex: number, imageIndex: number | null, dayLabel: string, createdAt: number | null, };
+export type CreateBookmarkPayload = { id: string | null, title: string, folderId: number | null, folderName: string | null, sort: string, scrollTop: number, rowIndex: number, imageIndex: number | null, imageId: number | null, filePath: string | null, dayLabel: string, createdAt: number | null, };

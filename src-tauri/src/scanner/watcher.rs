@@ -78,7 +78,14 @@ pub fn start_idle_watcher(state: Arc<AppState>) {
                     }
 
                     // 省電力スロットル差分スキャンの実行（is_background = true）
-                    let _ = crate::scanner::scan_folder_core(None, Arc::clone(&state), folder.id, folder.path, true);
+                    let app_handle = state.app_handle.read().ok().and_then(|g| g.clone());
+                    let _ = crate::scanner::scan_folder_core(
+                        app_handle.as_ref(),
+                        Arc::clone(&state),
+                        folder.id,
+                        folder.path,
+                        true,
+                    );
 
                     // 複数フォルダ走査の合間に少し休止
                     thread::sleep(Duration::from_millis(50));
