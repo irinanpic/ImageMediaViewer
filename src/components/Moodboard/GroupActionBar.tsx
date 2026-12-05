@@ -7,6 +7,7 @@ import {
   Layers,
   Lock,
   Pencil,
+  Send,
   Trash2,
   Ungroup,
   Unlock,
@@ -56,6 +57,18 @@ export interface GroupActionBarProps {
   onSendGroupToBack: (groupId: number) => void;
   /** グループを解除するコールバック */
   onUngroup: (groupId: number) => void;
+  /** エクスポート処理実行中かどうか */
+  isExporting?: boolean;
+  /** グループ用「アプリに送る」メニューが開いているかどうか */
+  isGroupSendMenuOpen?: boolean;
+  /** グループ用「アプリに送る」メニュー開閉トグルコールバック */
+  onToggleGroupSendMenu?: () => void;
+  /** 複数選択用「アプリに送る」メニューが開いているかどうか */
+  isSelectionSendMenuOpen?: boolean;
+  /** 複数選択用「アプリに送る」メニュー開閉トグルコールバック */
+  onToggleSelectionSendMenu?: () => void;
+  /** 外部（グループ右クリックメニュー等）からインライングループ名編集を開始するためのトリガーカウンター */
+  renameTriggerTick?: number;
 }
 
 /**
@@ -82,6 +95,12 @@ export const GroupActionBar: React.FC<GroupActionBarProps> = ({
   onBringGroupToFront,
   onSendGroupToBack,
   onUngroup,
+  isExporting = false,
+  isGroupSendMenuOpen = false,
+  onToggleGroupSendMenu,
+  isSelectionSendMenuOpen = false,
+  onToggleSelectionSendMenu,
+  renameTriggerTick,
 }) => {
   const { t } = useTranslation();
   const [isEditingName, setIsEditingName] = useState(false);
@@ -91,6 +110,13 @@ export const GroupActionBar: React.FC<GroupActionBarProps> = ({
     setIsEditingName(false);
     setNameInput(selectedGroup?.name ?? "");
   }, [selectedGroup?.id, selectedGroup?.name]);
+
+  useEffect(() => {
+    if (renameTriggerTick && selectedGroup) {
+      setNameInput(selectedGroup.name);
+      setIsEditingName(true);
+    }
+  }, [renameTriggerTick, selectedGroup]);
 
   // グループ未選択かつ2枚未満選択時は表示しない（全フック評価後に早期リターン）
   if (!selectedGroup && selectedItemIds.length < 2) {
@@ -266,6 +292,29 @@ export const GroupActionBar: React.FC<GroupActionBarProps> = ({
 
         <div className="shrink-0 h-4 w-px bg-border/40" />
 
+        {/* グループをアプリに送る / 出力ボタン */}
+        {onToggleGroupSendMenu && (
+          <button
+            type="button"
+            data-send-menu-trigger="true"
+            disabled={isExporting}
+            onClick={onToggleGroupSendMenu}
+            title={t("moodboard.sendToAppTooltip")}
+            className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium border transition active:scale-95 cursor-pointer disabled:opacity-50 ${
+              isGroupSendMenuOpen
+                ? "bg-accent text-white border-accent shadow-md shadow-accent/25"
+                : "bg-surfaceLight/50 hover:bg-surfaceLight/80 text-textPrimary border-border/60 hover:border-accent"
+            }`}
+          >
+            <Send
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isGroupSendMenuOpen ? "text-white" : "text-accent"
+              }`}
+            />
+            <span>{t("moodboard.sendToAppBtn")}</span>
+          </button>
+        )}
+
         {/* グループ解除ボタン */}
         <button
           type="button"
@@ -303,6 +352,28 @@ export const GroupActionBar: React.FC<GroupActionBarProps> = ({
         <FolderPlus className="w-3.5 h-3.5 shrink-0" />
         <span>{t("moodboard.groupItemsBtn")}</span>
       </button>
+
+      {onToggleSelectionSendMenu && (
+        <button
+          type="button"
+          data-send-menu-trigger="true"
+          disabled={isExporting}
+          onClick={onToggleSelectionSendMenu}
+          title={t("moodboard.sendToAppTooltip")}
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium border transition active:scale-95 cursor-pointer disabled:opacity-50 ${
+            isSelectionSendMenuOpen
+              ? "bg-accent text-white border-accent shadow-md shadow-accent/25"
+              : "bg-surfaceLight/50 hover:bg-surfaceLight/80 text-textPrimary border-border/60 hover:border-accent"
+          }`}
+        >
+          <Send
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isSelectionSendMenuOpen ? "text-white" : "text-accent"
+            }`}
+          />
+          <span>{t("moodboard.sendToAppBtn")}</span>
+        </button>
+      )}
 
       <button
         type="button"

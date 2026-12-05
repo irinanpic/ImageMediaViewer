@@ -54,6 +54,8 @@ export interface BoardItemContextMenuProps {
   flipH?: boolean;
   /** 垂直反転状態 */
   flipV?: boolean;
+  /** 回転角度（度数法） */
+  rotation?: number;
   /** 単一画像ビューア起動コールバック */
   onViewImage?: () => void;
   /** 最前面へ移動コールバック */

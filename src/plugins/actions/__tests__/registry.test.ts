@@ -1052,4 +1052,330 @@ describe("ContextMenuRegistry & Plugins", () => {
       uploadSpy.mockRestore();
     }
   });
+
+  it("createCustomActionPlugin が引用符付き appPath を正規化して openFileWithApp へ渡すこと", async () => {
+    const openSpy = vi
+      .spyOn(backendApi, "openFileWithApp")
+      .mockResolvedValue(undefined);
+    try {
+      const customItem: CustomContextMenuItem = {
+        id: "clip",
+        name: "CLIP STUDIOで開く",
+        appPath:
+          '"C:\\Program Files\\CELSYS\\CLIP STUDIO 1.5\\CLIP STUDIO PAINT\\CLIPStudioPaint.exe"',
+        args: "{path}",
+        targetExtensions: [],
+        enabled: true,
+      };
+      const plugin = createCustomActionPlugin(customItem, 0);
+      await plugin.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+      });
+
+      expect(openSpy).toHaveBeenCalledWith({
+        appPath:
+          "C:\\Program Files\\CELSYS\\CLIP STUDIO 1.5\\CLIP STUDIO PAINT\\CLIPStudioPaint.exe",
+        filePath: dummyJpgDetail.filePath,
+        args: ["{path}"],
+      });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("open_default / custom / dynamic plugin が変換あり時は変換パラメータを転送し、無変換時は従来引数を厳密維持すること", async () => {
+    const openDefaultSpy = vi
+      .spyOn(backendApi, "openFileWithDefaultApp")
+      .mockResolvedValue(undefined);
+    const openAppSpy = vi
+      .spyOn(backendApi, "openFileWithApp")
+      .mockResolvedValue(undefined);
+    const execPluginSpy = vi
+      .spyOn(backendApi, "executePluginAction")
+      .mockResolvedValue(undefined);
+
+    try {
+      const openDefaultAction = builtInActionPlugins.find((p) => p.id === "action.open_default")!;
+      const customAction = createCustomActionPlugin(
+        {
+          id: "clip",
+          name: "Custom App",
+          appPath: "/usr/bin/app",
+          args: "{path}",
+          targetExtensions: [],
+          enabled: true,
+        },
+        0
+      );
+      const dynamicAction = createDynamicPluginAction({
+        id: "action.open_clip_studio",
+        pluginId: "format.clipstudio",
+        name: "CLIP STUDIO PAINTで開く",
+        nameEn: "Open with CLIP STUDIO PAINT",
+        icon: "Palette",
+        order: 20,
+        extensions: ["clip"],
+        command: {
+          windows: [],
+          default: "CLIPStudioPaint",
+          args: ["{path}"],
+        },
+      });
+
+      // 1. 無変換（および0°/360°相当の微小回転・全体クロップ）時は従来通りの引数のみを渡すこと
+      const noopTransform = {
+        crop: { x: 0, y: 0, w: 1, h: 1 },
+        flipH: false,
+        flipV: false,
+        rotation: 360,
+      };
+      await openDefaultAction.execute({ record: dummyRecord, detail: dummyJpgDetail });
+      expect(openDefaultSpy).toHaveBeenCalledWith({ id: 1 });
+
+      openDefaultSpy.mockClear();
+      await openDefaultAction.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+        transform: noopTransform,
+      });
+      expect(openDefaultSpy).toHaveBeenCalledWith({ id: 1 });
+
+      await customAction.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+        transform: noopTransform,
+      });
+      expect(openAppSpy).toHaveBeenCalledWith({
+        appPath: "/usr/bin/app",
+        filePath: dummyJpgDetail.filePath,
+        args: ["{path}"],
+      });
+
+      await dynamicAction.execute({
+        record: dummyClipRecord,
+        detail: dummyClipDetail,
+        transform: noopTransform,
+      });
+      expect(execPluginSpy).toHaveBeenCalledWith({
+        actionId: "action.open_clip_studio",
+        id: 2,
+        path: dummyClipDetail.filePath,
+      });
+
+      // 2. 有効な変換（クロップ＋反転＋回転）時はバックエンドへ転送されること
+      openDefaultSpy.mockClear();
+      openAppSpy.mockClear();
+      execPluginSpy.mockClear();
+
+      const crop = { x: 0.1, y: 0.2, w: 0.5, h: 0.4 };
+      const activeTransform = {
+        crop,
+        flipH: true,
+        flipV: false,
+        rotation: -90,
+      };
+
+      await openDefaultAction.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+        transform: activeTransform,
+      });
+      expect(openDefaultSpy).toHaveBeenCalledWith({
+        id: 1,
+        crop,
+        flipH: true,
+        rotation: 270,
+      });
+
+      await customAction.execute({
+        record: dummyRecord,
+        detail: dummyJpgDetail,
+        transform: activeTransform,
+      });
+      expect(openAppSpy).toHaveBeenCalledWith({
+        appPath: "/usr/bin/app",
+        id: 1,
+        filePath: dummyJpgDetail.filePath,
+        args: ["{path}"],
+        crop,
+        flipH: true,
+        rotation: 270,
+      });
+
+      await dynamicAction.execute({
+        record: dummyClipRecord,
+        detail: dummyClipDetail,
+        transform: activeTransform,
+      });
+      expect(execPluginSpy).toHaveBeenCalledWith({
+        actionId: "action.open_clip_studio",
+        id: 2,
+        path: dummyClipDetail.filePath,
+        crop,
+        flipH: true,
+        rotation: 270,
+      });
+    } finally {
+      openDefaultSpy.mockRestore();
+      openAppSpy.mockRestore();
+      execPluginSpy.mockRestore();
+    }
+  });
+
+  it("回転あり時の copyImageWithToast・ブラウザCanvasフォールバック・executeSimilarImageSearch が正しく動作すること", async () => {
+    const copySpy = vi
+      .spyOn(backendApi, "copyImageToClipboard")
+      .mockResolvedValue(undefined as never);
+    const uploadSpy = vi
+      .spyOn(backendApi, "uploadImageForSimilarSearch")
+      .mockResolvedValue({
+        resultUrl: "https://lens.google.com/search?p=rot123",
+        sharedNatively: false,
+      });
+    const openUrlSpy = vi
+      .spyOn(backendApi, "openSourceUrl")
+      .mockResolvedValue(undefined as never);
+
+    const mockBlob = new Blob(["png-rotated"], { type: "image/png" });
+    const writeSpy = vi.fn().mockResolvedValue(undefined);
+    const saveSpy = vi.fn();
+    const translateSpy = vi.fn();
+    const rotateSpy = vi.fn();
+    const scaleSpy = vi.fn();
+    const drawImageSpy = vi.fn();
+    const restoreSpy = vi.fn();
+    const canvasRef = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        save: saveSpy,
+        translate: translateSpy,
+        rotate: rotateSpy,
+        scale: scaleSpy,
+        drawImage: drawImageSpy,
+        restore: restoreSpy,
+      }),
+      toBlob: (cb: (b: Blob | null) => void) => cb(mockBlob),
+    };
+
+    class MockImage {
+      crossOrigin = "";
+      naturalWidth = 200;
+      naturalHeight = 100;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    const mockDocument = {
+      getElementById: () => null,
+      createElement: (tag: string) => {
+        if (tag === "canvas") {
+          return canvasRef;
+        }
+        return {
+          id: "",
+          className: "",
+          textContent: "",
+          style: { opacity: "1" },
+          remove: vi.fn(),
+        };
+      },
+      body: { appendChild: vi.fn() },
+    };
+
+    class MockClipboardItem {
+      data: Record<string, unknown>;
+      constructor(data: Record<string, unknown>) {
+        this.data = data;
+      }
+    }
+
+    try {
+      const googleLens = DEFAULT_IMAGE_SEARCH_ENGINES.find((e) => e.id === "google_lens")!;
+      const webDetail: ImageDetail = {
+        ...dummyJpgDetail,
+        sourceUrl: "https://example.com/illust/rotated.png",
+      };
+
+      // 1. 回転あり時は urlTemplate をバイパスし、正規化された rotation が渡されること
+      await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja", {
+        rotation: -45,
+      });
+      expect(copySpy).toHaveBeenCalledWith({
+        id: 1,
+        crop: undefined,
+        flipH: false,
+        flipV: false,
+        rotation: 315,
+      });
+      expect(uploadSpy).toHaveBeenCalledWith({
+        id: 1,
+        engineId: "google_lens",
+        pasteUrl: googleLens.pasteUrl,
+        engineName: googleLens.name,
+        locale: "ja",
+        crop: undefined,
+        flipH: false,
+        flipV: false,
+        rotation: 315,
+      });
+      expect(openUrlSpy).toHaveBeenCalledWith("https://lens.google.com/search?p=rot123");
+
+      // 2. 0.005°（無回転扱い）時は urlTemplate 検索に進み rotation が渡されないこと
+      copySpy.mockClear();
+      uploadSpy.mockClear();
+      openUrlSpy.mockClear();
+      await executeSimilarImageSearch(1, 1, webDetail, googleLens, "ja", {
+        rotation: 0.005,
+      });
+      expect(copySpy).toHaveBeenCalledWith(1);
+      expect(uploadSpy).not.toHaveBeenCalled();
+      expect(openUrlSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Canvas フォールバックで 90° 回転時に幅・高さが入れ替わった AABB サイズで回転描画されること
+      copySpy.mockRejectedValueOnce(new Error("native clipboard error"));
+      vi.stubGlobal("document", mockDocument);
+      vi.stubGlobal("Image", MockImage);
+      vi.stubGlobal("ClipboardItem", MockClipboardItem);
+      vi.stubGlobal("navigator", {
+        userAgent: "Linux x86_64",
+        clipboard: { write: writeSpy },
+      });
+
+      await copyImageWithToast({
+        imageId: 1,
+        rev: 1,
+        flipH: true,
+        rotation: 90,
+      });
+
+      // 200x100 を 90° 回転 -> 100x200
+      expect(canvasRef.width).toBe(100);
+      expect(canvasRef.height).toBe(200);
+      expect(translateSpy).toHaveBeenCalledWith(50, 100);
+      expect(rotateSpy).toHaveBeenCalledWith(Math.PI / 2);
+      expect(scaleSpy).toHaveBeenCalledWith(-1, 1);
+      expect(drawImageSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        0,
+        0,
+        200,
+        100,
+        -100,
+        -50,
+        200,
+        100
+      );
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      copySpy.mockRestore();
+      uploadSpy.mockRestore();
+      openUrlSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

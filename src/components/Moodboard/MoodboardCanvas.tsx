@@ -1,14 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronsDown,
   ChevronsUp,
   ChevronDown,
   ChevronUp,
-  Clipboard,
+  ClipboardPaste,
   Crop,
-  Download,
   Edit3,
-  ExternalLink,
   Eye,
   FlipHorizontal,
   FlipVertical,
@@ -16,14 +14,16 @@ import {
   Info,
   Layers,
   Lock,
+  Maximize2,
   Minus,
   MoreVertical,
-  Palette,
   Plus,
   RotateCcw,
   RotateCw,
+  Send,
   StickyNote,
   Trash2,
+  Ungroup,
   Unlock,
   X,
 } from "lucide-react";
@@ -37,7 +37,6 @@ import {
 } from "../../lib/thumbUrl";
 import {
   copyImageWithToast,
-  isPluginIdEnabled,
   showCopyToast,
 } from "../../plugins/actions/registry";
 import { useTranslation } from "../../locales";
@@ -49,7 +48,15 @@ import type { Board, BoardGroup, BoardItem, BoardNote } from "../../types/board"
 import type { ImageDetail } from "../../types/generated/ImageDetail";
 import type { PluginActionDefinition } from "../../types/generated/PluginActionDefinition";
 import { ImageDetailPanel } from "../Common/ImageDetailPanel";
-import { renderMoodboardToPngBytes } from "../../utils/moodboardExporter";
+import {
+  buildExportScopeLabel,
+  collectGroupExportElements,
+  renderMoodboardToPngBytes,
+} from "../../utils/moodboardExporter";
+import {
+  resolveBoardSendAppTargets,
+  type BoardSendAppTarget,
+} from "../../utils/moodboardAppTargets";
 import {
   computeCropUpdateWithPositionCompensation,
   computeResizedItemTransform,
@@ -88,6 +95,17 @@ import {
 } from "../../utils/webDropParser";
 import { MoodboardToolbar } from "./MoodboardToolbar";
 import { GroupActionBar } from "./GroupActionBar";
+import { MoodboardSendMenu, MoodboardSendMenuSections } from "./MoodboardSendMenu";
+
+/**
+ * ムードボードの1枚画像出力および外部アプリ送信の対象スコープ定義
+ *
+ * 変更理由: ボード全体・単一グループ・複数選択範囲の3スコープで同一のエクスポート／送信パイプラインを共有するため。
+ */
+export type MoodboardExportScope =
+  | { kind: "board" }
+  | { kind: "group"; groupId: number }
+  | { kind: "selection"; itemIds: number[] };
 
 /** 付箋メモのカラーパレット定義 */
 const NOTE_COLORS = [
@@ -116,6 +134,8 @@ export const MoodboardCanvas: React.FC = () => {
   const boards = useAppStore((state) => state.boards);
   const setBoards = useAppStore((state) => state.setBoards);
   const openContextMenu = useAppStore((state) => state.openContextMenu);
+  const closeContextMenu = useAppStore((state) => state.closeContextMenu);
+  const openContextMenuSettings = useAppStore((state) => state.openContextMenuSettings);
   const openViewer = useAppStore((state) => state.openViewer);
   const timelineRefreshTick = useAppStore((state) => state.timelineRefreshTick);
   const appSettings = useAppStore((state) => state.appSettings);
@@ -123,17 +143,26 @@ export const MoodboardCanvas: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const exportPopoverRef = useRef<HTMLDivElement>(null);
+  const actionBarSendPopoverRef = useRef<HTMLDivElement>(null);
   const noteMenuRef = useRef<HTMLDivElement>(null);
+  const groupMenuRef = useRef<HTMLDivElement>(null);
+  const canvasMenuRef = useRef<HTMLDivElement>(null);
   const exportBackdropTouchStartedRef = useRef(false);
+  const actionBarBackdropTouchStartedRef = useRef(false);
   const noteBackdropTouchStartedRef = useRef(false);
+  const groupBackdropTouchStartedRef = useRef(false);
+  const canvasBackdropTouchStartedRef = useRef(false);
   const isSpacePressedRef = useRef(false);
   const lastPointerClientPosRef = useRef<{ x: number; y: number } | null>(null);
   const [isExternalFileDragOver, setIsExternalFileDragOver] = useState<boolean>(false);
 
   // 1枚画像エクスポート＆ドローソフト連携用ステート
   const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
+  const [actionBarSendMenuScope, setActionBarSendMenuScope] = useState<"group" | "selection" | null>(null);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportTransparentBg, setExportTransparentBg] = useState<boolean>(false);
+  const [exportIncludeGroupFrame, setExportIncludeGroupFrame] = useState<boolean>(true);
+  const [exportIncludeGroupNotes, setExportIncludeGroupNotes] = useState<boolean>(true);
   const [pluginActions, setPluginActions] = useState<PluginActionDefinition[]>([]);
 
   const [board, setBoard] = useState<Board | null>(null);
@@ -146,6 +175,7 @@ export const MoodboardCanvas: React.FC = () => {
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [selectedNoteId, setSelectedNoteId] = useState<number | null>(null);
   const [isMultiSelectMode, setIsMultiSelectMode] = useState<boolean>(false);
+  const [groupRenameTriggerTick, setGroupRenameTriggerTick] = useState<number>(0);
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState<string>("");
   const [noteContextMenu, setNoteContextMenu] = useState<{
@@ -153,8 +183,25 @@ export const MoodboardCanvas: React.FC = () => {
     y: number;
     noteId: number;
   } | null>(null);
-  // デスクトップ用メモメニュー実寸（クランプ位置の精密計算用）
+  const [groupContextMenu, setGroupContextMenu] = useState<{
+    x: number;
+    y: number;
+    groupId: number;
+  } | null>(null);
+  const [canvasContextMenu, setCanvasContextMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  // デスクトップ用コンテキストメニュー実寸（クランプ位置の精密計算用）
   const [noteMenuMeasuredSize, setNoteMenuMeasuredSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const [groupMenuMeasuredSize, setGroupMenuMeasuredSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const [canvasMenuMeasuredSize, setCanvasMenuMeasuredSize] = useState<{
     width: number;
     height: number;
   } | null>(null);
@@ -326,6 +373,21 @@ export const MoodboardCanvas: React.FC = () => {
     editingTextRef.current = editingText;
   }, [editingText]);
 
+  /**
+   * ボード上のすべてのコンテキストメニュー・送信メニューを一括で閉じる相互排他ヘルパー
+   *
+   * 変更理由: 画像アイテムメニュー・メモメニュー・グループ枠メニュー・キャンバス空白メニュー・
+   * ツールバー／アクションバー送信メニューが同時に開いて重なるのを確実に防ぐため。
+   */
+  const closeAllBoardMenus = useCallback(() => {
+    setIsExportMenuOpen(false);
+    setActionBarSendMenuScope(null);
+    setNoteContextMenu(null);
+    setGroupContextMenu(null);
+    setCanvasContextMenu(null);
+    closeContextMenu();
+  }, [closeContextMenu]);
+
   // ボード・アイテム・メモ・グループデータのロード（キャンセル制御・カメラ上書き防止付き）
   useEffect(() => {
     if (!activeBoardId) {
@@ -346,7 +408,7 @@ export const MoodboardCanvas: React.FC = () => {
     }
 
     setIsRenamingHeaderBoard(false);
-    setNoteContextMenu(null);
+    closeAllBoardMenus();
 
     const runLoad = async () => {
       try {
@@ -391,7 +453,7 @@ export const MoodboardCanvas: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeBoardId, timelineRefreshTick, setBoards]);
+  }, [activeBoardId, timelineRefreshTick, setBoards, closeAllBoardMenus]);
 
   // サイドバー等でのボード名変更を現在表示中のヘッダーにも即時反映する
   useEffect(() => {
@@ -402,20 +464,68 @@ export const MoodboardCanvas: React.FC = () => {
     }
   }, [boards, activeBoardId]);
 
+  // グループ・選択解除時にアクションバー送信メニューを自動クローズ
+  useEffect(() => {
+    if (actionBarSendMenuScope === "group" && selectedGroupId === null) {
+      setActionBarSendMenuScope(null);
+    } else if (actionBarSendMenuScope === "selection" && selectedItemIds.length < 2) {
+      setActionBarSendMenuScope(null);
+    }
+  }, [actionBarSendMenuScope, selectedGroupId, selectedItemIds.length]);
+
   // メモ右クリックメニューの外部クリック／Esc閉じる監視
   useEffect(() => {
     if (!noteContextMenu) return;
-    const closeMenu = () => setNoteContextMenu(null);
+    const handlePointerDown = (e: PointerEvent) => {
+      if (noteMenuRef.current?.contains(e.target as Node)) return;
+      setNoteContextMenu(null);
+    };
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setNoteContextMenu(null);
     };
-    window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("keydown", handleKey);
     return () => {
-      window.removeEventListener("pointerdown", closeMenu);
+      window.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("keydown", handleKey);
     };
   }, [noteContextMenu]);
+
+  // グループ右クリックメニューの外部クリック／Esc閉じる監視
+  useEffect(() => {
+    if (!groupContextMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (groupMenuRef.current?.contains(e.target as Node)) return;
+      setGroupContextMenu(null);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setGroupContextMenu(null);
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [groupContextMenu]);
+
+  // キャンバス空白右クリックメニューの外部クリック／Esc閉じる監視
+  useEffect(() => {
+    if (!canvasContextMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (canvasMenuRef.current?.contains(e.target as Node)) return;
+      setCanvasContextMenu(null);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCanvasContextMenu(null);
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [canvasContextMenu]);
 
   // デスクトップ用メモコンテキストメニューの実寸計測（言語切替や画面リサイズ時の位置ずれ防止）
   useLayoutEffect(() => {
@@ -431,6 +541,36 @@ export const MoodboardCanvas: React.FC = () => {
       prev && prev.width === width && prev.height === height ? prev : { width, height }
     );
   }, [noteContextMenu, isCompact, locale]);
+
+  // デスクトップ用グループコンテキストメニューの実寸計測
+  useLayoutEffect(() => {
+    if (!groupContextMenu || isCompact) {
+      setGroupMenuMeasuredSize(null);
+      return;
+    }
+    const el = groupMenuRef.current;
+    if (!el) return;
+    const width = el.offsetWidth || 288;
+    const height = el.scrollHeight || 420;
+    setGroupMenuMeasuredSize((prev) =>
+      prev && prev.width === width && prev.height === height ? prev : { width, height }
+    );
+  }, [groupContextMenu, isCompact, locale, pluginActions.length, notes.length]);
+
+  // デスクトップ用キャンバスコンテキストメニューの実寸計測
+  useLayoutEffect(() => {
+    if (!canvasContextMenu || isCompact) {
+      setCanvasMenuMeasuredSize(null);
+      return;
+    }
+    const el = canvasMenuRef.current;
+    if (!el) return;
+    const width = el.offsetWidth || 288;
+    const height = el.scrollHeight || 360;
+    setCanvasMenuMeasuredSize((prev) =>
+      prev && prev.width === width && prev.height === height ? prev : { width, height }
+    );
+  }, [canvasContextMenu, isCompact, locale, pluginActions.length, items.length, notes.length]);
 
   // アンマウント時に長押し検知・右ドラッグ抑止タイマーを確実に解放
   useEffect(() => {
@@ -479,9 +619,9 @@ export const MoodboardCanvas: React.FC = () => {
       .getPluginActions()
       .then((defs) => setPluginActions(defs || []))
       .catch(() => {});
-  }, [isExportMenuOpen]);
+  }, [isExportMenuOpen, actionBarSendMenuScope, groupContextMenu, canvasContextMenu]);
 
-  // エクスポートメニュー外クリックでポップオーバーを閉じる
+  // ツールバーエクスポートメニュー外クリック・Escキーでポップオーバーを閉じる
   useEffect(() => {
     if (!isExportMenuOpen) return;
     const handlePointerDownOutside = (e: PointerEvent) => {
@@ -492,9 +632,36 @@ export const MoodboardCanvas: React.FC = () => {
         setIsExportMenuOpen(false);
       }
     };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setIsExportMenuOpen(false);
+    };
     window.addEventListener("pointerdown", handlePointerDownOutside);
-    return () => window.removeEventListener("pointerdown", handlePointerDownOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDownOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
   }, [isExportMenuOpen]);
+
+  // GroupActionBar送信メニュー外クリック・Escキーでポップオーバーを閉じる
+  useEffect(() => {
+    if (!actionBarSendMenuScope) return;
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-send-menu-trigger='true']")) return;
+      if (actionBarSendPopoverRef.current?.contains(target)) return;
+      setActionBarSendMenuScope(null);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActionBarSendMenuScope(null);
+    };
+    window.addEventListener("pointerdown", handlePointerDownOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDownOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [actionBarSendMenuScope]);
 
   // 選択画像アイテムの詳細情報を自動取得（ドラッグ中60fps連打を防ぐため imageId のみに依存）
   useEffect(() => {
@@ -657,9 +824,9 @@ export const MoodboardCanvas: React.FC = () => {
       isDraggingCanvasRef.current = true;
       setIsPanning(true);
       dragStartRef.current = { x: clientX - panRef.current.x, y: clientY - panRef.current.y };
-      setNoteContextMenu(null);
+      closeAllBoardMenus();
     },
-    []
+    [closeAllBoardMenus]
   );
 
   /**
@@ -736,7 +903,7 @@ export const MoodboardCanvas: React.FC = () => {
     (e: React.PointerEvent) => {
       // 2本指ピンチ中は単一ポインターのキャンバスパンをスキップ
       if (isCanvasPinchingRef.current) return;
-      setNoteContextMenu(null);
+      closeAllBoardMenus();
 
       // 右クリックは4px以上のドラッグで視点移動、静止クリックはメニュー用として温存
       if (e.button === 2) {
@@ -783,7 +950,7 @@ export const MoodboardCanvas: React.FC = () => {
         }
       }
     },
-    [beginRightPanCandidate, startCanvasPan, flushSaveEditingNote, isMultiSelectMode]
+    [beginRightPanCandidate, startCanvasPan, flushSaveEditingNote, isMultiSelectMode, closeAllBoardMenus]
   );
 
   /**
@@ -1045,6 +1212,7 @@ export const MoodboardCanvas: React.FC = () => {
       e.stopPropagation?.();
 
       flushSaveEditingNote();
+      closeAllBoardMenus();
       setSelectedItemIds([item.id]);
       setSelectedGroupId(null);
       setSelectedNoteId(null);
@@ -1067,6 +1235,7 @@ export const MoodboardCanvas: React.FC = () => {
           crop: isCropActive(eff.crop) ? eff.crop : null,
           flipH: item.flipH,
           flipV: item.flipV,
+          rotation: item.rotation,
           groupId: item.groupId ?? null,
           availableGroups: groupsRef.current.map((g) => ({
             id: g.id,
@@ -1189,6 +1358,7 @@ export const MoodboardCanvas: React.FC = () => {
     },
     [
       activeBoardId,
+      closeAllBoardMenus,
       flushSaveEditingNote,
       handleCreateGroup,
       openContextMenu,
@@ -1220,7 +1390,7 @@ export const MoodboardCanvas: React.FC = () => {
       if (e.button !== 0 || isCropping) return;
       e.stopPropagation();
 
-      setNoteContextMenu(null);
+      closeAllBoardMenus();
       flushSaveEditingNote();
       setShowImageDetail(false);
       setSelectedGroupId(group.id);
@@ -1245,7 +1415,7 @@ export const MoodboardCanvas: React.FC = () => {
       groupDragStartMembersRef.current = members.map((m) => ({ ...m }));
       groupMoveUpdatesRef.current = [];
     },
-    [isCropping, flushSaveEditingNote, startCanvasPan, beginRightPanCandidate]
+    [isCropping, flushSaveEditingNote, startCanvasPan, beginRightPanCandidate, closeAllBoardMenus]
   );
 
   // アイテムの選択・ドラッグ移動開始
@@ -1271,7 +1441,7 @@ export const MoodboardCanvas: React.FC = () => {
       if (e.button !== 0 || isCropping) return;
       e.stopPropagation();
 
-      setNoteContextMenu(null);
+      closeAllBoardMenus();
       flushSaveEditingNote();
 
       // Shift+クリック / Ctrl(Cmd)+クリック / 複数選択モード時はトグル選択
@@ -1331,7 +1501,7 @@ export const MoodboardCanvas: React.FC = () => {
       };
       currentItemPosRef.current = { x: item.x, y: item.y };
     },
-    [isCropping, flushSaveEditingNote, handleItemContextMenu, startCanvasPan, beginRightPanCandidate]
+    [isCropping, isMultiSelectMode, flushSaveEditingNote, handleItemContextMenu, startCanvasPan, beginRightPanCandidate, closeAllBoardMenus]
   );
 
   /**
@@ -1403,7 +1573,7 @@ export const MoodboardCanvas: React.FC = () => {
       if (e.button !== 0) return;
       e.stopPropagation();
 
-      setNoteContextMenu(null);
+      closeAllBoardMenus();
       if (editingNoteId !== null && editingNoteId !== note.id) {
         flushSaveEditingNote();
       }
@@ -1436,6 +1606,7 @@ export const MoodboardCanvas: React.FC = () => {
           if (editingNoteIdRef.current !== null && editingNoteIdRef.current !== note.id) {
             flushSaveEditingNote();
           }
+          closeAllBoardMenus();
           setSelectedNoteId(note.id);
           setSelectedItemIds([]);
           setSelectedGroupId(null);
@@ -1470,7 +1641,7 @@ export const MoodboardCanvas: React.FC = () => {
       };
       currentNotePosRef.current = { x: note.x, y: note.y };
     },
-    [editingNoteId, flushSaveEditingNote, startCanvasPan, beginRightPanCandidate]
+    [editingNoteId, flushSaveEditingNote, startCanvasPan, beginRightPanCandidate, closeAllBoardMenus]
   );
 
   /**
@@ -1503,47 +1674,61 @@ export const MoodboardCanvas: React.FC = () => {
   );
 
   /**
-   * 新規メモ作成（キャンバス中央に配置）
+   * 新規メモ作成（指定クライアント座標、または省略時はキャンバス中央に配置）
+   *
+   * @param clientPos 配置基準となるクライアント座標（省略可）
    */
-  const handleCreateNote = useCallback(async () => {
-    if (!activeBoardId) return;
-    flushSaveEditingNote();
+  const handleCreateNote = useCallback(
+    async (clientPos?: { x: number; y: number } | null) => {
+      if (!activeBoardId) return;
+      flushSaveEditingNote();
 
-    const container = containerRef.current;
-    const containerWidth = container ? container.clientWidth : 800;
-    const containerHeight = container ? container.clientHeight : 600;
+      const container = containerRef.current;
+      const rect = container?.getBoundingClientRect();
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current || 1;
 
-    // 現在のカメラ中央に配置
-    const centerX = -pan.x / zoom + (containerWidth / 2) / zoom - 120;
-    const centerY = -pan.y / zoom + (containerHeight / 2) / zoom - 80;
+      let noteX: number;
+      let noteY: number;
+      if (clientPos && rect) {
+        noteX = (clientPos.x - rect.left - curPan.x) / curZoom;
+        noteY = (clientPos.y - rect.top - curPan.y) / curZoom;
+      } else {
+        const containerWidth = container ? container.clientWidth : 800;
+        const containerHeight = container ? container.clientHeight : 600;
+        noteX = -curPan.x / curZoom + containerWidth / 2 / curZoom - 120;
+        noteY = -curPan.y / curZoom + containerHeight / 2 / curZoom - 80;
+      }
 
-    try {
-      const initialText = t("moodboard.defaultNoteText");
-      const newNote = await backendApi.createBoardNote({
-        boardId: activeBoardId,
-        text: initialText,
-        x: Math.round(centerX),
-        y: Math.round(centerY),
-        width: 240,
-        height: 160,
-        color: "#fef08a",
-        fontSize: 14,
-      });
-      setNotes((prev) => {
-        const next = [...prev, newNote];
-        notesRef.current = next;
-        return next;
-      });
-      setSelectedItemIds([]);
-      setSelectedGroupId(null);
-      setSelectedNoteId(newNote.id);
-      setEditingNoteId(newNote.id);
-      setEditingText(initialText);
-      editingTextRef.current = initialText;
-    } catch (err) {
-      console.error("メモ作成失敗:", err);
-    }
-  }, [activeBoardId, pan, zoom, flushSaveEditingNote, t]);
+      try {
+        const initialText = t("moodboard.defaultNoteText");
+        const newNote = await backendApi.createBoardNote({
+          boardId: activeBoardId,
+          text: initialText,
+          x: Math.round(noteX),
+          y: Math.round(noteY),
+          width: 240,
+          height: 160,
+          color: "#fef08a",
+          fontSize: 14,
+        });
+        setNotes((prev) => {
+          const next = [...prev, newNote];
+          notesRef.current = next;
+          return next;
+        });
+        setSelectedItemIds([]);
+        setSelectedGroupId(null);
+        setSelectedNoteId(newNote.id);
+        setEditingNoteId(newNote.id);
+        setEditingText(initialText);
+        editingTextRef.current = initialText;
+      } catch (err) {
+        console.error("メモ作成失敗:", err);
+      }
+    },
+    [activeBoardId, flushSaveEditingNote, t]
+  );
 
 
   /**
@@ -2485,6 +2670,7 @@ export const MoodboardCanvas: React.FC = () => {
     (e: React.MouseEvent, note: BoardNote) => {
       e.preventDefault();
       e.stopPropagation();
+      if (suppressNextContextMenuRef.current) return;
       if (noteLongPressTimerRef.current !== null) {
         window.clearTimeout(noteLongPressTimerRef.current);
         noteLongPressTimerRef.current = null;
@@ -2492,6 +2678,7 @@ export const MoodboardCanvas: React.FC = () => {
       if (editingNoteIdRef.current !== null && editingNoteIdRef.current !== note.id) {
         flushSaveEditingNote();
       }
+      closeAllBoardMenus();
       setSelectedNoteId(note.id);
       setSelectedItemIds([]);
       setSelectedGroupId(null);
@@ -2502,7 +2689,63 @@ export const MoodboardCanvas: React.FC = () => {
         noteId: note.id,
       });
     },
-    [flushSaveEditingNote]
+    [flushSaveEditingNote, closeAllBoardMenus]
+  );
+
+  /**
+   * グループ枠の静止右クリックコンテキストメニュー表示
+   *
+   * 変更理由: 右ドラッグ視点移動（4px以上移動）と競合しないよう `suppressNextContextMenuRef` 制御下で
+   * 対象グループを選択状態にし、送信・出力・グループ操作メニューを開くため。
+   *
+   * @param e マウスイベント
+   * @param group 対象グループ
+   */
+  const handleGroupContextMenu = useCallback(
+    (e: React.MouseEvent, group: BoardGroup) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (suppressNextContextMenuRef.current) return;
+
+      flushSaveEditingNote();
+      closeAllBoardMenus();
+      setSelectedGroupId(group.id);
+      setSelectedItemIds([]);
+      setSelectedNoteId(null);
+      setShowImageDetail(false);
+      setGroupContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        groupId: group.id,
+      });
+    },
+    [flushSaveEditingNote, closeAllBoardMenus]
+  );
+
+  /**
+   * キャンバス空白領域の静止右クリックコンテキストメニュー表示
+   *
+   * 変更理由: 要素のない余白での右クリック時にボード全体送信・出力・貼り付け・メモ追加・全体表示を
+   * 素早く呼び出せるようにするため（右ドラッグパン直後や非キャンバス要素上では抑止する）。
+   *
+   * @param e マウスイベント
+   */
+  const handleCanvasContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      if (suppressNextContextMenuRef.current) return;
+      if (e.target !== containerRef.current && !(e.target as HTMLElement).dataset.canvasBg) {
+        return;
+      }
+
+      flushSaveEditingNote();
+      closeAllBoardMenus();
+      setCanvasContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+      });
+    },
+    [flushSaveEditingNote, closeAllBoardMenus]
   );
 
   /**
@@ -2776,187 +3019,283 @@ export const MoodboardCanvas: React.FC = () => {
   );
 
   /**
-   * ツールバーの「貼り付け」ボタン押下時にクリップボードから画像を読み取って配置する
-   */
-  const handleToolbarPasteClick = useCallback(async () => {
-    if (!navigator.clipboard || !navigator.clipboard.read) {
-      await alertDialog(t("moodboard.pasteEmpty"));
-      return;
-    }
-    try {
-      const clipboardItems = await navigator.clipboard.read();
-      for (const item of clipboardItems) {
-        const imgType = item.types.find((type) => type.startsWith("image/"));
-        if (imgType) {
-          const blob = await item.getType(imgType);
-          await handlePasteImageBlob(blob, null);
-          return;
-        }
-      }
-      await alertDialog(t("moodboard.pasteEmpty"));
-    } catch (err: any) {
-      await alertDialog(t("moodboard.pasteFailed", { error: err?.message || String(err) }));
-    }
-  }, [handlePasteImageBlob, t]);
-
-  /**
-   * ボード全体を1枚のPNG画像バイト列としてレンダリングする共通ヘルパー
-   */
-  const buildBoardExportPngBytes = useCallback(async (): Promise<Uint8Array | null> => {
-    if (!board) return null;
-    flushSaveEditingNote();
-    return await renderMoodboardToPngBytes({
-      board,
-      items: itemsRef.current,
-      notes: notesRef.current,
-      groups: groupsRef.current,
-      transparentBg: exportTransparentBg,
-    });
-  }, [board, exportTransparentBg, flushSaveEditingNote]);
-
-  /**
-   * 1. ボード全体を1枚の画像としてOSクリップボードにコピーする
+   * クリップボードから画像を読み取って配置する（ツールバー・キャンバス右クリック共通）
    *
-   * 変更理由: 仕様書§3.4.1に基づき、ムードボードの配置・クロップ・回転・メモを1枚の画像へ統合して
-   * ペイントソフトやブラウザへ直接貼り付けられるようにするため。
+   * @param clientPos 配置基準となるクライアント座標（省略時は現在カーソルまたはキャンバス中央）
    */
-  const handleExportCopyClipboard = useCallback(async () => {
-    if (isExporting || !board) return;
-    setIsExportMenuOpen(false);
-    setIsExporting(true);
-    showCopyToast(t("moodboard.exportRendering"), 1500);
-    try {
-      const pngBytes = await buildBoardExportPngBytes();
-      if (!pngBytes) return;
-
-      let copied = false;
+  const handleToolbarPasteClick = useCallback(
+    async (clientPos?: { x: number; y: number } | null) => {
+      if (!navigator.clipboard || !navigator.clipboard.read) {
+        await alertDialog(t("moodboard.pasteEmpty"));
+        return;
+      }
       try {
-        await backendApi.copyPngBytesToClipboard(pngBytes);
-        copied = true;
-      } catch {
-        // Web/モバイル環境向けのブラウザClipboard APIフォールバック
-        if (
-          typeof navigator !== "undefined" &&
-          navigator.clipboard &&
-          typeof navigator.clipboard.write === "function" &&
-          typeof ClipboardItem !== "undefined"
-        ) {
-          const blob = new Blob([pngBytes.buffer as ArrayBuffer], { type: "image/png" });
-          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-          copied = true;
+        const clipboardItems = await navigator.clipboard.read();
+        for (const item of clipboardItems) {
+          const imgType = item.types.find((type) => type.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            await handlePasteImageBlob(blob, clientPos ?? null);
+            return;
+          }
         }
+        await alertDialog(t("moodboard.pasteEmpty"));
+      } catch (err: any) {
+        await alertDialog(t("moodboard.pasteFailed", { error: err?.message || String(err) }));
       }
+    },
+    [handlePasteImageBlob, t]
+  );
 
-      if (copied) {
-        showCopyToast(t("moodboard.exportCopiedToast"), 3000);
-      } else {
-        throw new Error("Clipboard API unavailable");
-      }
-    } catch (err: any) {
-      await alertDialog(t("moodboard.exportFailed", { error: err?.message || String(err) }));
-    } finally {
-      setIsExporting(false);
-    }
-  }, [isExporting, board, buildBoardExportPngBytes, t]);
+  // 送信先候補一覧（有効なプラグインアクション・カスタム外部アプリ・OS既定アプリ）
+  const boardSendAppTargets = useMemo(
+    () =>
+      resolveBoardSendAppTargets({
+        pluginActions,
+        appSettings,
+        locale,
+        defaultAppLabel: t("moodboard.exportOpenDefaultApp"),
+      }),
+    [pluginActions, appSettings, locale, t]
+  );
 
   /**
-   * 2. ボード全体を1枚のPNGファイルとして保存する
+   * 指定された出力スコープ（ボード全体 / グループ / 複数選択）に対応する描画対象要素と表示ラベルを解決する
    *
-   * 変更理由: 仕様書§3.4.2に基づき、PCでは保存ダイアログで選択したパスへ、
-   * モバイルでは端末のPicturesフォルダ等へ高解像度PNGとして保存できるようにするため。
+   * 変更理由: PNG生成・クリップボードコピー・PNG保存・外部アプリ起動の間でスコープ解釈とラベル生成が
+   * 食い違わないように単一ヘルパーへ集約するため。
+   *
+   * @param scope 出力対象スコープ
+   * @return 対象アイテム・メモ・グループ配列、ファイル名用スコープ名、およびトースト表示用ラベル
    */
-  const handleExportSavePng = useCallback(async () => {
-    if (isExporting || !board) return;
-    setIsExportMenuOpen(false);
-    setIsExporting(true);
-    try {
-      const defaultFileName = `${board.name || "moodboard"}.png`;
-      let targetPath: string | null = null;
-
-      if (!isMobileEnvironment() && isTauriEnvironment()) {
-        const selected = await saveDialog({
-          defaultPath: defaultFileName,
-          filters: [{ name: "PNG Image", extensions: ["png"] }],
+  const resolveExportScopeData = useCallback(
+    (scope: MoodboardExportScope) => {
+      if (scope.kind === "group") {
+        const group = groupsRef.current.find((g) => g.id === scope.groupId);
+        if (!group) {
+          return {
+            items: [] as BoardItem[],
+            notes: [] as BoardNote[],
+            groups: [] as BoardGroup[],
+            scopeName: null as string | null,
+            toastScopeLabel: t("moodboard.defaultGroupName"),
+          };
+        }
+        const collected = collectGroupExportElements({
+          group,
+          items: itemsRef.current,
+          notes: notesRef.current,
+          includeGroupFrame: exportIncludeGroupFrame,
+          includeOverlappingNotes: exportIncludeGroupNotes,
         });
-        if (!selected) {
-          setIsExporting(false);
-          return;
-        }
-        targetPath = typeof selected === "string" ? selected : null;
+        const groupTitle = group.name || t("moodboard.defaultGroupName");
+        return {
+          items: collected.items,
+          notes: collected.notes,
+          groups: collected.groups,
+          scopeName: groupTitle,
+          toastScopeLabel: t("moodboard.sendScopeGroupHeader", { name: groupTitle }),
+        };
       }
 
-      showCopyToast(t("moodboard.exportRendering"), 1500);
-      const pngBytes = await buildBoardExportPngBytes();
-      if (!pngBytes) return;
+      if (scope.kind === "selection") {
+        const idSet = new Set(scope.itemIds);
+        const selectedItems = itemsRef.current.filter((it) => idSet.has(it.id));
+        const selectionLabel = t("moodboard.sendScopeSelectionHeader", {
+          count: selectedItems.length,
+        });
+        return {
+          items: selectedItems,
+          notes: [] as BoardNote[],
+          groups: [] as BoardGroup[],
+          scopeName: selectionLabel,
+          toastScopeLabel: selectionLabel,
+        };
+      }
 
-      const savedPath = await backendApi.saveBoardExportPng({
-        pngBytes,
-        targetPath,
-        defaultFileName,
-      });
-      showCopyToast(t("moodboard.exportSavedToast", { path: savedPath }), 3500);
-    } catch (err: any) {
-      await alertDialog(t("moodboard.exportFailed", { error: err?.message || String(err) }));
-    } finally {
-      setIsExporting(false);
-    }
-  }, [isExporting, board, buildBoardExportPngBytes, t]);
+      return {
+        items: itemsRef.current,
+        notes: notesRef.current,
+        groups: groupsRef.current,
+        scopeName: null as string | null,
+        toastScopeLabel: t("moodboard.sendScopeBoardHeader"),
+      };
+    },
+    [exportIncludeGroupFrame, exportIncludeGroupNotes, t]
+  );
 
   /**
-   * 3. ボード全体を1枚の画像として一時出力し、指定されたドローソフトや外部アプリで直接開く
+   * 指定スコープの要素を1枚のPNG画像バイト列としてレンダリングする共通ヘルパー
    *
-   * 変更理由: 仕様書§3.4.3に基づき、CLIP STUDIO PAINT等の連携プラグインや登録済み外部アプリ、
-   * またはOS既定アプリへ統合画像を直接渡して起動できるようにするため。
+   * @param scope 出力対象スコープ（省略時はボード全体）
+   * @return 生成されたPNGバイト列（対象要素が存在しない場合は `null`）
    */
-  const handleExportOpenInApp = useCallback(
-    async (appTarget: string, appLabel: string, customArgs?: string[]) => {
+  const buildScopedExportPngBytes = useCallback(
+    async (scope: MoodboardExportScope = { kind: "board" }): Promise<Uint8Array | null> => {
+      if (!board) return null;
+      flushSaveEditingNote();
+      const scoped = resolveExportScopeData(scope);
+      if (scoped.items.length === 0 && scoped.notes.length === 0) {
+        return null;
+      }
+      return await renderMoodboardToPngBytes({
+        board,
+        items: scoped.items,
+        notes: scoped.notes,
+        groups: scoped.groups,
+        transparentBg: exportTransparentBg,
+      });
+    },
+    [board, exportTransparentBg, flushSaveEditingNote, resolveExportScopeData]
+  );
+
+  /**
+   * 1. 指定スコープを1枚の画像としてOSクリップボードにコピーする
+   *
+   * 変更理由: ボード全体・単一グループ・複数選択範囲のいずれも同一のクリップボード転送処理と
+   * Web Clipboard フォールバックを共有するため。
+   *
+   * @param scope 出力対象スコープ（省略時はボード全体）
+   */
+  const handleExportCopyClipboard = useCallback(
+    async (scope: MoodboardExportScope = { kind: "board" }) => {
       if (isExporting || !board) return;
-      setIsExportMenuOpen(false);
+      closeAllBoardMenus();
       setIsExporting(true);
       showCopyToast(t("moodboard.exportRendering"), 1500);
       try {
-        const pngBytes = await buildBoardExportPngBytes();
+        const scoped = resolveExportScopeData(scope);
+        const pngBytes = await buildScopedExportPngBytes(scope);
         if (!pngBytes) return;
 
-        await backendApi.openBoardExportInApp({
-          pngBytes,
-          boardName: board.name || "moodboard",
-          appTarget,
-          customArgs,
-        });
-        showCopyToast(t("moodboard.exportOpenedInAppToast", { app: appLabel }), 3000);
+        let copied = false;
+        try {
+          await backendApi.copyPngBytesToClipboard(pngBytes);
+          copied = true;
+        } catch {
+          // Web/モバイル環境向けのブラウザClipboard APIフォールバック
+          if (
+            typeof navigator !== "undefined" &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.write === "function" &&
+            typeof ClipboardItem !== "undefined"
+          ) {
+            const blob = new Blob([pngBytes.buffer as ArrayBuffer], { type: "image/png" });
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+            copied = true;
+          }
+        }
+
+        if (copied) {
+          showCopyToast(
+            scope.kind === "board"
+              ? t("moodboard.exportCopiedToast")
+              : t("moodboard.exportScopeCopiedToast", { scope: scoped.toastScopeLabel }),
+            3000
+          );
+        } else {
+          throw new Error("Clipboard API unavailable");
+        }
       } catch (err: any) {
         await alertDialog(t("moodboard.exportFailed", { error: err?.message || String(err) }));
       } finally {
         setIsExporting(false);
       }
     },
-    [isExporting, board, buildBoardExportPngBytes, t]
+    [isExporting, board, closeAllBoardMenus, resolveExportScopeData, buildScopedExportPngBytes, t]
   );
 
-  // ドローソフト連携メニューに表示する有効なプラグインアクション＆カスタム外部アプリ一覧の算出
-  const enabledPluginTargets = React.useMemo(() => {
-    const enabledList = appSettings?.enabled_plugins ?? ["*", "format.*"];
-    return pluginActions.filter((def) => {
-      if (enabledList.includes(`!${def.id}`)) return false;
-      if (def.pluginId && enabledList.includes(`!${def.pluginId}`)) return false;
-      const isActionOn = isPluginIdEnabled(def.id, enabledList);
-      const isParentOn = def.pluginId
-        ? isPluginIdEnabled(def.pluginId, enabledList)
-        : isPluginIdEnabled("format.*", enabledList);
-      if (!isActionOn && !isParentOn) return false;
-      if (!def.extensions || def.extensions.length === 0) return true;
-      return def.extensions
-        .map((e) => e.toLowerCase().trim().replace(/^\./, ""))
-        .includes("png");
-    });
-  }, [pluginActions, appSettings]);
+  /**
+   * 2. 指定スコープを1枚のPNGファイルとして保存する
+   *
+   * @param scope 出力対象スコープ（省略時はボード全体）
+   */
+  const handleExportSavePng = useCallback(
+    async (scope: MoodboardExportScope = { kind: "board" }) => {
+      if (isExporting || !board) return;
+      closeAllBoardMenus();
+      setIsExporting(true);
+      try {
+        const scoped = resolveExportScopeData(scope);
+        const baseName = buildExportScopeLabel(board.name || "moodboard", scoped.scopeName);
+        const defaultFileName = `${baseName}.png`;
+        let targetPath: string | null = null;
 
-  const enabledCustomAppTargets = React.useMemo(() => {
-    return (appSettings?.custom_context_menu_items ?? []).filter(
-      (item) => item.enabled && item.appPath && item.appPath.trim().length > 0
-    );
-  }, [appSettings]);
+        if (!isMobileEnvironment() && isTauriEnvironment()) {
+          const selected = await saveDialog({
+            defaultPath: defaultFileName,
+            filters: [{ name: "PNG Image", extensions: ["png"] }],
+          });
+          if (!selected) {
+            setIsExporting(false);
+            return;
+          }
+          targetPath = typeof selected === "string" ? selected : null;
+        }
+
+        showCopyToast(t("moodboard.exportRendering"), 1500);
+        const pngBytes = await buildScopedExportPngBytes(scope);
+        if (!pngBytes) return;
+
+        const savedPath = await backendApi.saveBoardExportPng({
+          pngBytes,
+          targetPath,
+          defaultFileName,
+        });
+        showCopyToast(t("moodboard.exportSavedToast", { path: savedPath }), 3500);
+      } catch (err: any) {
+        await alertDialog(t("moodboard.exportFailed", { error: err?.message || String(err) }));
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [isExporting, board, closeAllBoardMenus, resolveExportScopeData, buildScopedExportPngBytes, t]
+  );
+
+  /**
+   * 3. 指定スコープを1枚の画像として一時出力し、指定されたドローソフトや外部アプリで直接開く
+   *
+   * @param target 送信先外部アプリ候補
+   * @param scope 出力対象スコープ（省略時はボード全体）
+   */
+  const handleExportOpenInApp = useCallback(
+    async (target: BoardSendAppTarget, scope: MoodboardExportScope = { kind: "board" }) => {
+      if (isExporting || !board) return;
+      closeAllBoardMenus();
+      setIsExporting(true);
+      showCopyToast(t("moodboard.exportRendering"), 1500);
+      try {
+        const scoped = resolveExportScopeData(scope);
+        const pngBytes = await buildScopedExportPngBytes(scope);
+        if (!pngBytes) return;
+
+        const boardNameWithScope = buildExportScopeLabel(
+          board.name || "moodboard",
+          scoped.scopeName
+        );
+        await backendApi.openBoardExportInApp({
+          pngBytes,
+          boardName: boardNameWithScope,
+          appTarget: target.appTarget,
+          customArgs: target.customArgs,
+        });
+        showCopyToast(
+          scope.kind === "board"
+            ? t("moodboard.exportOpenedInAppToast", { app: target.label })
+            : t("moodboard.exportScopeOpenedInAppToast", {
+                app: target.label,
+                scope: scoped.toastScopeLabel,
+              }),
+          3000
+        );
+      } catch (err: any) {
+        await alertDialog(t("moodboard.exportFailed", { error: err?.message || String(err) }));
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [isExporting, board, closeAllBoardMenus, resolveExportScopeData, buildScopedExportPngBytes, t]
+  );
 
   /**
    * モバイルバックドロップのタップ貫通防止イベントハンドラ群を生成する
@@ -3001,160 +3340,6 @@ export const MoodboardCanvas: React.FC = () => {
     }),
     []
   );
-
-  /**
-   * 1枚画像エクスポートのポップオーバーメニュー描画ヘルパー
-   *
-   * 変更理由: モバイル（isCompact）時は背景バックドロップ付きの全幅近いスクロール可能パネルとして
-   * 画面はみ出しを防止し、デスクトップ時も最大高さと縦スクロールを保証するため。
-   */
-  const renderExportPopoverMenu = () => {
-    if (!isExportMenuOpen) return null;
-
-    const primaryBtnClass = isCompact
-      ? "w-full px-3.5 py-2.5 min-h-[44px] text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-      : "w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50";
-
-    const secondaryBtnClass = isCompact
-      ? "w-full px-3.5 py-2.5 min-h-[44px] text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50"
-      : "w-full px-3 py-1.5 text-left flex items-center gap-2.5 hover:bg-accent hover:text-white transition-colors cursor-pointer disabled:opacity-50";
-
-    const menuItems = (
-      <>
-        {/* 1. クリップボードに1枚画像としてコピー */}
-        <button
-          onClick={handleExportCopyClipboard}
-          disabled={isExporting}
-          className={primaryBtnClass}
-        >
-          <Clipboard className="w-4 h-4 shrink-0 text-accent group-hover:text-white" />
-          <span className="truncate font-medium">{t("moodboard.exportCopyClipboard")}</span>
-        </button>
-
-        {/* 2. PNGファイルとして保存 */}
-        <button
-          onClick={handleExportSavePng}
-          disabled={isExporting}
-          className={primaryBtnClass}
-        >
-          <Download className="w-4 h-4 shrink-0 text-accent" />
-          <span className="truncate font-medium">{t("moodboard.exportSavePng")}</span>
-        </button>
-
-        {/* 3. ドローソフト・外部アプリで開くセクション */}
-        <div className="my-1 border-t border-border/50" />
-        <div className="px-3 py-1 text-[10px] font-semibold text-textSecondary flex items-center gap-1">
-          <Palette className="w-3 h-3 text-accent" />
-          <span>{t("moodboard.exportOpenInAppHeader")}</span>
-        </div>
-
-        {enabledPluginTargets.map((def) => {
-          const englishName =
-            def.nameEn ?? (def as unknown as { name_en?: string | null }).name_en;
-          const label = locale !== "ja" && englishName ? englishName : def.name;
-          return (
-            <button
-              key={`export-plugin-${def.id}`}
-              onClick={() => handleExportOpenInApp(`plugin:${def.id}`, label)}
-              disabled={isExporting}
-              className={secondaryBtnClass}
-            >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
-              <span className="truncate">{label}</span>
-            </button>
-          );
-        })}
-
-        {enabledCustomAppTargets.map((item) => (
-          <button
-            key={`export-custom-${item.id}`}
-            onClick={() =>
-              handleExportOpenInApp(
-                `custom:${item.appPath}`,
-                item.name,
-                item.args ? [item.args] : undefined
-              )
-            }
-            disabled={isExporting}
-            className={secondaryBtnClass}
-          >
-            <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
-            <span className="truncate">{item.name}</span>
-          </button>
-        ))}
-
-        <button
-          onClick={() =>
-            handleExportOpenInApp("default", t("moodboard.exportOpenDefaultApp"))
-          }
-          disabled={isExporting}
-          className={secondaryBtnClass}
-        >
-          <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
-          <span className="truncate">{t("moodboard.exportOpenDefaultApp")}</span>
-        </button>
-
-        {/* 4. 背景透過オプションチェックボックス */}
-        <div className="my-1 border-t border-border/50" />
-        <label
-          className={`px-3 flex items-center gap-2 text-textSecondary hover:text-textPrimary cursor-pointer ${
-            isCompact ? "min-h-[44px] py-2.5 text-xs" : "py-1.5 text-[11px]"
-          }`}
-        >
-          <input
-            type="checkbox"
-            checked={exportTransparentBg}
-            onChange={(e) => setExportTransparentBg(e.target.checked)}
-            className="rounded border-border text-accent focus:ring-accent cursor-pointer"
-          />
-          <span>{t("moodboard.exportTransparentBg")}</span>
-        </label>
-      </>
-    );
-
-    if (isCompact) {
-      return (
-        <>
-          {/* 背景バックドロップ（touchEnd / click で閉じてタップ貫通を防止） */}
-          <div
-            {...createBackdropHandlers(exportBackdropTouchStartedRef, () =>
-              setIsExportMenuOpen(false)
-            )}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]"
-          />
-          <div
-            ref={exportPopoverRef}
-            data-allow-scroll="true"
-            onPointerDown={(e) => e.stopPropagation()}
-            onTouchStart={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              top: "calc(3.75rem + var(--sat))",
-              touchAction: "pan-y",
-            }}
-            className="fixed inset-x-3 z-[51] max-w-md mx-auto bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-sm text-textPrimary select-none animate-in fade-in duration-100 max-h-[70dvh] overflow-y-auto overscroll-contain"
-          >
-            {menuItems}
-          </div>
-        </>
-      );
-    }
-
-    return (
-      <div
-        ref={exportPopoverRef}
-        data-allow-scroll="true"
-        onPointerDown={(e) => e.stopPropagation()}
-        className="absolute top-full right-0 mt-1.5 w-72 bg-surface border border-border rounded-xl shadow-2xl py-1.5 z-50 text-xs text-textPrimary select-none animate-in fade-in duration-100 max-h-[70vh] overflow-y-auto"
-      >
-        {menuItems}
-      </div>
-    );
-  };
 
   // Tauri Webview ドラッグ＆ドロップイベント監視（外部画像ファイルの直接配置・キャンセルガード付き）
   useEffect(() => {
@@ -3329,7 +3514,7 @@ export const MoodboardCanvas: React.FC = () => {
         return;
       }
 
-      // Ctrl + C / Cmd + C で選択中アイテムの画像本体（クロップ・反転反映）をシステムクリップボードへコピー
+      // Ctrl + C / Cmd + C で選択中アイテムの画像本体（クロップ・反転・回転反映）をシステムクリップボードへコピー
       if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C")) {
         if (selectedItemId !== null) {
           const target = itemsRef.current.find((it) => it.id === selectedItemId);
@@ -3342,6 +3527,7 @@ export const MoodboardCanvas: React.FC = () => {
               crop: isCropActive(eff.crop) ? eff.crop : undefined,
               flipH: target.flipH,
               flipV: target.flipV,
+              rotation: target.rotation,
             });
           }
         }
@@ -3521,6 +3707,201 @@ export const MoodboardCanvas: React.FC = () => {
     )
   );
 
+  /**
+   * ボード上の右クリック／長押しメニュー（メモ・グループ・キャンバス）の共通シェル描画ヘルパー
+   *
+   * 変更理由: モバイル時のタップ貫通防止バックドロップ＋ボトムシート枠と、デスクトップ時の
+   * `computeFloatingMenuPosition` 画面端クランプ枠を単一ヘルパーへ統合して重複を排除するため。
+   */
+  const renderBoardMenuShell = (params: {
+    anchor: { x: number; y: number };
+    menuRef: React.RefObject<HTMLDivElement>;
+    measuredSize: { width: number; height: number } | null;
+    defaultWidth: number;
+    defaultHeight: number;
+    desktopWidthClass: string;
+    backdropTouchRef: React.MutableRefObject<boolean>;
+    onClose: () => void;
+    headerIcon: React.ReactNode;
+    headerTitle: string;
+    body: React.ReactNode;
+  }) => {
+    if (isCompact) {
+      return (
+        <div
+          {...createBackdropHandlers(params.backdropTouchRef, params.onClose)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          className="fixed inset-0 z-[9999] bg-black/50 backdrop-blur-[1px] flex items-end justify-center"
+        >
+          <div
+            ref={params.menuRef}
+            data-allow-scroll="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              paddingBottom: "max(0.75rem, var(--sab))",
+              touchAction: "pan-y",
+            }}
+            className="w-full max-w-lg bg-surface border-t border-border rounded-t-2xl shadow-2xl max-h-[75dvh] overflow-y-auto overscroll-contain text-sm text-textPrimary select-none animate-in fade-in duration-100"
+          >
+            <div className="sticky top-0 z-10 bg-surface border-b border-border/50 pt-2 pb-1.5 px-4">
+              <div className="w-10 h-1 rounded-full bg-border mx-auto mb-2" />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-textSecondary min-w-0">
+                  {params.headerIcon}
+                  <span className="truncate">{params.headerTitle}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={params.onClose}
+                  title={t("common.close")}
+                  className="p-2 -mr-2 rounded-full text-textSecondary hover:text-textPrimary hover:bg-surfaceLight/60 transition cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="py-1.5">{params.body}</div>
+          </div>
+        </div>
+      );
+    }
+
+    const metrics = readViewportMetrics();
+    const pos = computeFloatingMenuPosition({
+      anchorX: params.anchor.x,
+      anchorY: params.anchor.y,
+      menuWidth: params.measuredSize?.width ?? params.defaultWidth,
+      menuHeight: params.measuredSize?.height ?? params.defaultHeight,
+      viewportWidth: metrics.viewportWidth,
+      viewportHeight: metrics.viewportHeight,
+      safeArea: metrics.safeArea,
+      isCompact: false,
+    });
+
+    return (
+      <div
+        ref={params.menuRef}
+        data-allow-scroll="true"
+        onPointerDown={(e) => e.stopPropagation()}
+        style={{
+          position: "fixed",
+          left: pos.x,
+          top: pos.y,
+          maxWidth: pos.maxWidth,
+          maxHeight: pos.maxHeight,
+          zIndex: 9999,
+        }}
+        className={`${params.desktopWidthClass} bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-xs text-textPrimary select-none animate-in fade-in duration-100 overflow-y-auto`}
+      >
+        <div className="px-3 py-1 text-[10px] font-semibold text-textSecondary border-b border-border/50 flex items-center gap-1.5 mb-1">
+          {params.headerIcon}
+          <span className="truncate">{params.headerTitle}</span>
+        </div>
+        {params.body}
+      </div>
+    );
+  };
+
+  // 上部ツールバー用（ボード全体）送信・出力メニュー要素
+  const toolbarSendMenu = (
+    <MoodboardSendMenu
+      isOpen={isExportMenuOpen}
+      isCompact={isCompact}
+      isExporting={isExporting}
+      title={t("moodboard.sendScopeBoardHeader")}
+      appTargets={boardSendAppTargets}
+      transparentBg={exportTransparentBg}
+      onChangeTransparentBg={setExportTransparentBg}
+      onSendToApp={(target) => handleExportOpenInApp(target, { kind: "board" })}
+      onCopyClipboard={() => handleExportCopyClipboard({ kind: "board" })}
+      onSavePng={() => handleExportSavePng({ kind: "board" })}
+      onOpenAppSettings={openContextMenuSettings}
+      onClose={() => setIsExportMenuOpen(false)}
+      placement="bottom-right"
+      menuRef={exportPopoverRef}
+      backdropHandlers={createBackdropHandlers(exportBackdropTouchStartedRef, () =>
+        setIsExportMenuOpen(false)
+      )}
+    />
+  );
+
+  // GroupActionBar用（グループ / 複数選択）送信・出力メニュー要素
+  const renderActionBarSendMenu = () => {
+    if (actionBarSendMenuScope === "group" && selectedGroup) {
+      const groupScope: MoodboardExportScope = { kind: "group", groupId: selectedGroup.id };
+      const groupTitle = selectedGroup.name || t("moodboard.defaultGroupName");
+      const overlappingNotes = collectGroupExportElements({
+        group: selectedGroup,
+        items,
+        notes,
+      }).overlappingNoteCount;
+      return (
+        <MoodboardSendMenu
+          isOpen
+          isCompact={isCompact}
+          isExporting={isExporting}
+          title={t("moodboard.sendScopeGroupHeader", { name: groupTitle })}
+          appTargets={boardSendAppTargets}
+          transparentBg={exportTransparentBg}
+          onChangeTransparentBg={setExportTransparentBg}
+          showGroupFrameOption
+          includeGroupFrame={exportIncludeGroupFrame}
+          onChangeIncludeGroupFrame={setExportIncludeGroupFrame}
+          groupNotesCount={overlappingNotes}
+          includeGroupNotes={exportIncludeGroupNotes}
+          onChangeIncludeGroupNotes={setExportIncludeGroupNotes}
+          onSendToApp={(target) => handleExportOpenInApp(target, groupScope)}
+          onCopyClipboard={() => handleExportCopyClipboard(groupScope)}
+          onSavePng={() => handleExportSavePng(groupScope)}
+          onOpenAppSettings={openContextMenuSettings}
+          onClose={() => setActionBarSendMenuScope(null)}
+          placement="top-center"
+          menuRef={actionBarSendPopoverRef}
+          backdropHandlers={createBackdropHandlers(actionBarBackdropTouchStartedRef, () =>
+            setActionBarSendMenuScope(null)
+          )}
+        />
+      );
+    }
+
+    if (actionBarSendMenuScope === "selection" && selectedItemIds.length >= 2) {
+      const selectionScope: MoodboardExportScope = {
+        kind: "selection",
+        itemIds: selectedItemIds,
+      };
+      return (
+        <MoodboardSendMenu
+          isOpen
+          isCompact={isCompact}
+          isExporting={isExporting}
+          title={t("moodboard.sendScopeSelectionHeader", {
+            count: selectedItemIds.length,
+          })}
+          appTargets={boardSendAppTargets}
+          transparentBg={exportTransparentBg}
+          onChangeTransparentBg={setExportTransparentBg}
+          onSendToApp={(target) => handleExportOpenInApp(target, selectionScope)}
+          onCopyClipboard={() => handleExportCopyClipboard(selectionScope)}
+          onSavePng={() => handleExportSavePng(selectionScope)}
+          onOpenAppSettings={openContextMenuSettings}
+          onClose={() => setActionBarSendMenuScope(null)}
+          placement="top-center"
+          menuRef={actionBarSendPopoverRef}
+          backdropHandlers={createBackdropHandlers(actionBarBackdropTouchStartedRef, () =>
+            setActionBarSendMenuScope(null)
+          )}
+        />
+      );
+    }
+
+    return null;
+  };
+
   return (
     <div
       ref={containerRef}
@@ -3539,7 +3920,7 @@ export const MoodboardCanvas: React.FC = () => {
           }
         }
       }}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={handleCanvasContextMenu}
       onDragOver={(e) => {
         // ファイルまたはURL、HTML等のドラッグを受け入れ
         if (
@@ -3728,16 +4109,28 @@ export const MoodboardCanvas: React.FC = () => {
         onCommitRenameBoard={handleCommitHeaderRename}
         onCancelRenameBoard={() => setIsRenamingHeaderBoard(false)}
         onBackToTimeline={() => setCurrentView("timeline")}
-        onPasteClick={handleToolbarPasteClick}
-        onCreateNote={handleCreateNote}
+        onPasteClick={() => handleToolbarPasteClick()}
+        onCreateNote={() => handleCreateNote()}
         isMultiSelectMode={isMultiSelectMode}
         onToggleMultiSelectMode={() => setIsMultiSelectMode((prev) => !prev)}
         onAutoArrange={handleAutoArrange}
         isExportMenuOpen={isExportMenuOpen}
         isExporting={isExporting}
         exportMenuRef={exportMenuRef}
-        onToggleExportMenu={() => setIsExportMenuOpen((prev) => !prev)}
-        exportPopoverContent={!isCompact ? renderExportPopoverMenu() : undefined}
+        onToggleExportMenu={() => {
+          setIsExportMenuOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              setActionBarSendMenuScope(null);
+              setNoteContextMenu(null);
+              setGroupContextMenu(null);
+              setCanvasContextMenu(null);
+              closeContextMenu();
+            }
+            return next;
+          });
+        }}
+        exportPopoverContent={!isCompact ? toolbarSendMenu : undefined}
         zoom={zoom}
         onZoomOut={() => {
           const nextZoom = Math.max(0.1, zoom * 0.85);
@@ -3762,7 +4155,7 @@ export const MoodboardCanvas: React.FC = () => {
       />
 
       {/* モバイル時エクスポートメニュー（上部ツールバーの backdrop-blur による fixed 座標基準ズレを防ぐため外側に描画） */}
-      {isCompact && renderExportPopoverMenu()}
+      {isCompact && toolbarSendMenu}
 
       {/* 3-A. 単一選択画像アイテム用アクションバー（画面下中央） */}
       {selectedItem && (
@@ -4042,7 +4435,40 @@ export const MoodboardCanvas: React.FC = () => {
         onBringGroupToFront={(gid) => handleShiftGroupZ(gid, "front")}
         onSendGroupToBack={(gid) => handleShiftGroupZ(gid, "back")}
         onUngroup={handleUngroup}
+        isExporting={isExporting}
+        isGroupSendMenuOpen={actionBarSendMenuScope === "group"}
+        onToggleGroupSendMenu={() => {
+          setActionBarSendMenuScope((prev) => {
+            const next = prev === "group" ? null : "group";
+            if (next) {
+              setIsExportMenuOpen(false);
+              setNoteContextMenu(null);
+              setGroupContextMenu(null);
+              setCanvasContextMenu(null);
+              closeContextMenu();
+            }
+            return next;
+          });
+        }}
+        isSelectionSendMenuOpen={actionBarSendMenuScope === "selection"}
+        onToggleSelectionSendMenu={() => {
+          setActionBarSendMenuScope((prev) => {
+            const next = prev === "selection" ? null : "selection";
+            if (next) {
+              setIsExportMenuOpen(false);
+              setNoteContextMenu(null);
+              setGroupContextMenu(null);
+              setCanvasContextMenu(null);
+              closeContextMenu();
+            }
+            return next;
+          });
+        }}
+        renameTriggerTick={groupRenameTriggerTick}
       />
+
+      {/* GroupActionBar用送信メニュー（backdrop-blur / overflow-x-auto 外側で描画しクリップや位置ズレを防止） */}
+      {renderActionBarSendMenu()}
 
       {/* 3-B. 選択メモ用アクションバー（画面下中央） */}
       {selectedNote && (
@@ -4205,6 +4631,7 @@ export const MoodboardCanvas: React.FC = () => {
             <div
               key={`group-${group.id}`}
               onPointerDown={(e) => handleGroupPointerDown(e, group)}
+              onContextMenu={(e) => handleGroupContextMenu(e, group)}
               style={{
                 position: "absolute",
                 left: bounds.x,
@@ -4694,87 +5121,223 @@ export const MoodboardCanvas: React.FC = () => {
           </>
         );
 
-        // モバイル時は画面下端のボトムシートで表示（touchEnd / click で閉じてイベント貫通を抑止）
-        if (isCompact) {
-          return (
-            <div
-              {...createBackdropHandlers(noteBackdropTouchStartedRef, () =>
-                setNoteContextMenu(null)
-              )}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              }}
-              className="fixed inset-0 z-[9999] bg-black/50 backdrop-blur-[1px] flex items-end justify-center"
-            >
-              <div
-                onPointerDown={(e) => e.stopPropagation()}
-                onTouchStart={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-                style={{
-                  paddingBottom: "max(0.75rem, var(--sab))",
-                  touchAction: "pan-y",
-                }}
-                className="w-full max-w-lg bg-surface border-t border-border rounded-t-2xl shadow-2xl max-h-[70dvh] overflow-y-auto overscroll-contain text-sm text-textPrimary select-none animate-in fade-in duration-100"
-              >
-                {/* ドラッグハンドル装飾・固定ヘッダー */}
-                <div className="sticky top-0 z-10 bg-surface border-b border-border/50 pt-2 pb-1.5 px-4">
-                  <div className="w-10 h-1 rounded-full bg-border mx-auto mb-2" />
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-textSecondary">
-                      <StickyNote className="w-3.5 h-3.5 text-accent" />
-                      <span>{t("moodboard.noteContextMenuHeader")}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setNoteContextMenu(null)}
-                      title={t("common.close")}
-                      className="p-2 -mr-2 rounded-full text-textSecondary hover:text-textPrimary hover:bg-surfaceLight/60 transition cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-                <div className="py-1.5">{renderMenuBody()}</div>
-              </div>
-            </div>
-          );
-        }
-
-        // デスクトップ時はビューポート・セーフエリア制約を用いて安全に画面内クランプ
-        const metrics = readViewportMetrics();
-        const pos = computeFloatingMenuPosition({
-          anchorX: noteContextMenu.x,
-          anchorY: noteContextMenu.y,
-          menuWidth: noteMenuMeasuredSize?.width ?? 208,
-          menuHeight: noteMenuMeasuredSize?.height ?? 320,
-          viewportWidth: metrics.viewportWidth,
-          viewportHeight: metrics.viewportHeight,
-          safeArea: metrics.safeArea,
-          isCompact: false,
+        return renderBoardMenuShell({
+          anchor: { x: noteContextMenu.x, y: noteContextMenu.y },
+          menuRef: noteMenuRef,
+          measuredSize: noteMenuMeasuredSize,
+          defaultWidth: 208,
+          defaultHeight: 320,
+          desktopWidthClass: "w-52",
+          backdropTouchRef: noteBackdropTouchStartedRef,
+          onClose: () => setNoteContextMenu(null),
+          headerIcon: <StickyNote className={`${isCompact ? "w-3.5 h-3.5" : "w-3 h-3"} text-accent shrink-0`} />,
+          headerTitle: t("moodboard.noteContextMenuHeader"),
+          body: renderMenuBody(),
         });
+      })()}
 
-        return (
-          <div
-            ref={noteMenuRef}
-            onPointerDown={(e) => e.stopPropagation()}
-            style={{
-              position: "fixed",
-              left: pos.x,
-              top: pos.y,
-              maxWidth: pos.maxWidth,
-              maxHeight: pos.maxHeight,
-              zIndex: 9999,
-            }}
-            className="w-52 bg-surface border border-border rounded-xl shadow-2xl py-1.5 text-xs text-textPrimary select-none animate-in fade-in duration-100 overflow-y-auto"
-          >
-            <div className="px-3 py-1 text-[10px] font-semibold text-textSecondary border-b border-border/50 flex items-center gap-1.5 mb-1">
-              <StickyNote className="w-3 h-3 text-accent" />
-              <span>{t("moodboard.noteContextMenuHeader")}</span>
-            </div>
-            {renderMenuBody()}
-          </div>
-        );
+      {/* 7. グループ枠右クリックコンテキストメニュー */}
+      {groupContextMenu && (() => {
+        const targetGroup = groups.find((g) => g.id === groupContextMenu.groupId);
+        if (!targetGroup) return null;
+
+        const groupScope: MoodboardExportScope = { kind: "group", groupId: targetGroup.id };
+        const groupTitle = targetGroup.name || t("moodboard.defaultGroupName");
+        const overlappingNotes = collectGroupExportElements({
+          group: targetGroup,
+          items,
+          notes,
+        }).overlappingNoteCount;
+
+        const actionBtnClass = isCompact
+          ? "w-full min-h-[44px] px-4 py-2.5 text-left flex items-center gap-3 hover:bg-accent hover:text-white transition cursor-pointer"
+          : "w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer";
+        const iconClass = isCompact ? "w-4 h-4 shrink-0" : "w-3.5 h-3.5 shrink-0";
+
+        return renderBoardMenuShell({
+          anchor: { x: groupContextMenu.x, y: groupContextMenu.y },
+          menuRef: groupMenuRef,
+          measuredSize: groupMenuMeasuredSize,
+          defaultWidth: 288,
+          defaultHeight: 420,
+          desktopWidthClass: "w-72",
+          backdropTouchRef: groupBackdropTouchStartedRef,
+          onClose: () => setGroupContextMenu(null),
+          headerIcon: <Layers className={`${isCompact ? "w-3.5 h-3.5" : "w-3 h-3"} text-accent shrink-0`} />,
+          headerTitle: t("moodboard.sendScopeGroupHeader", { name: groupTitle }),
+          body: (
+            <>
+              <MoodboardSendMenuSections
+                isCompact={isCompact}
+                isExporting={isExporting}
+                appTargets={boardSendAppTargets}
+                transparentBg={exportTransparentBg}
+                onChangeTransparentBg={setExportTransparentBg}
+                showGroupFrameOption
+                includeGroupFrame={exportIncludeGroupFrame}
+                onChangeIncludeGroupFrame={setExportIncludeGroupFrame}
+                groupNotesCount={overlappingNotes}
+                includeGroupNotes={exportIncludeGroupNotes}
+                onChangeIncludeGroupNotes={setExportIncludeGroupNotes}
+                onSendToApp={(target) => handleExportOpenInApp(target, groupScope)}
+                onCopyClipboard={() => handleExportCopyClipboard(groupScope)}
+                onSavePng={() => handleExportSavePng(groupScope)}
+                onOpenAppSettings={openContextMenuSettings}
+                onClose={() => setGroupContextMenu(null)}
+              />
+              <div className="my-1 border-t border-border/50" />
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupContextMenu(null);
+                  setSelectedGroupId(targetGroup.id);
+                  setGroupRenameTriggerTick((n) => n + 1);
+                }}
+                className={actionBtnClass}
+              >
+                <Edit3 className={iconClass} />
+                <span>{t("moodboard.groupMenuRename")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleToggleGroupLock(targetGroup.id);
+                  setGroupContextMenu(null);
+                }}
+                className={actionBtnClass}
+              >
+                {targetGroup.isLocked ? (
+                  <Unlock className={iconClass} />
+                ) : (
+                  <Lock className={iconClass} />
+                )}
+                <span>
+                  {targetGroup.isLocked
+                    ? t("moodboard.unlockTooltip")
+                    : t("moodboard.lockTooltip")}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleShiftGroupZ(targetGroup.id, "front");
+                  setGroupContextMenu(null);
+                }}
+                className={actionBtnClass}
+              >
+                <ChevronsUp className={iconClass} />
+                <span>{t("moodboard.bringGroupToFrontTooltip")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleShiftGroupZ(targetGroup.id, "back");
+                  setGroupContextMenu(null);
+                }}
+                className={actionBtnClass}
+              >
+                <ChevronsDown className={iconClass} />
+                <span>{t("moodboard.sendGroupToBackTooltip")}</span>
+              </button>
+              <div className="my-1 border-t border-border/50" />
+              <button
+                type="button"
+                disabled={targetGroup.isLocked}
+                onClick={() => {
+                  handleUngroup(targetGroup.id);
+                  setGroupContextMenu(null);
+                }}
+                className={`${
+                  isCompact
+                    ? "w-full min-h-[44px] px-4 py-2.5 text-left flex items-center gap-3"
+                    : "w-full px-3 py-1.5 text-left flex items-center gap-2"
+                } text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 transition cursor-pointer`}
+              >
+                <Ungroup className={iconClass} />
+                <span>{t("moodboard.ungroupBtn")}</span>
+              </button>
+            </>
+          ),
+        });
+      })()}
+
+      {/* 8. キャンバス空白領域右クリックコンテキストメニュー */}
+      {canvasContextMenu && (() => {
+        const hasElements = items.length > 0 || notes.length > 0;
+        const actionBtnClass = isCompact
+          ? "w-full min-h-[44px] px-4 py-2.5 text-left flex items-center gap-3 hover:bg-accent hover:text-white transition cursor-pointer"
+          : "w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-accent hover:text-white transition cursor-pointer";
+        const iconClass = isCompact ? "w-4 h-4 shrink-0 text-accent" : "w-3.5 h-3.5 shrink-0 text-accent";
+
+        return renderBoardMenuShell({
+          anchor: { x: canvasContextMenu.x, y: canvasContextMenu.y },
+          menuRef: canvasMenuRef,
+          measuredSize: canvasMenuMeasuredSize,
+          defaultWidth: 288,
+          defaultHeight: hasElements ? 420 : 180,
+          desktopWidthClass: "w-72",
+          backdropTouchRef: canvasBackdropTouchStartedRef,
+          onClose: () => setCanvasContextMenu(null),
+          headerIcon: <Send className={`${isCompact ? "w-3.5 h-3.5" : "w-3 h-3"} text-accent shrink-0`} />,
+          headerTitle: t("moodboard.canvasMenuHeader"),
+          body: (
+            <>
+              {hasElements && (
+                <>
+                  <MoodboardSendMenuSections
+                    isCompact={isCompact}
+                    isExporting={isExporting}
+                    appTargets={boardSendAppTargets}
+                    transparentBg={exportTransparentBg}
+                    onChangeTransparentBg={setExportTransparentBg}
+                    onSendToApp={(target) => handleExportOpenInApp(target, { kind: "board" })}
+                    onCopyClipboard={() => handleExportCopyClipboard({ kind: "board" })}
+                    onSavePng={() => handleExportSavePng({ kind: "board" })}
+                    onOpenAppSettings={openContextMenuSettings}
+                    onClose={() => setCanvasContextMenu(null)}
+                    appHeaderLabel={`${t("moodboard.sendScopeBoardHeader")} — ${t("moodboard.exportOpenInAppHeader")}`}
+                  />
+                  <div className="my-1 border-t border-border/50" />
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const pos = { x: canvasContextMenu.x, y: canvasContextMenu.y };
+                  setCanvasContextMenu(null);
+                  handleToolbarPasteClick(pos);
+                }}
+                className={actionBtnClass}
+              >
+                <ClipboardPaste className={iconClass} />
+                <span>{t("moodboard.pasteBtn")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pos = { x: canvasContextMenu.x, y: canvasContextMenu.y };
+                  setCanvasContextMenu(null);
+                  handleCreateNote(pos);
+                }}
+                className={actionBtnClass}
+              >
+                <StickyNote className={iconClass} />
+                <span>{t("moodboard.addNoteBtn")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCanvasContextMenu(null);
+                  handleFitAll();
+                }}
+                className={actionBtnClass}
+              >
+                <Maximize2 className={iconClass} />
+                <span>{t("moodboard.fitAllLabel")}</span>
+              </button>
+            </>
+          ),
+        });
       })()}
     </div>
   );

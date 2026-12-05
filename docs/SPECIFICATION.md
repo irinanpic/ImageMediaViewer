@@ -11,7 +11,7 @@
 
 ### 1.2 コア設計思想
 1. **自動処理における元画像ファイルの非破壊保護 (Read-Only Guarantee)**:
-   * フォルダ走査、サムネイル生成、タイムライン・ビューア閲覧、ムードボードでのクロップ・反転等の自動処理および表示操作では、元画像ファイルへの書き込み、変更、移動、削除を行いません。
+   * フォルダ走査、サムネイル生成、タイムライン・ビューア閲覧、ムードボードでのクロップ・反転・回転等の自動処理および表示操作では、元画像ファイルへの書き込み、変更、移動、削除を行いません。
    * アプリが自動書き込みを行うのは、SQLite カタログデータベース（`catalog.db`）、サムネイル専用キャッシュデータベース（`thumbnails.db`）、設定・ログファイル、およびムードボードへ直接貼り付け・保存されたデータのみです。
    * 例外として、コンテキストメニューからユーザーが明示的に「ゴミ箱へ移動」（Android では「端末から削除」）を選択し、確認ダイアログで承認した場合に限り、対象ファイルを削除します。
 2. **カタログ・サムネイルの再生成可能性**:
@@ -198,9 +198,13 @@
   * **右クリックメニュー＆アクションバー「画像を表示」 (単一画像ビューア起動)**:
     * ムードボード上の画像アイテムの右クリックメニュー先頭、および下部アクションバーに「画像を表示 (View Image)」を搭載。
     * タイムラインの前後移動（◀/▶や枚数カウンタ）を伴わない単一画像モード（`activeImageIndex = null`）で全画面詳細ビューア（`ImageViewerModal`）を起動し、対象画像のみを原寸・高倍率ズーム・回転・反転・右クリック連携付きで確認可能。
-* **F-30C 1枚画像合成エクスポート＆外部ドローソフト連携 (`moodboardExporter.ts`)**:
-  * ボード上に配置されたすべての画像（非破壊クロップ・反転・回転を反映）、付箋メモ、およびグループ枠（低彩度角丸背景・枠線・ヘッダータイトルを所属メンバーの背面に描画し、外接 AABB をグループ枠外周まで自動拡張）を 1 枚の PNG 画像として Canvas 合成出力。
-  * 「クリップボードに1枚画像としてコピー」「PNGファイルとして保存...」「ドローソフトで開く（有効プラグイン・カスタムアプリ・OS既定アプリ）」および「背景を透過にする」オプションに対応。
+* **F-30C 1枚画像合成エクスポート＆外部ドローソフト連携 (`moodboardExporter.ts`, `moodboardAppTargets.ts`, `MoodboardSendMenu.tsx`)**:
+  * **3スコープ出力対応（ボード全体・単一グループ・複数選択範囲）**:
+    * 上部ツールバー（「アプリに送る / 出力」）、`GroupActionBar`（グループ選択時および 2 枚以上選択時の「アプリに送る」）、グループ枠右クリックメニュー、およびキャンバス空白領域右クリックメニューから、**ボード全体**・**単一グループ**・**複数選択範囲**を 1 枚の PNG 画像として Canvas 合成出力し、外部アプリ送信・クリップボードコピー・PNG ファイル保存を実行可能。
+  * **見えている状態の高品質合成描画**: 対象範囲の画像（非破壊クロップ・反転・回転を反映）、付箋メモ、およびグループ枠（低彩度角丸背景・枠線・ヘッダータイトルを所属メンバーの背面に描画し、外接 AABB をグループ枠外周まで自動拡張）を合成。
+  * **グループ出力オプション**: 単一グループ出力時は「グループ枠・タイトルを含める」および「重なりメモを含める（グループ枠内に中心が含まれるメモが 1 件以上ある場合）」の切り替えに対応（いずれもデフォルト ON）。
+  * **送信先候補解決 (`moodboardAppTargets.ts`) & 一時出力自動掃除**: 送信先一覧では外部起動コマンド定義（`command`）を持つ有効プラグイン（`format.clipstudio` 等の CLIP STUDIO PAINT 連携を含む）、有効な登録済みカスタム外部アプリ、および OS 既定アプリを統一提示。`open_board_export_in_app` が `data_dir/moodboard_exports/` へ書き出す一時 PNG は最新 50 件超過分を自動クリーンアップ。
+  * 「背景を透過にする」オプションに対応。
 
 ### 3.6 システム・ライフサイクル管理
 * **F-31 ウィンドウ状態の復元**:
@@ -274,15 +278,20 @@
   * **CLIP STUDIO PAINT 外部起動連携**: マニフェスト内アクション定義（`action.open_clip_studio`）と汎用プラグインアクション実行基盤（`execute_plugin_action`）を通じて、本体側に固有コマンドを持つことなく `.clip` ファイルを直接開く操作をサポート。
 * **F-42 カスタム右クリックコンテキストメニュー（タイムライン・ビューワ・ムードボード対応）および外部アプリ連携**:
   * タイムライングリッドの画像セル（`GridCell`）、詳細画像ビューア（`ImageViewerModal`）、および**ムードボード上の画像アイテム（`MoodboardCanvas`）**上での右クリック（モバイル長押し）によるフローティングコンテキストメニュー表示。
-  * **ムードボード専用コンテキスト操作セクション**: ムードボード上の画像アイテムを右クリックした際は、共通のファイル・プラグイン連携メニューに加えて、ムードボード専用の操作項目（グループに追加［既存グループ一覧サブメニュー］、この画像からグループを作成、所属時のグループから外す、最前面へ移動、最背面へ移動、左右反転、上下反転、未ロック時のクリッピングを編集、クロップ済みかつ未ロック時のクリッピングをリセット、位置をロック/解除、ボードから外す）を統合表示。また右クリックメニューから「ゴミ箱へ移動」を実行した際もボード表示および空グループ整理を即座に自動同期。
+  * **ムードボード専用コンテキスト操作セクション・グループ枠／空白右クリックメニュー**:
+    * ムードボード上の画像アイテムを右クリック（または下部バー `⋮`）した際は、共通のファイル・プラグイン連携メニューに加えて、ムードボード専用の操作項目（グループに追加［既存グループ一覧サブメニュー］、この画像からグループを作成、所属時のグループから外す、最前面へ移動、最背面へ移動、左右反転、上下反転、未ロック時のクリッピングを編集、クロップ済みかつ未ロック時のクリッピングをリセット、位置をロック/解除、ボードから外す）を統合表示。また右クリックメニューから「ゴミ箱へ移動」を実行した際もボード表示および空グループ整理を即座に自動同期。
+    * グループ枠の静止右クリックメニューから、グループ単位の「アプリに送る」・コピー・PNG 保存・出力オプション・グループ名変更・ロック切替・最前面/最背面移動・グループ解除を実行可能。
+    * キャンバス空白領域の静止右クリックメニューから、要素がある場合の「ボード全体をアプリに送る」・コピー・PNG 保存・背景透過切替、およびクリップボード貼り付け・メモ追加・全体表示を実行可能。
   * **ビューワ左右ナビゲーション連動とズーム時非干渉**: ビューワ画面端のホバー検知・クリック連動により前後の画像へ素早く移動。拡大ズーム時（`transform.zoom > 1.05`）は画像細部のパンドラッグ操作を阻害しないようナビゲーション検知領域を非活性化。
   * **画面外はみ出し防止のクランプ制御＆レスポンシブメニュー配置 (`menuPosition.ts`)**: `computeFloatingMenuPosition` と `readViewportMetrics` により `visualViewport` およびセーフエリア（`--sat`, `--sar`, `--sab`, `--sal`）を考慮してメニュー座標・最大幅・最大高さを動的にクランプし、デスクトップ時は `ResizeObserver` で `detail` 取得後の高さ変化にも追従。モバイル（`isCompact`）時は画面下端のボトムシート型メニューとして表示。外部クリックおよび `Esc` キー押下による自動クローズを完備。
-  * **標準組み込みアクション & 動的プラグインアクション**:
-    * 既定のアプリで開く (`open_file_with_default_app`)
-    * 各プラグインが提供する動的アクション（例: `action.open_clip_studio` による「CLIP STUDIO PAINTで開く」、対象拡張子ファイル時のみ動的表示）
-    * 類似画像をWeb検索 (`action.search_similar_web`): 設定されたデフォルト検索エンジン（Google Lens, Yandex Images, Bing Visual Search, SauceNAO 等）またはサブメニューから検索を実行。Web由来画像のうち直リンク画像URLと判定されたもの（`isLikelyDirectImageUrl` により Pixiv / X 等の記事ページ URL および Hotlink 制限ドメインを除外）は `urlTemplate` で直接検索し、ローカル画像・記事ページ URL・`urlTemplate` 非対応エンジンはクリップボードへ画像を保持した上で `upload_image_for_similar_search` による自動検索を実行。**ムードボード上でクロップまたは反転が適用された画像については、公開直リンク `sourceUrl` があっても `urlTemplate` 検索を自動バイパスし、オンザフライで可視領域のみを切り抜き・反転（ファイル保存容量ゼロ設計）してクリップボード保持およびアップロード検索を実行する**。デスクトップ環境では Google Lens / Bing / SauceNAO 向けの一時 HTML 自動 POST フォーム経由での既定ブラウザ自動送信（`openedViaForm`、10分 TTL 自動清掃・戻るループ防止・Windows `AssocQueryStringW("https")` 連携）および Yandex 向け `ureq` 直接 POST に対応。Android では Google Lens 即時ネイティブ共有（`com.google.ar.lens` → Google アプリ内蔵 Lens `com.google.android.googlequicksearchbox` → OS Chooser）を優先し、他エンジン失敗時も共有連携を実施。未対応エンジンや通信失敗時は診断ログ（`console.error` / `console.warn` / `app.log`）を出力した上で `pasteUrl` 起動＋貼り付け案内トーストへフォールバック。
+  * **標準組み込みアクション & 動的プラグインアクション（「見えている状態」で外部アプリ起動対応）**:
+    * 既定のアプリで開く (`open_file_with_default_app`)・登録済みカスタム外部アプリ (`open_file_with_app`)・動的プラグインアクション (`execute_plugin_action`、例: `action.open_clip_studio` による「CLIP STUDIO PAINTで開く」):
+      * ムードボード上の画像にトリミング（`crop`）・左右/上下反転（`flipH` / `flipV`）・回転（`rotation`、閾値 `ROTATION_EPSILON = 0.01°`）のいずれかが適用されている場合は、画面表示と同一順序（EXIF Orientation 補正 → 正規化クロップ → 可視領域その場反転 → 時計回り回転）で原寸ピクセル解像度のまま一時 PNG（`cache_dir/board_open_temp/`、決定論的命名 `{stem}_{hash12}.png`、最新 50 件を自動掃除）を生成して外部アプリへ渡す。
+      * 無変換時は従来通り元ファイル実体（`.clip` 含む）を直接開く。
+    * **元ファイルを開く (`contextMenu.openOriginalFile`)**: トリミング・反転・回転のいずれかが適用されたムードボード画像アイテムのみ、「既定のアプリで開く」の直下に「元ファイルを開く」を表示し、変換パラメータなしで未加工の元ファイル実体を直接開けるようにする（無変換時は非表示）。
+    * 類似画像をWeb検索 (`action.search_similar_web`): 設定されたデフォルト検索エンジン（Google Lens, Yandex Images, Bing Visual Search, SauceNAO 等）またはサブメニューから検索を実行。Web由来画像のうち直リンク画像URLと判定されたもの（`isLikelyDirectImageUrl` により Pixiv / X 等の記事ページ URL および Hotlink 制限ドメインを除外）は `urlTemplate` で直接検索し、ローカル画像・記事ページ URL・`urlTemplate` 非対応エンジンはクリップボードへ画像を保持した上で `upload_image_for_similar_search` による自動検索を実行。**ムードボード上でクロップ・反転・回転が適用された画像については、公開直リンク `sourceUrl` があっても `urlTemplate` 検索を自動バイパスし、オンザフライで可視領域のみを切り抜き・反転・回転（ファイル保存容量ゼロ設計）してクリップボード保持およびアップロード検索を実行する**。デスクトップ環境では Google Lens / Bing / SauceNAO 向けの一時 HTML 自動 POST フォーム経由での既定ブラウザ自動送信（`openedViaForm`、10分 TTL 自動清掃・戻るループ防止・Windows `AssocQueryStringW("https")` 連携）および Yandex 向け `ureq` 直接 POST に対応。Android では Google Lens 即時ネイティブ共有（`com.google.ar.lens` → Google アプリ内蔵 Lens `com.google.android.googlequicksearchbox` → OS Chooser）を優先し、他エンジン失敗時も共有連携を実施。未対応エンジンや通信失敗時は診断ログ（`console.error` / `console.warn` / `app.log`）を出力した上で `pasteUrl` 起動＋貼り付け案内トーストへフォールバック。
     * フォルダで表示 (`show_in_folder`)
-    * 画像をコピー (`action.copy_image`): 画像本体のピクセルデータ／ファイルを OS クリップボードへコピー。デスクトップ環境に加え、Android でも `ClipboardManager` + `FileProvider` によるネイティブ画像コピー（およびブラウザ Canvas `Promise<Blob>` フォールバック）により利用可能。**ムードボード上でクロップまたは反転された画像では `Ctrl+C` および右クリックコピーともに、ディスクへ派生ファイルを残さずオンザフライで切り抜き・反転した可視領域の画像をコピーする**。
+    * 画像をコピー (`action.copy_image`): 画像本体のピクセルデータ／ファイルを OS クリップボードへコピー。デスクトップ環境に加え、Android でも `ClipboardManager` + `FileProvider` によるネイティブ画像コピー（およびブラウザ Canvas `Promise<Blob>` フォールバック）により利用可能。**ムードボード上でクロップ・反転・回転された画像では `Ctrl+C` および右クリックコピーともに、ディスクへ派生ファイルを残さずオンザフライで切り抜き・反転・回転（回転時は回転後 AABB 寸法・透過背景）した可視領域の画像をコピーする**。
     * ファイルパスをコピー (`action.copy_path`)
     * ボードに追加 (`action.add_to_board`)
     * ゴミ箱へ移動 (`trash_file`、OS標準のゴミ箱へ安全に退避し、カタログDBおよびUIから即時除去)
@@ -304,7 +313,7 @@
     * `tauri-plugin-opener` が Web URL（`https://`）のみ対応でローカルファイルパスに対応していない制限、および Android 7+ (API 24+) の `FileUriExposedException` 制約を根本解決。
     * `androidx.core.content.FileProvider` を全ストレージ領域（内部ストレージ、外部ストレージ、SDカード、DCIM）に対応するよう `file_paths.xml` を拡張し、安全な `content://com.imagemediaviewer.desktop.fileprovider` URI を動的発行。
     * `FLAG_GRANT_READ_URI_PERMISSION` を付与した OS 標準の `Intent.createChooser` シートにより、連携可能なすべての外部アプリをユーザーが選択・起動可能。
-    * **CLIP STUDIO PAINT Android アプリ連携**: `.clip` 形式またはアクション実行時に Android アプリパッケージ `jp.co.celsys.clipstudiopaint.googleplay` および MIME `application/x-clip` を明示指定してダイレクト起動。
+    * **CLIP STUDIO PAINT Android アプリ連携 & 実ファイル拡張子ベース MIME 解決**: `execute_plugin_action`（`resolve_android_plugin_open_params`）において、対象実ファイルパスの拡張子基準で MIME タイプ（`.clip` は `application/x-clip`、`.png` は `image/png`）を解決し、`action.open_clip_studio` または `.clip` ファイル指定時に Android アプリパッケージ `jp.co.celsys.clipstudiopaint.googleplay` を指定してダイレクト起動。これにより変換済み一時 PNG やムードボード出力 PNG 送信時も正しい MIME で連携可能。
     * **DocumentsContract によるフォルダ直接表示**: デスクトップのエクスプローラー「フォルダで表示」に相当する機能として、Android 標準の DocumentsUI（Files アプリ）のディレクトリ URI（`content://com.android.externalstorage.documents/document/primary%3A<相対パス>`）を用いて該当フォルダをダイレクト展開表示。フォールバックとして MIME `resource/folder` の Intent Chooser およびストレージ設定画面表示を完備。
     * **Scoped Storage 対応の安全なファイル削除**: Android 10+ (API 29+) のストレージアクセス制限に準拠し、`File.delete()` に加え `MediaStore.Images.Media` ContentResolver による削除・`MediaScannerConnection.scanFile` を連携実行。
     * **ClipboardManager + FileProvider によるネイティブ画像クリップボードコピー (`copyImage`)**: `action.copy_image` や類似画像検索時のクリップボード保持において、`FileProvider.getUriForFile` で生成した安全な `content://` URI を Android `ClipboardManager`（`ClipData.newUri`）へ設定。アーカイブ内画像や EXIF Orientation 補正が必要な画像、ムードボード合成PNG等はキャッシュ領域（`imv_share_cache/`）へ PNG 書き出しした上で確実にコピーを実行。

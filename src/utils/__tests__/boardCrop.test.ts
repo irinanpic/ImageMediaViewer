@@ -3,6 +3,7 @@ import type { BoardItem } from "../../types/board";
 import {
   CROP_EPSILON,
   MIN_EFFECTIVE_WIDTH_PX,
+  ROTATION_EPSILON,
   computeCropUpdateWithPositionCompensation,
   computeResizedItemTransform,
   getEffectiveItemRect,
@@ -10,7 +11,9 @@ import {
   getVisualCropRect,
   hasEffectiveImageTransform,
   isCropActive,
+  isRotationActive,
   normalizeCropRect,
+  normalizeRotationDegrees,
   screenPointToVisualNormalized,
   visualCropToSourceCrop,
 } from "../boardCrop";
@@ -151,13 +154,57 @@ describe("boardCrop", () => {
       expect(isCropActive({ x: 0, y: 0, w: 1, h: 0.998 })).toBe(true);
     });
 
-    it("hasEffectiveImageTransform がクロップ・水平反転・垂直反転のいずれかで true を返すこと", () => {
+    it("hasEffectiveImageTransform がクロップ・水平反転・垂直反転・回転のいずれかで true を返すこと", () => {
       expect(hasEffectiveImageTransform(null)).toBe(false);
-      expect(hasEffectiveImageTransform({ crop: { x: 0, y: 0, w: 1, h: 1 }, flipH: false, flipV: false })).toBe(false);
+      expect(hasEffectiveImageTransform({ crop: { x: 0, y: 0, w: 1, h: 1 }, flipH: false, flipV: false, rotation: 0 })).toBe(false);
       expect(hasEffectiveImageTransform({ crop: { x: 0.1, y: 0, w: 0.9, h: 1 } })).toBe(true);
       expect(hasEffectiveImageTransform({ flipH: true })).toBe(true);
       expect(hasEffectiveImageTransform({ flipV: true })).toBe(true);
       expect(hasEffectiveImageTransform({ crop: { x: 0, y: 0, w: 1, h: 1 }, flipH: true })).toBe(true);
+      expect(hasEffectiveImageTransform({ rotation: 45 })).toBe(true);
+      expect(hasEffectiveImageTransform({ rotation: -90 })).toBe(true);
+      expect(hasEffectiveImageTransform({ rotation: 360 })).toBe(false);
+      expect(hasEffectiveImageTransform({ rotation: 0.005 })).toBe(false);
+      expect(hasEffectiveImageTransform({ rotation: 359.995 })).toBe(false);
+    });
+  });
+
+  describe("normalizeRotationDegrees / isRotationActive", () => {
+    it("null/undefined/非有限値を 0 にフォールバックすること", () => {
+      expect(ROTATION_EPSILON).toBe(0.01);
+      expect(normalizeRotationDegrees(null)).toBe(0);
+      expect(normalizeRotationDegrees(undefined)).toBe(0);
+      expect(normalizeRotationDegrees(Number.NaN)).toBe(0);
+      expect(normalizeRotationDegrees(Number.POSITIVE_INFINITY)).toBe(0);
+      expect(normalizeRotationDegrees(Number.NEGATIVE_INFINITY)).toBe(0);
+    });
+
+    it("任意の角度を [0, 360) へ正規化し、0°/360° の ±ROTATION_EPSILON 以内を 0 とすること", () => {
+      expect(normalizeRotationDegrees(0)).toBe(0);
+      expect(normalizeRotationDegrees(-0)).toBe(0);
+      expect(normalizeRotationDegrees(360)).toBe(0);
+      expect(normalizeRotationDegrees(-360)).toBe(0);
+      expect(normalizeRotationDegrees(720)).toBe(0);
+      expect(normalizeRotationDegrees(0.009)).toBe(0);
+      expect(normalizeRotationDegrees(-0.009)).toBe(0);
+      expect(normalizeRotationDegrees(359.991)).toBe(0);
+      expect(normalizeRotationDegrees(-90)).toBe(270);
+      expect(normalizeRotationDegrees(450)).toBe(90);
+      expect(normalizeRotationDegrees(45.5)).toBeCloseTo(45.5);
+      expect(normalizeRotationDegrees(0.02)).toBeCloseTo(0.02);
+    });
+
+    it("isRotationActive が実効的な回転の有無を正しく判定すること", () => {
+      expect(isRotationActive(null)).toBe(false);
+      expect(isRotationActive(undefined)).toBe(false);
+      expect(isRotationActive(0)).toBe(false);
+      expect(isRotationActive(360)).toBe(false);
+      expect(isRotationActive(0.005)).toBe(false);
+      expect(isRotationActive(359.995)).toBe(false);
+      expect(isRotationActive(Number.NaN)).toBe(false);
+      expect(isRotationActive(0.05)).toBe(true);
+      expect(isRotationActive(90)).toBe(true);
+      expect(isRotationActive(-45)).toBe(true);
     });
   });
 

@@ -31,6 +31,9 @@ const SIMILAR_SEARCH_JPEG_QUALITY: u8 = 85;
 /// 正規化クロップを実質的に有効とみなす閾値（微小誤差を全体表示として扱うため）
 const CROP_EPSILON: f64 = 0.001;
 
+/// 回転角度を実質的に有効とみなす閾値（微小誤差や 360° 近傍を 0° とみなすため）
+const ROTATION_EPSILON: f64 = 0.01;
+
 /// 正規化クロップ座標 (x, y) の上限値および全体相当幅/高さの閾値
 const MAX_CROP_ORIGIN: f64 = 0.999;
 
@@ -1203,6 +1206,153 @@ pub fn apply_image_crop_and_flip(
     out
 }
 
+/// 回転角度を `[0.0, 360.0)` の範囲へ正規化し、0° 近傍を `0.0` へ丸める
+///
+/// 変更理由: 負角・360° 超・浮動小数点誤差（±0.01° 未満）・非有限値（NaN / Infinity）を
+/// 安全かつ一貫して正規化し、無回転時の不要な再サンプリングや変換を回避するため。
+///
+/// @param rotation 時計回りの回転角度（度、オプション）
+/// @return 正規化済みの回転角度（`0.0` または `[ROTATION_EPSILON, 360.0 - ROTATION_EPSILON]`）
+pub fn normalize_rotation_degrees(rotation: Option<f64>) -> f64 {
+    let Some(deg) = rotation else {
+        return 0.0;
+    };
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let d = deg.rem_euclid(360.0);
+    if d < ROTATION_EPSILON || (360.0 - d).abs() < ROTATION_EPSILON {
+        0.0
+    } else {
+        d
+    }
+}
+
+/// 指定された回転角度が実質的に有効（0° 以外）であるかを判定する
+///
+/// 変更理由: `None` や `0°` / `360°` 近傍の微小値では回転変換および一時ファイル書き出しを
+/// スキップして元画像をそのまま利用できるようにするため。
+///
+/// @param rotation 判定対象の回転角度（度、オプション）
+/// @return 実質的な回転が必要な場合は `true`、無回転相当時は `false`
+pub fn is_effective_rotation(rotation: Option<f64>) -> bool {
+    normalize_rotation_degrees(rotation) != 0.0
+}
+
+/// RGBA 画像に対してバイリニア補間＋透過背景で任意角度の時計回り回転を行う
+///
+/// 変更理由: 90° 単位以外の自由角度回転（45° 等）を新規外部クレートを追加せず純粋 Rust で実現し、
+/// 類似画像検索・クリップボードコピー・外部アプリ起動のいずれでも同一の回転結果を得るため。
+///
+/// @param rgba 回転対象の RGBA 画像
+/// @param deg 時計回りの回転角度（度）
+/// @return 外接矩形（AABB）サイズに拡張され、境界外が完全透過 `[0, 0, 0, 0]` で埋められた回転後画像
+fn rotate_rgba_arbitrary(rgba: &image::RgbaImage, deg: f64) -> image::RgbaImage {
+    let src_w = rgba.width();
+    let src_h = rgba.height();
+    if src_w == 0 || src_h == 0 {
+        return image::RgbaImage::new(src_w.max(1), src_h.max(1));
+    }
+
+    let w = src_w as f64;
+    let h = src_h as f64;
+    let rad = deg.to_radians();
+    let cos_t = rad.cos();
+    let sin_t = rad.sin();
+
+    let out_w = ((w * cos_t.abs() + h * sin_t.abs()).ceil() as u32).max(1);
+    let out_h = ((w * sin_t.abs() + h * cos_t.abs()).ceil() as u32).max(1);
+
+    let src_cx = (w - 1.0) / 2.0;
+    let src_cy = (h - 1.0) / 2.0;
+    let dst_cx = (out_w as f64 - 1.0) / 2.0;
+    let dst_cy = (out_h as f64 - 1.0) / 2.0;
+    let max_sx = (src_w - 1) as f64;
+    let max_sy = (src_h - 1) as f64;
+
+    let mut out = image::RgbaImage::new(out_w, out_h);
+
+    for dy_u in 0..out_h {
+        let dy = dy_u as f64 - dst_cy;
+        for dx_u in 0..out_w {
+            let dx = dx_u as f64 - dst_cx;
+
+            // 画面座標系（+x 右, +y 下）での時計回り回転に対する逆写像
+            let sx = src_cx + dx * cos_t + dy * sin_t;
+            let sy = src_cy - dx * sin_t + dy * cos_t;
+
+            if sx < 0.0 || sx > max_sx || sy < 0.0 || sy > max_sy {
+                out.put_pixel(dx_u, dy_u, image::Rgba([0, 0, 0, 0]));
+                continue;
+            }
+
+            let x0 = sx.floor() as u32;
+            let y0 = sy.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let p00 = rgba.get_pixel(x0, y0).0;
+            let p10 = rgba.get_pixel(x1, y0).0;
+            let p01 = rgba.get_pixel(x0, y1).0;
+            let p11 = rgba.get_pixel(x1, y1).0;
+
+            let mut px = [0u8; 4];
+            for c in 0..4 {
+                let v = p00[c] as f64 * w00
+                    + p10[c] as f64 * w10
+                    + p01[c] as f64 * w01
+                    + p11[c] as f64 * w11;
+                px[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(dx_u, dy_u, image::Rgba(px));
+        }
+    }
+
+    out
+}
+
+/// デコード済み画像に対し、正規化クロップ・左右/上下反転・任意角度回転を一括適用する
+///
+/// 変更理由: ムードボード上の非破壊変換（クロップ → 反転 → 時計回り回転）を順序通りに適用し、
+/// 90°/180°/270° は無劣化の高速回転、任意角度はバイリニア補間＋透過背景回転で処理するため。
+///
+/// @param img EXIF Orientation 適用済みの元画像 `image::DynamicImage`
+/// @param crop 適用する正規化クロップ矩形（None または全体相当なら切り抜きを行わない）
+/// @param flip_h 左右反転を適用するかどうか
+/// @param flip_v 上下反転を適用するかどうか
+/// @param rotation 時計回りの回転角度（度、オプション）
+/// @return 変換後の `image::DynamicImage`（すべて無変換時は元画像をそのまま返却）
+pub fn apply_image_transform(
+    img: image::DynamicImage,
+    crop: Option<&NormalizedCropRect>,
+    flip_h: bool,
+    flip_v: bool,
+    rotation: Option<f64>,
+) -> image::DynamicImage {
+    let out = apply_image_crop_and_flip(img, crop, flip_h, flip_v);
+    let norm_deg = normalize_rotation_degrees(rotation);
+    if norm_deg == 0.0 {
+        out
+    } else if (norm_deg - 90.0).abs() < ROTATION_EPSILON {
+        out.rotate90()
+    } else if (norm_deg - 180.0).abs() < ROTATION_EPSILON {
+        out.rotate180()
+    } else if (norm_deg - 270.0).abs() < ROTATION_EPSILON {
+        out.rotate270()
+    } else {
+        let rgba = out.to_rgba8();
+        image::DynamicImage::ImageRgba8(rotate_rgba_arbitrary(&rgba, norm_deg))
+    }
+}
+
 /// 類似画像検索用に画像を指定長辺上限（1000px）へ縮小し JPEG（品質85）へエンコードする
 ///
 /// 変更理由: 巨大画像のアップロードによるタイムアウトや転送失敗を防ぎつつ、
@@ -1793,6 +1943,53 @@ pub(crate) fn try_upload_similar_search(
 /// @return 実行結果と診断情報を含む `SimilarSearchUploadResult`
 /// @throws AppError 対象画像が存在しない場合やデコード・JPEG化・Android共有起動に失敗した場合
 pub async fn execute_similar_search_upload(
+    app: AppHandle,
+    state: Arc<AppState>,
+    id: i64,
+    engine_id: String,
+    paste_url: Option<String>,
+    engine_name: Option<String>,
+    locale: Option<String>,
+    crop: Option<NormalizedCropRect>,
+    flip_h: bool,
+    flip_v: bool,
+) -> Result<SimilarSearchUploadResult, AppError> {
+    execute_similar_search_upload_with_transform(
+        app,
+        state,
+        id,
+        engine_id,
+        paste_url,
+        engine_name,
+        locale,
+        crop,
+        flip_h,
+        flip_v,
+        None,
+    )
+    .await
+}
+
+/// 類似画像検索アップロード処理の回転対応本体
+///
+/// 変更理由: 既存の `execute_similar_search_upload` の引数互換を維持しつつ、
+/// ムードボードの任意角度回転指定（`rotation`）を受け取って `apply_image_transform` で
+/// オンザフライ変換してから検索用 JPEG へエンコードできるようにするため。
+///
+/// @param app Tauri AppHandle
+/// @param state アプリケーション共有状態
+/// @param id 対象画像ID
+/// @param engine_id 検索エンジン識別子（"google_lens", "yandex", "bing", "saucenao" 等）
+/// @param paste_url フォールバックやエンジン判定に使用する検索ページ URL（オプション）
+/// @param engine_name UI 表示用の検索エンジン名（オプション）
+/// @param locale アプリ現在のロケールコード（オプション）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を行うかどうか
+/// @param flip_v 上下反転を行うかどうか
+/// @param rotation 時計回り回転角度（度、オプション）
+/// @return 実行結果と診断情報を含む `SimilarSearchUploadResult`
+/// @throws AppError 対象画像が存在しない場合やデコード・JPEG化・Android共有起動に失敗した場合
+pub async fn execute_similar_search_upload_with_transform(
     #[allow(unused_variables)] app: AppHandle,
     state: Arc<AppState>,
     id: i64,
@@ -1803,6 +2000,7 @@ pub async fn execute_similar_search_upload(
     crop: Option<NormalizedCropRect>,
     flip_h: bool,
     flip_v: bool,
+    rotation: Option<f64>,
 ) -> Result<SimilarSearchUploadResult, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         // 1. DB から対象画像パス・Orientation を取得してデコード・正立化
@@ -1819,7 +2017,7 @@ pub async fn execute_similar_search_upload(
             src.orientation as i32,
         )?;
         let transformed_img =
-            apply_image_crop_and_flip(dyn_img, crop.as_ref(), flip_h, flip_v);
+            apply_image_transform(dyn_img, crop.as_ref(), flip_h, flip_v, rotation);
 
         // 2. 長辺1000px上限へ縮小し品質85のJPEGバイト列を生成
         let jpeg_bytes = encode_image_for_similar_search(transformed_img)?;
@@ -2818,5 +3016,108 @@ mod tests {
         };
         let invalid_out = apply_image_crop_and_flip(base_img, Some(&invalid_crop), false, false);
         assert_eq!(invalid_out.dimensions(), (4, 4));
+    }
+
+    #[test]
+    fn test_normalize_and_is_effective_rotation() {
+        assert_eq!(normalize_rotation_degrees(None), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(f64::NAN)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(f64::INFINITY)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(0.0)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(360.0)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(0.005)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(359.995)), 0.0);
+        assert_eq!(normalize_rotation_degrees(Some(-90.0)), 270.0);
+        assert_eq!(normalize_rotation_degrees(Some(405.0)), 45.0);
+
+        assert!(!is_effective_rotation(None));
+        assert!(!is_effective_rotation(Some(0.0)));
+        assert!(!is_effective_rotation(Some(359.999)));
+        assert!(is_effective_rotation(Some(90.0)));
+        assert!(is_effective_rotation(Some(45.0)));
+        assert!(is_effective_rotation(Some(-15.0)));
+    }
+
+    #[test]
+    fn test_apply_image_transform_crop_flip_and_rotations() {
+        use image::GenericImageView;
+
+        // 4象限で異なる色（左上=赤, 右上=緑, 左下=青, 右下=黄）の 4x4 テスト画像
+        let mut buf = image::RgbaImage::new(4, 4);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let rgba = match (x < 2, y < 2) {
+                    (true, true) => image::Rgba([255, 0, 0, 255]),
+                    (false, true) => image::Rgba([0, 255, 0, 255]),
+                    (true, false) => image::Rgba([0, 0, 255, 255]),
+                    (false, false) => image::Rgba([255, 255, 0, 255]),
+                };
+                buf.put_pixel(x, y, rgba);
+            }
+        }
+        let base_img = image::DynamicImage::ImageRgba8(buf);
+
+        // 1. 無回転 (None / 0.0 / 360.0) はそのまま
+        let no_rot = apply_image_transform(base_img.clone(), None, false, false, Some(360.0));
+        assert_eq!(no_rot.dimensions(), (4, 4));
+        assert_eq!(no_rot.get_pixel(0, 0), image::Rgba([255, 0, 0, 255]));
+        assert_eq!(no_rot.get_pixel(3, 3), image::Rgba([255, 255, 0, 255]));
+
+        // 2. 非正方形（左半分 2x4: 上=赤, 下=青）を左右反転して 90°/180°/270° 回転
+        let left_half = NormalizedCropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        };
+        // 90° 時計回り: 2x4 -> 4x2 (左半分の上が右、下が左になる)
+        let rot90 = apply_image_transform(
+            base_img.clone(),
+            Some(&left_half),
+            true,
+            false,
+            Some(90.0),
+        );
+        assert_eq!(rot90.dimensions(), (4, 2));
+        assert_eq!(rot90.get_pixel(0, 0), image::Rgba([0, 0, 255, 255]));
+        assert_eq!(rot90.get_pixel(3, 0), image::Rgba([255, 0, 0, 255]));
+
+        // 180° 回転（全体）: 左上(赤) <-> 右下(黄), 右上(緑) <-> 左下(青)
+        let rot180 = apply_image_transform(base_img.clone(), None, false, false, Some(180.0));
+        assert_eq!(rot180.dimensions(), (4, 4));
+        assert_eq!(rot180.get_pixel(0, 0), image::Rgba([255, 255, 0, 255]));
+        assert_eq!(rot180.get_pixel(3, 0), image::Rgba([0, 0, 255, 255]));
+        assert_eq!(rot180.get_pixel(0, 3), image::Rgba([0, 255, 0, 255]));
+        assert_eq!(rot180.get_pixel(3, 3), image::Rgba([255, 0, 0, 255]));
+
+        // 270° 時計回り (=-90°): 2x4 -> 4x2 (元の上が左、下が右になる)
+        let rot270 = apply_image_transform(
+            base_img.clone(),
+            Some(&left_half),
+            false,
+            false,
+            Some(-90.0),
+        );
+        assert_eq!(rot270.dimensions(), (4, 2));
+        assert_eq!(rot270.get_pixel(0, 0), image::Rgba([255, 0, 0, 255]));
+        assert_eq!(rot270.get_pixel(3, 0), image::Rgba([0, 0, 255, 255]));
+
+        // 3. 45° 任意回転: 4x4 -> ceil(4*|cos45| + 4*|sin45|) = 6x6、四隅が完全透過 [0,0,0,0]
+        //    さらにクロップなし+左右反転(右上=赤, 左上=緑, 右下=青, 左下=黄) -> 45°時計回り
+        //    上辺中央付近は元の左上(緑)が時計回りに移動し、右辺中央付近には赤が来る
+        let rot45 = apply_image_transform(base_img, None, true, false, Some(45.0));
+        assert_eq!(rot45.dimensions(), (6, 6));
+        assert_eq!(rot45.get_pixel(0, 0), image::Rgba([0, 0, 0, 0]));
+        assert_eq!(rot45.get_pixel(5, 0), image::Rgba([0, 0, 0, 0]));
+        assert_eq!(rot45.get_pixel(0, 5), image::Rgba([0, 0, 0, 0]));
+        assert_eq!(rot45.get_pixel(5, 5), image::Rgba([0, 0, 0, 0]));
+
+        // 中心付近ピクセルは不透明で補間されていること
+        let center_px = rot45.get_pixel(3, 2);
+        assert_eq!(center_px[3], 255);
+        // 時計回り 45° により、上方向(x=2..3, y=1)には元の左上象限（左右反転後なので緑）が寄る
+        let top_mid = rot45.get_pixel(2, 1);
+        assert!(top_mid[3] > 0);
+        assert!(top_mid[1] > top_mid[0] && top_mid[1] > top_mid[2]);
     }
 }

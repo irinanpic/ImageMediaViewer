@@ -17,6 +17,7 @@ import { useAppStore } from "../../store";
 import { selectLocalizedText, useTranslation } from "../../locales";
 import { backendApi } from "../../lib/ipc";
 import { isMobileEnvironment, isTauriEnvironment } from "../../lib/thumbUrl";
+import { normalizeExternalAppPath } from "../../utils/path";
 import {
   DEFAULT_IMAGE_SEARCH_ENGINES,
   type CustomContextMenuItem,
@@ -352,6 +353,40 @@ export const ContextMenuSettingsModal: React.FC = () => {
     );
   };
 
+  /**
+   * 外部アプリケーションの実行ファイルをファイル選択ダイアログから選択する
+   *
+   * 変更理由: Windows 環境等でエクスプローラーからパスを手入力・コピーする手間と
+   * 引用符・タイプミスによる設定エラーを防ぐため。
+   *
+   * @param id 対象のカスタム項目ID
+   * @return 非同期処理の完了Promise
+   */
+  const handleBrowseCustomApp = async (id: string) => {
+    if (!isTauriEnv || isMobileEnv) return;
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: [
+          {
+            name: L("実行ファイル", "Applications", "应用程序"),
+            extensions: ["exe", "bat", "cmd", "lnk", "app", "sh"],
+          },
+          {
+            name: L("すべてのファイル", "All Files", "所有文件"),
+            extensions: ["*"],
+          },
+        ],
+      });
+      if (selected && typeof selected === "string") {
+        handleUpdateItem(id, "appPath", selected);
+      }
+    } catch (err) {
+      console.error("外部アプリ選択ダイアログエラー:", err);
+    }
+  };
+
   // 検索エンジンの有効/無効またはフィールド更新
   const handleUpdateSearchEngine = (
     id: string,
@@ -395,11 +430,17 @@ export const ContextMenuSettingsModal: React.FC = () => {
   const handleSave = async () => {
     if (!appSettings) return;
 
-    const validItems = items.filter(
-      (item) => item.name.trim() !== "" || item.appPath.trim() !== ""
-    );
-    for (const it of validItems) {
-      if (it.name.trim() === "" || it.appPath.trim() === "") {
+    const normalizedItems = items
+      .map((item) => ({
+        ...item,
+        name: item.name.trim(),
+        appPath: normalizeExternalAppPath(item.appPath),
+        args: item.args !== undefined ? item.args.trim() : "{path}",
+      }))
+      .filter((item) => item.name !== "" || item.appPath !== "");
+
+    for (const it of normalizedItems) {
+      if (it.name === "" || it.appPath === "") {
         setErrorMsg(
           L(
             "すべての項目で「表示名」と「アプリパス」を入力してください。",
@@ -443,7 +484,7 @@ export const ContextMenuSettingsModal: React.FC = () => {
     try {
       const updated = {
         ...appSettings,
-        custom_context_menu_items: validItems,
+        custom_context_menu_items: normalizedItems,
         default_search_engine_id: resolvedDefaultId,
         image_search_engines: normalizedEngines,
       };
@@ -1069,19 +1110,42 @@ export const ContextMenuSettingsModal: React.FC = () => {
                         )}
                         <span className="text-red-400 ml-0.5">*</span>
                       </label>
-                      <input
-                        type="text"
-                        value={item.appPath}
-                        placeholder={L(
-                          "例: mspaint.exe または フルパス",
-                          "e.g. mspaint.exe or C:\\...",
-                          "例如：mspaint.exe 或完整路径"
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={item.appPath}
+                          placeholder={L(
+                            "例: mspaint.exe または フルパス",
+                            "e.g. mspaint.exe or C:\\...",
+                            "例如：mspaint.exe 或完整路径"
+                          )}
+                          onChange={(e) =>
+                            handleUpdateItem(item.id, "appPath", e.target.value)
+                          }
+                          className="flex-1 min-w-0 px-3 py-1.5 bg-surface border border-border rounded text-sm focus:border-accent outline-none"
+                        />
+                        {isTauriEnv && !isMobileEnv && (
+                          <button
+                            type="button"
+                            onClick={() => handleBrowseCustomApp(item.id)}
+                            title={L(
+                              "実行ファイルを選択",
+                              "Browse executable file",
+                              "选择可执行文件"
+                            )}
+                            className="px-2.5 py-1.5 bg-surface hover:bg-surfaceLight border border-border rounded text-xs text-textSecondary hover:text-textPrimary transition shrink-0"
+                          >
+                            {L("参照...", "Browse...", "浏览...")}
+                          </button>
                         )}
-                        onChange={(e) =>
-                          handleUpdateItem(item.id, "appPath", e.target.value)
-                        }
-                        className="w-full px-3 py-1.5 bg-surface border border-border rounded text-sm focus:border-accent outline-none"
-                      />
+                      </div>
+                      <p className="text-[10px] text-textSecondary mt-0.5">
+                        {L(
+                          'フルパスまたはコマンド名を入力（前後の " は保存時に自動除去されます）',
+                          'Enter full path or command name (surrounding quotes are stripped on save)',
+                          '输入完整路径或命令名（保存时会自动去除首尾引号）'
+                        )}
+                      </p>
                     </div>
                   </div>
 

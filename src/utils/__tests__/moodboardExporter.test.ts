@@ -8,7 +8,9 @@ import {
   GROUP_PADDING_X,
 } from "../moodboardGroup";
 import {
+  buildExportScopeLabel,
   calculateMoodboardExportLayout,
+  collectGroupExportElements,
   renderMoodboardToPngBytes,
   rotatePointAroundCenter,
   wrapCanvasTextLines,
@@ -496,5 +498,129 @@ describe("moodboardExporter", () => {
     expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.fill);
     expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.headerBg);
     expect(fillStyles).toContain(GROUP_COLOR_PALETTE.steelBlue.headerText);
+  });
+
+  describe("collectGroupExportElements", () => {
+    it("対象グループの所属アイテムと、グループ枠内に中心が入る重なりメモのみを抽出すること", () => {
+      const group: BoardGroup = {
+        id: 5,
+        boardId: 1,
+        name: "キャラ資料",
+        color: "sage",
+        zIndex: 0,
+        isLocked: false,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      // メンバーアイテム: [100, 100]..[300, 200]
+      // グループ枠: x = 100 - GROUP_PADDING_X (84) .. 300 + GROUP_PADDING_X (316)
+      //             y = 100 - GROUP_HEADER_HEIGHT - GROUP_PADDING_TOP (56) .. 200 + GROUP_PADDING_BOTTOM (216)
+      const memberItem = createDummyItem({
+        id: 1,
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 100,
+        groupId: 5,
+      });
+      const otherItem = createDummyItem({
+        id: 2,
+        x: 500,
+        y: 100,
+        width: 100,
+        height: 100,
+        groupId: 99,
+      });
+
+      // 中心 = (100 + 80*1.5/2, 120 + 60*1.5/2) = (160, 165) -> 枠内
+      const insideNote = createDummyNote({
+        id: 10,
+        x: 100,
+        y: 120,
+        width: 80,
+        height: 60,
+        scale: 1.5,
+      });
+      // 中心 = (316, 216) -> 枠境界上 (枠内扱い)
+      const boundaryNote = createDummyNote({
+        id: 11,
+        x: 316 - 50,
+        y: 216 - 40,
+        width: 100,
+        height: 80,
+        scale: 1,
+      });
+      // 中心 = (450, 150) -> 枠外
+      const outsideNote = createDummyNote({
+        id: 12,
+        x: 400,
+        y: 100,
+        width: 100,
+        height: 100,
+        scale: 1,
+      });
+
+      const resAll = collectGroupExportElements({
+        group,
+        items: [memberItem, otherItem],
+        notes: [insideNote, boundaryNote, outsideNote],
+      });
+      expect(resAll.items.map((i) => i.id)).toEqual([1]);
+      expect(resAll.notes.map((n) => n.id)).toEqual([10, 11]);
+      expect(resAll.groups.map((g) => g.id)).toEqual([5]);
+      expect(resAll.overlappingNoteCount).toBe(2);
+
+      // includeGroupFrame=false / includeOverlappingNotes=false 時でも overlappingNoteCount は維持されること
+      const resFiltered = collectGroupExportElements({
+        group,
+        items: [memberItem, otherItem],
+        notes: [insideNote, boundaryNote, outsideNote],
+        includeGroupFrame: false,
+        includeOverlappingNotes: false,
+      });
+      expect(resFiltered.items.map((i) => i.id)).toEqual([1]);
+      expect(resFiltered.notes).toEqual([]);
+      expect(resFiltered.groups).toEqual([]);
+      expect(resFiltered.overlappingNoteCount).toBe(2);
+    });
+
+    it("グループに所属アイテムが0件の場合は空の結果と overlappingNoteCount=0 を返すこと", () => {
+      const emptyGroup: BoardGroup = {
+        id: 77,
+        boardId: 1,
+        name: "空グループ",
+        color: "slate",
+        zIndex: 0,
+        isLocked: false,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+
+      const res = collectGroupExportElements({
+        group: emptyGroup,
+        items: [createDummyItem({ id: 1, groupId: 1 })],
+        notes: [createDummyNote({ id: 10 })],
+      });
+      expect(res).toEqual({
+        items: [],
+        notes: [],
+        groups: [],
+        overlappingNoteCount: 0,
+      });
+    });
+  });
+
+  describe("buildExportScopeLabel", () => {
+    it("ボード名と任意のスコープ名から一貫したラベル文字列を生成すること", () => {
+      expect(buildExportScopeLabel("背景ボード")).toBe("背景ボード");
+      expect(buildExportScopeLabel("背景ボード", null)).toBe("背景ボード");
+      expect(buildExportScopeLabel("背景ボード", "   ")).toBe("背景ボード");
+      expect(buildExportScopeLabel("背景ボード", "ポーズ資料")).toBe("背景ボード - ポーズ資料");
+      expect(buildExportScopeLabel("  Main Board  ", "  Selection (3)  ")).toBe(
+        "Main Board - Selection (3)"
+      );
+      expect(buildExportScopeLabel("   ", "Group A")).toBe("Group A");
+      expect(buildExportScopeLabel("   ", "")).toBe("moodboard");
+    });
   });
 });

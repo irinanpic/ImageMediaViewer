@@ -26,7 +26,20 @@ describe("i18n 多言語対応システム", () => {
     expect(t("sidebar.folders")).toBe("监视文件夹");
     expect(t("common.add")).toBe("添加");
     expect(t("common.close")).toBe("关闭");
-    expect(t("moodboard.exportBtn")).toBe("拼合导出图像");
+    expect(t("moodboard.exportBtn")).toBe("发送 / 导出");
+    expect(t("contextMenu.openOriginalFile")).toBe("打开原始文件");
+  });
+
+  it("新規追加されたアプリ連携・スコープ関連のi18nキーが3言語すべてで正しく取得できること", () => {
+    expect(t("contextMenu.openOriginalFile", undefined, "ja")).toBe("元ファイルを開く");
+    expect(t("contextMenu.openOriginalFile", undefined, "en")).toBe("Open Original File");
+    expect(t("moodboard.exportBtn", undefined, "ja")).toBe("アプリに送る / 出力");
+    expect(t("moodboard.exportBtn", undefined, "en")).toBe("Send / Export");
+    expect(t("moodboard.sendScopeGroupHeader", { name: "Pose" }, "ja")).toBe("グループ「Pose」");
+    expect(t("moodboard.sendScopeSelectionHeader", { count: 3 }, "en")).toBe("Selection (3)");
+    expect(
+      t("moodboard.exportScopeOpenedInAppToast", { app: "CSP", scope: "Board" }, "zh")
+    ).toBe("🎨 已在 CSP 中打开“Board”");
   });
 
   it("パラメータ付きテンプレートの置換が正常に行われること", () => {

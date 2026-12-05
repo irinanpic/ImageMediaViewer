@@ -8,7 +8,7 @@ import {
   LayoutGrid,
   Maximize2,
   Pencil,
-  Share,
+  Send,
   StickyNote,
   ZoomIn,
   ZoomOut,
@@ -309,7 +309,7 @@ export const MoodboardToolbar: React.FC<MoodboardToolbarProps> = ({
                     }`}
                     title={t("moodboard.exportTooltip")}
                   >
-                    <Share className="w-3.5 h-3.5 text-accent" />
+                    <Send className="w-3.5 h-3.5 text-accent" />
                     <span className="hidden md:inline text-xs">{t("moodboard.exportBtn")}</span>
                     <ChevronDown className="w-3 h-3 opacity-70" />
                   </button>
@@ -504,7 +504,7 @@ export const MoodboardToolbar: React.FC<MoodboardToolbarProps> = ({
                 }`}
                 title={t("moodboard.exportTooltip")}
               >
-                <Share className="w-3.5 h-3.5 text-accent" />
+                <Send className="w-3.5 h-3.5 text-accent" />
                 <span>{t("moodboard.exportBtn")}</span>
                 <ChevronDown className="w-3.5 h-3.5 opacity-70" />
               </button>

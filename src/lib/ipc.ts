@@ -95,6 +95,42 @@ async function callIpc<T>(command: string, args?: Record<string, unknown>): Prom
 }
 
 /**
+ * IPC ペイロードへ有効指定された画像変換パラメータのみを付与する内部ヘルパー
+ *
+ * 変更理由: 変換パラメータ（crop/flipH/flipV/rotation）が未指定（undefined）の場合に
+ * 余分なキーを IPC ペイロードへ混入させず、既存コマンド呼び出しやテストとの後方互換を厳密に保つため。
+ *
+ * @param payload ベースとなる IPC ペイロードオブジェクト
+ * @param transform 任意のクロップ・反転・回転パラメータ
+ * @return 変換パラメータを必要に応じて付与したペイロードオブジェクト
+ */
+function attachOptionalTransformParams<T extends Record<string, unknown>>(
+  payload: T,
+  transform?: {
+    crop?: NormalizedCropRect | null;
+    flipH?: boolean;
+    flipV?: boolean;
+    rotation?: number;
+  }
+): T {
+  if (!transform) return payload;
+  const target = payload as Record<string, unknown>;
+  if (transform.crop !== undefined) {
+    target.crop = transform.crop;
+  }
+  if (transform.flipH !== undefined) {
+    target.flipH = transform.flipH;
+  }
+  if (transform.flipV !== undefined) {
+    target.flipV = transform.flipV;
+  }
+  if (transform.rotation !== undefined) {
+    target.rotation = transform.rotation;
+  }
+  return payload;
+}
+
+/**
  * バックエンドIPC / HTTP 呼び出しAPI群
  */
 export const backendApi = {
@@ -388,9 +424,9 @@ export const backendApi = {
    * 変更理由: ローカル画像でも手動での画像貼り付けなしに検索結果ページを直接開き、
    * 未対応エンジンや通信失敗時は Android ネイティブ共有またはブラウザ貼り付けへ安全にフォールバックさせるため。
    * また、一時HTML自動送信フォーム生成時のエンジン表示名・ロケール指定、および
-   * ムードボード上の非破壊クリッピング・反転状態に応じたオンザフライ切り抜き検索に対応するため。
+   * ムードボード上の非破壊クリッピング・反転・回転状態に応じたオンザフライ切り抜き検索に対応するため。
    *
-   * @param params 対象画像ID、検索エンジンID、フォールバック用貼り付けURL、表示名、ロケール、および任意のクロップ・反転変換
+   * @param params 対象画像ID、検索エンジンID、フォールバック用貼り付けURL、表示名、ロケール、および任意のクロップ・反転・回転変換
    * @return 検索結果URL・自動送信フォーム起動状態・ネイティブ共有実行状態・診断情報を含む結果オブジェクト
    * @throws {AppError} バックエンドでの画像読込や変換時にエラーが発生した場合
    */
@@ -403,8 +439,20 @@ export const backendApi = {
     crop?: NormalizedCropRect | null;
     flipH?: boolean;
     flipV?: boolean;
-  }): Promise<SimilarSearchUploadResult> =>
-    callIpc<SimilarSearchUploadResult>("upload_image_for_similar_search", params),
+    rotation?: number;
+  }): Promise<SimilarSearchUploadResult> => {
+    const payload: Record<string, unknown> = {
+      id: params.id,
+      engineId: params.engineId,
+    };
+    if ("pasteUrl" in params) payload.pasteUrl = params.pasteUrl;
+    if ("engineName" in params) payload.engineName = params.engineName;
+    if ("locale" in params) payload.locale = params.locale;
+    return callIpc<SimilarSearchUploadResult>(
+      "upload_image_for_similar_search",
+      attachOptionalTransformParams(payload, params)
+    );
+  },
 
   /**
    * ドロップされたフォルダ名・直下エントリ一覧・プローブ相対パスからPC内のローカルパスを特定し監視フォルダとして追加
@@ -656,10 +704,28 @@ export const backendApi = {
 
   /**
    * ファイルをOS既定の関連付けアプリケーションで開く
-   * @param params id または path
+   *
+   * 変更理由: ムードボード上での非破壊クリッピング・反転・回転適用時の一時PNG生成起動に対応しつつ、
+   * 無指定時は余分なキーを含めない既存ペイロード形式を維持するため。
+   *
+   * @param params id または path、および任意の画像変換パラメータ
    */
-  openFileWithDefaultApp: (params: { id?: number; path?: string }): Promise<void> =>
-    callIpc<void>("open_file_with_default_app", params),
+  openFileWithDefaultApp: (params: {
+    id?: number;
+    path?: string;
+    crop?: NormalizedCropRect | null;
+    flipH?: boolean;
+    flipV?: boolean;
+    rotation?: number;
+  }): Promise<void> => {
+    const payload: Record<string, unknown> = {};
+    if (params.id !== undefined) payload.id = params.id;
+    if (params.path !== undefined) payload.path = params.path;
+    return callIpc<void>(
+      "open_file_with_default_app",
+      attachOptionalTransformParams(payload, params)
+    );
+  },
 
   /**
    * ファイルをOSのファイルマネージャー（エクスプローラー等）で表示
@@ -670,20 +736,34 @@ export const backendApi = {
 
   /**
    * ユーザー登録された外部アプリケーションでファイルを開く
-   * @param params 実行ファイルパス、引数、ファイルパスまたはID
+   *
+   * 変更理由: ムードボード上の変換パラメータをバックエンドへ転送可能にしつつ、
+   * 未指定時のペイロード構造を後方互換に保つため。
+   *
+   * @param params 実行ファイルパス、引数、ファイルパスまたはID、および任意の画像変換パラメータ
    */
   openFileWithApp: (params: {
     appPath: string;
     args?: string[];
     id?: number;
     filePath?: string;
+    crop?: NormalizedCropRect | null;
+    flipH?: boolean;
+    flipV?: boolean;
+    rotation?: number;
   }): Promise<void> =>
-    callIpc<void>("open_file_with_app", {
-      appPath: params.appPath,
-      args: params.args,
-      id: params.id,
-      filePath: params.filePath,
-    }),
+    callIpc<void>(
+      "open_file_with_app",
+      attachOptionalTransformParams(
+        {
+          appPath: params.appPath,
+          args: params.args,
+          id: params.id,
+          filePath: params.filePath,
+        },
+        params
+      )
+    ),
 
   /**
    * ファイルをゴミ箱（リサイクルビン）へ移動し、カタログおよびキャッシュから削除
@@ -713,14 +793,30 @@ export const backendApi = {
 
   /**
    * プラグインアクションを実行
-   * @param params アクションID、画像ID、またはファイルパス
+   *
+   * 変更理由: ムードボード上のクロップ・反転・回転適用画像を一時PNG変換して外部プラグインへ渡せるようにするため。
+   *
+   * @param params アクションID、画像ID、またはファイルパス、および任意の画像変換パラメータ
    */
   executePluginAction: (params: {
     actionId: string;
     id?: number;
     path?: string;
-  }): Promise<void> =>
-    callIpc<void>("execute_plugin_action", params),
+    crop?: NormalizedCropRect | null;
+    flipH?: boolean;
+    flipV?: boolean;
+    rotation?: number;
+  }): Promise<void> => {
+    const payload: Record<string, unknown> = {
+      actionId: params.actionId,
+    };
+    if (params.id !== undefined) payload.id = params.id;
+    if (params.path !== undefined) payload.path = params.path;
+    return callIpc<void>(
+      "execute_plugin_action",
+      attachOptionalTransformParams(payload, params)
+    );
+  },
 
   /**
    * 導入済みプラグイン一覧を取得
@@ -744,10 +840,10 @@ export const backendApi = {
   /**
    * 指定した画像本体（RGBAピクセルデータ）をOSのシステムクリップボードへコピー
    *
-   * 変更理由: ムードボード上の非破壊クリッピング・反転状態に応じたオンザフライ切り抜きコピーに対応しつつ、
+   * 変更理由: ムードボード上の非破壊クリッピング・反転・回転状態に応じたオンザフライ切り抜きコピーに対応しつつ、
    * 未指定時は余分なキーを含めない既存ペイロード形式を維持するため。
    *
-   * @param params 画像ID（数値）または { id, imageId, filePath, crop, flipH, flipV }
+   * @param params 画像ID（数値）または { id, imageId, filePath, crop, flipH, flipV, rotation }
    */
   copyImageToClipboard: (
     params:
@@ -759,6 +855,7 @@ export const backendApi = {
           crop?: NormalizedCropRect | null;
           flipH?: boolean;
           flipV?: boolean;
+          rotation?: number;
         }
   ): Promise<void> => {
     if (typeof params === "number") {
@@ -769,16 +866,10 @@ export const backendApi = {
       imageId: params.imageId ?? params.id,
       filePath: params.filePath,
     };
-    if (params.crop !== undefined) {
-      payload.crop = params.crop;
-    }
-    if (params.flipH !== undefined) {
-      payload.flipH = params.flipH;
-    }
-    if (params.flipV !== undefined) {
-      payload.flipV = params.flipV;
-    }
-    return callIpc<void>("copy_image_to_clipboard", payload);
+    return callIpc<void>(
+      "copy_image_to_clipboard",
+      attachOptionalTransformParams(payload, params)
+    );
   },
 
   /**

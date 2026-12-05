@@ -13,10 +13,14 @@ import { getOriginalImageUrl, getThumbnailUrl, isMobileEnvironment } from "../..
 import { selectLocalizedText } from "../../locales";
 import { useAppStore } from "../../store";
 import { confirmDialog } from "../../utils/dialog";
+import { normalizeExternalAppPath } from "../../utils/path";
 import {
+  ROTATION_EPSILON,
   hasEffectiveImageTransform,
   isCropActive,
+  isRotationActive,
   normalizeCropRect,
+  normalizeRotationDegrees,
   type ImageTransformParams,
   type NormalizedCropRect,
 } from "../../utils/boardCrop";
@@ -50,12 +54,18 @@ export function isPluginIdEnabled(id: string, enabledPlugins: string[]): boolean
 /**
  * 画面下部に一時的なトースト通知を表示する共通ヘルパー
  *
- * 変更理由: パスコピー・画像本体コピー・類似検索ガイド通知時の一貫した視覚フィードバックを提供するため。
+ * 変更理由: パスコピー・画像本体コピー・類似検索ガイド通知および
+ * 外部アプリ連携等の実行エラー通知で一貫した視覚フィードバックを提供するため。
  *
  * @param message 表示メッセージ
  * @param durationMs 表示ミリ秒（省略時は 2000ms）
+ * @param variant 表示種別（"info" | "error"、省略時は "info"）
  */
-export function showCopyToast(message: string, durationMs = 2000): void {
+export function showCopyToast(
+  message: string,
+  durationMs = 2000,
+  variant: "info" | "error" = "info"
+): void {
   if (typeof navigator !== "undefined" && navigator.vibrate) {
     try {
       navigator.vibrate(30);
@@ -66,8 +76,12 @@ export function showCopyToast(message: string, durationMs = 2000): void {
     if (existing) existing.remove();
     const toast = document.createElement("div");
     toast.id = "imv-copy-toast";
+    const styleClass =
+      variant === "error"
+        ? "bg-surface/95 text-red-200 border border-red-500/70 max-w-[90vw] break-all"
+        : "bg-surface/95 text-textPrimary border border-accent/60";
     toast.className =
-      "fixed bottom-6 left-1/2 -translate-x-1/2 z-[9999] bg-surface/95 text-textPrimary px-4 py-2 rounded-lg shadow-2xl border border-accent/60 text-xs font-medium flex items-center gap-2 pointer-events-none transition-all duration-300 animate-in fade-in";
+      `fixed bottom-6 left-1/2 -translate-x-1/2 z-[9999] ${styleClass} px-4 py-2 rounded-lg shadow-2xl text-xs font-medium flex items-center gap-2 pointer-events-none transition-all duration-300 animate-in fade-in`;
     toast.textContent = message;
     document.body.appendChild(toast);
     setTimeout(() => {
@@ -83,11 +97,11 @@ export function showCopyToast(message: string, durationMs = 2000): void {
  * 変更理由: バックエンドコピーが失敗した環境でもクリップボードへ画像をコピー可能にするため。
  * 画像読み込みと PNG エンコードの非同期処理中に User Activation（ユーザー操作権限）が消失するのを防ぐため、
  * ClipboardItem へ Promise<Blob> を直接渡す方式を優先し、未対応環境・テストモック向けには同期 Blob へフォールバックする。
- * また、ムードボード上のクロップ・反転状態が指定された場合は可視領域の切り抜きと反転を適用してエンコードする。
+ * また、ムードボード上のクロップ・反転・回転状態が指定された場合は可視領域の切り抜き・反転・回転後AABBサイズ描画を適用してエンコードする。
  *
  * @param recordId 画像ID
  * @param recordRev リビジョン
- * @param transform 任意のクロップ・反転パラメータ
+ * @param transform 任意のクロップ・反転・回転パラメータ
  * @return コピーに成功した場合は true、失敗または非対応環境の場合は false
  */
 async function copyImageViaBrowserCanvasFallback(
@@ -110,6 +124,9 @@ async function copyImageViaBrowserCanvasFallback(
     transform?.crop && isCropActive(transform.crop) ? transform.crop : undefined;
   const flipH = Boolean(transform?.flipH);
   const flipV = Boolean(transform?.flipV);
+  const rotationDeg = isRotationActive(transform?.rotation)
+    ? normalizeRotationDegrees(transform?.rotation)
+    : 0;
 
   const loadImg = (url: string): Promise<HTMLImageElement> =>
     new Promise((resolve, reject) => {
@@ -152,25 +169,62 @@ async function copyImageViaBrowserCanvasFallback(
       ? Math.min(Math.max(1, Math.round(norm.h * natH)), Math.max(1, natH - sy))
       : natH;
 
-    canvas.width = sw;
-    canvas.height = sh;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Canvas 2D context is unavailable");
-    }
+    if (rotationDeg === 0) {
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("Canvas 2D context is unavailable");
+      }
 
-    if (!norm && !flipH && !flipV) {
-      ctx.drawImage(img, 0, 0);
+      if (!norm && !flipH && !flipV) {
+        ctx.drawImage(img, 0, 0);
+      } else {
+        if (flipH || flipV) {
+          ctx.save();
+          ctx.translate(flipH ? canvas.width : 0, flipV ? canvas.height : 0);
+          ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+        if (flipH || flipV) {
+          ctx.restore();
+        }
+      }
     } else {
+      const rad = (rotationDeg * Math.PI) / 180;
+      let outW: number;
+      let outH: number;
+      if (
+        Math.abs(rotationDeg - 90) < ROTATION_EPSILON ||
+        Math.abs(rotationDeg - 270) < ROTATION_EPSILON
+      ) {
+        outW = sh;
+        outH = sw;
+      } else if (Math.abs(rotationDeg - 180) < ROTATION_EPSILON) {
+        outW = sw;
+        outH = sh;
+      } else {
+        const cos = Math.abs(Math.cos(rad));
+        const sin = Math.abs(Math.sin(rad));
+        outW = Math.max(1, Math.ceil(sw * cos + sh * sin));
+        outH = Math.max(1, Math.ceil(sw * sin + sh * cos));
+      }
+
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("Canvas 2D context is unavailable");
+      }
+
+      ctx.save();
+      ctx.translate(outW / 2, outH / 2);
+      ctx.rotate(rad);
       if (flipH || flipV) {
-        ctx.save();
-        ctx.translate(flipH ? canvas.width : 0, flipV ? canvas.height : 0);
         ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
       }
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-      if (flipH || flipV) {
-        ctx.restore();
-      }
+      ctx.drawImage(img, sx, sy, sw, sh, -sw / 2, -sh / 2, sw, sh);
+      ctx.restore();
     }
 
     const blob = await new Promise<Blob | null>((resolve) =>
@@ -345,11 +399,12 @@ export function isLikelyDirectImageUrl(rawUrl: string): boolean {
 }
 
 /**
- * 変換パラメータから実際に適用が必要な有効なクロップ・反転情報のみを正規化抽出する
+ * 変換パラメータから実際に適用が必要な有効なクロップ・反転・回転情報のみを正規化抽出する
  *
- * 変更理由: クリップボードコピーと類似画像Web検索で共通の有効変換判定ロジックを重複なく扱うため。
+ * 変更理由: クリップボードコピー、類似画像Web検索、外部アプリ連携で共通の有効変換判定ロジックを重複なく扱うため。
+ * 回転が 0°（ROTATION_EPSILON 以内）の場合は rotation プロパティ自体を省略し、既存テスト・ペイロードと後方互換を保つ。
  *
- * @param transform 入力変換パラメータ（クロップ・水平反転・垂直反転）
+ * @param transform 入力変換パラメータ（クロップ・水平反転・垂直反転・回転）
  * @return 有効な変換が存在する場合は正規化済みパラメータ、無変換の場合は undefined
  */
 function resolveEffectiveTransform(
@@ -360,11 +415,47 @@ function resolveEffectiveTransform(
   }
   const effectiveCrop =
     transform?.crop && isCropActive(transform.crop) ? transform.crop : undefined;
-  return {
+  const result: ImageTransformParams = {
     crop: effectiveCrop,
     flipH: Boolean(transform?.flipH),
     flipV: Boolean(transform?.flipV),
   };
+  if (isRotationActive(transform?.rotation)) {
+    result.rotation = normalizeRotationDegrees(transform?.rotation);
+  }
+  return result;
+}
+
+/**
+ * 外部アプリ・プラグイン起動用の有効変換パラメータオブジェクトを生成する内部ヘルパー
+ *
+ * 変更理由: `action.open_default`、`createCustomActionPlugin`、`createDynamicPluginAction` 間で
+ * 「有効な変換（crop / flipH / flipV / rotation）のみを抽出し、無変換時は余分なキーを含めない」処理を共有するため。
+ *
+ * @param transform 入力変換パラメータ
+ * @return 有効な変換パラメータのみを含むオブジェクト（無変換時は undefined）
+ */
+function buildEffectiveActionTransformPayload(
+  transform?: ImageTransformParams | null
+): Partial<ImageTransformParams> | undefined {
+  const effective = resolveEffectiveTransform(transform);
+  if (!effective) {
+    return undefined;
+  }
+  const payload: Partial<ImageTransformParams> = {};
+  if (effective.crop) {
+    payload.crop = effective.crop;
+  }
+  if (effective.flipH) {
+    payload.flipH = true;
+  }
+  if (effective.flipV) {
+    payload.flipV = true;
+  }
+  if (effective.rotation !== undefined) {
+    payload.rotation = effective.rotation;
+  }
+  return payload;
 }
 
 /**
@@ -405,6 +496,9 @@ export async function executeSimilarImageSearch(
         crop: effectiveTransform.crop,
         flipH: effectiveTransform.flipH,
         flipV: effectiveTransform.flipV,
+        ...(effectiveTransform.rotation !== undefined
+          ? { rotation: effectiveTransform.rotation }
+          : {}),
       });
     } else {
       await backendApi.copyImageToClipboard(recordId);
@@ -428,7 +522,7 @@ export async function executeSimilarImageSearch(
   }
 
   // 3. 無変換かつ sourceUrl が直接取得可能な公開画像URLであり、engine.urlTemplate が存在する場合はURL指定検索を開く
-  //    （クロップ・反転適用時は元画像URLでは可視領域と一致しないため urlTemplate 検索をバイパス）
+  //    （クロップ・反転・回転適用時は元画像URLでは可視領域と一致しないため urlTemplate 検索をバイパス）
   const rawSourceUrl = resolvedDetail?.sourceUrl?.trim();
   const urlTemplate = engine.urlTemplate?.trim();
 
@@ -438,7 +532,7 @@ export async function executeSimilarImageSearch(
     return;
   }
 
-  // 4. ローカル画像（または記事ページURL・URL検索非対応エンジン・クロップ/反転済み画像）の場合はバックエンド経由の自動検索を試行
+  // 4. ローカル画像（または記事ページURL・URL検索非対応エンジン・クロップ/反転/回転済み画像）の場合はバックエンド経由の自動検索を試行
   let uploadRes: SimilarSearchUploadResult | null = null;
   try {
     const uploadPayload = effectiveTransform
@@ -451,6 +545,9 @@ export async function executeSimilarImageSearch(
           crop: effectiveTransform.crop,
           flipH: effectiveTransform.flipH,
           flipV: effectiveTransform.flipV,
+          ...(effectiveTransform.rotation !== undefined
+            ? { rotation: effectiveTransform.rotation }
+            : {}),
         }
       : {
           id: recordId,
@@ -530,6 +627,7 @@ export async function copyImageWithToast(params: {
   crop?: NormalizedCropRect | null;
   flipH?: boolean;
   flipV?: boolean;
+  rotation?: number;
 }): Promise<void> {
   const locale = useAppStore.getState().locale ?? "ja";
   const effectiveTransform = resolveEffectiveTransform(params);
@@ -550,6 +648,9 @@ export async function copyImageWithToast(params: {
         crop: effectiveTransform.crop,
         flipH: effectiveTransform.flipH,
         flipV: effectiveTransform.flipV,
+        ...(effectiveTransform.rotation !== undefined
+          ? { rotation: effectiveTransform.rotation }
+          : {}),
       });
     } else {
       await backendApi.copyImageToClipboard(params);
@@ -606,6 +707,14 @@ export const builtInActionPlugins: ContextMenuActionPlugin[] = [
     isAvailable: (_record, enabledPlugins) =>
       isPluginIdEnabled("action.open_default", enabledPlugins),
     execute: async (context) => {
+      const transformPayload = buildEffectiveActionTransformPayload(context.transform);
+      if (transformPayload) {
+        await backendApi.openFileWithDefaultApp({
+          id: context.record.id,
+          ...transformPayload,
+        });
+        return;
+      }
       await backendApi.openFileWithDefaultApp({ id: context.record.id });
     },
   },
@@ -645,6 +754,7 @@ export const builtInActionPlugins: ContextMenuActionPlugin[] = [
         crop: context.transform?.crop,
         flipH: context.transform?.flipH,
         flipV: context.transform?.flipV,
+        rotation: context.transform?.rotation,
       });
     },
   },
@@ -876,8 +986,19 @@ export function createCustomActionPlugin(
         filePath = detail.filePath;
       }
       const args = item.args ? [item.args] : undefined;
+      const transformPayload = buildEffectiveActionTransformPayload(context.transform);
+      if (transformPayload) {
+        await backendApi.openFileWithApp({
+          appPath: normalizeExternalAppPath(item.appPath),
+          id: context.record.id,
+          filePath,
+          args,
+          ...transformPayload,
+        });
+        return;
+      }
       await backendApi.openFileWithApp({
-        appPath: item.appPath,
+        appPath: normalizeExternalAppPath(item.appPath),
         filePath,
         args,
       });
@@ -934,6 +1055,16 @@ export function createDynamicPluginAction(
       if (!filePath) {
         const detail = await backendApi.getImageDetail(context.record.id);
         filePath = detail.filePath;
+      }
+      const transformPayload = buildEffectiveActionTransformPayload(context.transform);
+      if (transformPayload) {
+        await backendApi.executePluginAction({
+          actionId: def.id,
+          id: context.record.id,
+          path: filePath,
+          ...transformPayload,
+        });
+        return;
       }
       await backendApi.executePluginAction({
         actionId: def.id,

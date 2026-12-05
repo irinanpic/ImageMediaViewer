@@ -6,6 +6,14 @@ import type { BoardItem } from "../types/board";
 export const CROP_EPSILON = 0.001;
 
 /**
+ * 回転角度が実質的に無回転（0°/360°）かを判定するための許容誤差（度）
+ *
+ * 変更理由: ドラッグ回転操作や浮動小数点演算による 0°/360° 付近の微小誤差で
+ * 不要なオンザフライ画像再エンコードが走るのを防ぐため。
+ */
+export const ROTATION_EPSILON = 0.01;
+
+/**
  * ドラッグによるクリッピング確定を許可する最小正規化サイズ比率
  */
 export const MIN_CROP_RATIO = 0.03;
@@ -29,12 +37,19 @@ export interface NormalizedCropRect {
 }
 
 /**
- * オンザフライ画像変換（切り抜き＋反転）パラメータ
+ * オンザフライ画像変換（切り抜き＋反転＋回転）パラメータ
+ *
+ * 変更理由: キャンバス上の回転状態もクリップボードコピー・類似検索・外部アプリ連携へ引き継ぐため。
  */
 export interface ImageTransformParams {
+  /** 正規化されたクリッピング矩形（0.0〜1.0） */
   crop?: NormalizedCropRect | null;
+  /** 水平反転フラグ */
   flipH?: boolean;
+  /** 垂直反転フラグ */
   flipV?: boolean;
+  /** 時計回り回転角度（度数法） */
+  rotation?: number;
 }
 
 /**
@@ -189,10 +204,45 @@ export function isCropActive(crop?: NormalizedCropRect | null): boolean {
 }
 
 /**
- * 画像に対して視覚的変換（実効的なクロップ、左右反転、上下反転のいずれか）が適用されているか判定する
+ * 回転角度（度数法）を [0, 360) の範囲へ正規化し、0°/360° 近傍の微小値を 0 に丸める
+ *
+ * 変更理由: 負角・360°超え・非有限値・浮動小数誤差を統一的に正規化し、
+ * フロントエンドと Rust バックエンド間で「実効的な回転の有無」を一致させるため。
+ *
+ * @param rotation 入力回転角度（度、null/undefined 可）
+ * @return 正規化された回転角度（0 以上 360 未満、無回転時は 0）
+ */
+export function normalizeRotationDegrees(rotation?: number | null): number {
+  if (rotation === null || rotation === undefined || !Number.isFinite(rotation)) {
+    return 0;
+  }
+  let normalized = rotation % 360;
+  if (normalized < 0) {
+    normalized += 360;
+  }
+  if (normalized < ROTATION_EPSILON || Math.abs(360 - normalized) < ROTATION_EPSILON) {
+    return 0;
+  }
+  return normalized;
+}
+
+/**
+ * 回転角度が実質的に無回転（0°）と異なる実効回転かどうかを判定する
+ *
+ * 変更理由: 微小な回転誤差で不要な画像再エンコードや外部 URL 検索バイパスが起きないよう判定を一元化するため。
+ *
+ * @param rotation 判定対象の回転角度（度、null/undefined 可）
+ * @return 実効的な回転が適用されていれば true
+ */
+export function isRotationActive(rotation?: number | null): boolean {
+  return normalizeRotationDegrees(rotation) !== 0;
+}
+
+/**
+ * 画像に対して視覚的変換（実効的なクロップ、左右反転、上下反転、回転のいずれか）が適用されているか判定する
  *
  * 変更理由: 変換が存在する場合に外部公開URL直リンクをバイパスし、
- * 見かけ通りの切り抜き＋反転画像でコピーや類似画像検索を実行するため。
+ * 見かけ通りの切り抜き＋反転＋回転画像でコピーや類似画像検索・外部アプリ連携を実行するため。
  *
  * @param transform 変換パラメータ
  * @return 視覚的変換が1つでも有効であれば true
@@ -203,7 +253,8 @@ export function hasEffectiveImageTransform(
   return Boolean(
     (transform?.crop && isCropActive(transform.crop)) ||
       transform?.flipH ||
-      transform?.flipV
+      transform?.flipV ||
+      isRotationActive(transform?.rotation)
   );
 }
 

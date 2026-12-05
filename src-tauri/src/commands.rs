@@ -2645,34 +2645,251 @@ pub async fn request_all_files_access(#[allow(unused_variables)] app: AppHandle)
     }
 }
 
+/// 指定ディレクトリ内の通常ファイルを更新日時の降順（新しい順）に並べ、
+/// 保持上限（`max_keep`）を超過した古いファイルをベストエフォートで削除する
+///
+/// 変更理由: 外部アプリ起動時の一時変換 PNG（`board_open_temp`）および
+/// ムードボード出力一時ファイル（`moodboard_exports`）がディスクを圧迫し続けないようにするため。
+///
+/// @param dir 整理対象ディレクトリパス
+/// @param max_keep 残す最大ファイル数
+fn cleanup_old_temp_files(dir: &Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((path, modified));
+    }
+    if files.len() <= max_keep {
+        return;
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    for (old_path, _) in files.into_iter().skip(max_keep) {
+        let _ = std::fs::remove_file(&old_path);
+    }
+}
+
+/// 元ファイルパス・リビジョン・変換条件（クロップ/反転/回転）から決定論的な一時 PNG ファイル名を生成する
+///
+/// 変更理由: 同一画像・同一変換条件では同じファイル名（`{stem}_{hash12}.png`）を返し、
+/// 元ファイル更新（`rev`）や変換パラメータが変化した場合のみ別ファイル名になる決定論的命名を保証するため。
+///
+/// @param raw_path 元画像ファイルパス（またはアーカイブ仮想パス）
+/// @param rev 画像リビジョン（DB の `file_mtime`、パス直接指定時は `0`）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を適用するかどうか
+/// @param flip_v 上下反転を適用するかどうか
+/// @param rotation 回転角度（度）
+/// @return `{stem}_{hash12}.png` 形式の安全なファイル名
+fn build_transformed_temp_filename(
+    raw_path: &str,
+    rev: i64,
+    crop: Option<&crate::models::NormalizedCropRect>,
+    flip_h: bool,
+    flip_v: bool,
+    rotation: f64,
+) -> String {
+    let raw_stem = Path::new(raw_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let sanitized_stem = sanitize_export_file_stem(raw_stem);
+    let stem: String = sanitized_stem.chars().take(64).collect();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(raw_path.len() as u64).to_le_bytes());
+    hasher.update(raw_path.as_bytes());
+    hasher.update(&rev.to_le_bytes());
+
+    match crop.filter(|c| crate::similar_search::is_effective_crop(c)) {
+        Some(c) => {
+            hasher.update(&[1]);
+            hasher.update(&c.x.to_bits().to_le_bytes());
+            hasher.update(&c.y.to_bits().to_le_bytes());
+            hasher.update(&c.w.to_bits().to_le_bytes());
+            hasher.update(&c.h.to_bits().to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+
+    hasher.update(&[u8::from(flip_h), u8::from(flip_v)]);
+    let norm_rot = crate::similar_search::normalize_rotation_degrees(Some(rotation));
+    let rot_bits = if norm_rot == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        norm_rot.to_bits()
+    };
+    hasher.update(&rot_bits.to_le_bytes());
+
+    let hex = hasher.finalize().to_hex();
+    let hash12 = &hex[..12];
+    format!("{}_{}.png", stem, hash12)
+}
+
+/// Android 環境でプラグインアクション起動時に渡す MIME タイプとパッケージ名を解決する
+///
+/// 変更理由: `action.open_clip_studio` へ `.png` ファイル（変換後一時PNGやボード出力）を渡した場合に
+/// MIME が `"application/x-clip"` になってしまう既存バグを修正し、かつ Windows 等でも `cargo test` で
+/// 検証できるよう `#[cfg]` 外に配置するため。
+///
+/// @param action_id プラグインアクション識別子
+/// @param target_path 開く対象の実ファイルパス
+/// @return `(mime_type, package_name)` のタプル
+#[allow(dead_code)]
+fn resolve_android_plugin_open_params(
+    action_id: &str,
+    target_path: &str,
+) -> (Option<&'static str>, Option<&'static str>) {
+    let lower = target_path.to_lowercase();
+    let is_clip_file = lower.ends_with(".clip");
+    let mime = if is_clip_file {
+        Some("application/x-clip")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else {
+        None
+    };
+    let package = if action_id == "action.open_clip_studio" || is_clip_file {
+        Some("jp.co.celsys.clipstudiopaint.googleplay")
+    } else {
+        None
+    };
+    (mime, package)
+}
+
+/// 外部アプリ・プラグイン・OS既定アプリで開く対象ファイルの実パスを解決する
+///
+/// 変更理由: ムードボードの非破壊変換（クロップ・反転・回転）が有効な場合は元ファイルを改変せず、
+/// `cache_dir/board_open_temp` へ変換済み一時 PNG を書き出してそのパスを返し、
+/// 無変換時は従来通り元パス（またはアーカイブ一時展開パス）を返却するため。
+///
+/// @param state アプリケーション共有状態
+/// @param id 画像ID（オプション）
+/// @param path ファイルパス（オプション）
+/// @param crop 適用する正規化クロップ矩形（オプション）
+/// @param flip_h 左右反転を行うかどうか
+/// @param flip_v 上下反転を行うかどうか
+/// @param rotation 時計回り回転角度（度、オプション）
+/// @return 外部アプリへ渡す実ファイルパス文字列
+fn resolve_open_target_path(
+    state: &AppState,
+    id: Option<i64>,
+    path: Option<String>,
+    crop: Option<&crate::models::NormalizedCropRect>,
+    flip_h: bool,
+    flip_v: bool,
+    rotation: Option<f64>,
+) -> Result<String, AppError> {
+    let has_effective_transform = crop
+        .map_or(false, crate::similar_search::is_effective_crop)
+        || flip_h
+        || flip_v
+        || crate::similar_search::is_effective_rotation(rotation);
+
+    if !has_effective_transform {
+        let raw_target_path = if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+            p
+        } else if let Some(img_id) = id {
+            let conn = state.db.reader()?;
+            crate::db::repo::get_image_file_info(&conn, img_id)?
+                .map(|(p, _, _, _)| p)
+                .ok_or_else(|| AppError::not_found("画像が見つかりません"))?
+        } else {
+            return Err(AppError::invalid_argument(
+                "パスまたは画像IDを指定してください",
+            ));
+        };
+        return resolve_virtual_path_to_real_or_temp(state, &raw_target_path);
+    }
+
+    let (raw_path, orientation, rev) = if let Some(img_id) = id {
+        let conn = state.db.reader()?;
+        let src = crate::db::repo::get_thumb_source(&conn, img_id)?
+            .ok_or_else(|| AppError::not_found("画像が見つかりません"))?;
+        (src.file_path, src.orientation as i32, src.file_mtime)
+    } else if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+        (p, 1, 0)
+    } else {
+        return Err(AppError::invalid_argument(
+            "パスまたは画像IDを指定してください",
+        ));
+    };
+
+    let resolved_path = PathBuf::from(&raw_path);
+    ensure_image_source_exists(&resolved_path, &raw_path)?;
+    let oriented = load_oriented_dynamic_image(state, &resolved_path, &raw_path, orientation)?;
+    let transformed =
+        crate::similar_search::apply_image_transform(oriented, crop, flip_h, flip_v, rotation);
+
+    let temp_dir = state.cache_dir.join("board_open_temp");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| AppError::io(format!("一時変換ディレクトリの作成に失敗: {}", e)))?;
+
+    let norm_rot = crate::similar_search::normalize_rotation_degrees(rotation);
+    let filename =
+        build_transformed_temp_filename(&raw_path, rev, crop, flip_h, flip_v, norm_rot);
+    let temp_path = temp_dir.join(filename);
+    transformed
+        .save_with_format(&temp_path, image::ImageFormat::Png)
+        .map_err(|e| AppError::io(format!("一時変換PNGの保存に失敗: {}", e)))?;
+
+    cleanup_old_temp_files(&temp_dir, 50);
+
+    Ok(temp_path.to_string_lossy().to_string())
+}
+
 /// ファイルをOS既定の関連付けアプリケーションで開く
 ///
 /// 変更理由: アクションプラグイン「既定のアプリで開く」のバックエンド処理。
 /// モバイル環境（Android）およびデスクトップ環境でOS標準のファイルオープンAPIを抽象化して実行する。
+/// ムードボードの非破壊変換（クロップ・反転・回転）が指定された場合は一時 PNG を生成して開く。
 ///
 /// @param app Tauri AppHandle
 /// @param state アプリケーション状態
 /// @param id 画像ID（省略可能）
 /// @param path ファイルパス（省略時はIDから検索）
+/// @param crop 適用する正規化クロップ矩形（省略可能）
+/// @param flip_h 左右反転を行うかどうか（省略時は false）
+/// @param flip_v 上下反転を行うかどうか（省略時は false）
+/// @param rotation 時計回り回転角度（度、省略可能）
 #[command]
 pub async fn open_file_with_default_app(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: Option<i64>,
     path: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+    rotation: Option<f64>,
 ) -> Result<(), AppError> {
-    let raw_target_path = if let Some(p) = path {
-        p
-    } else if let Some(img_id) = id {
-        let conn = state.db.reader()?;
-        crate::db::repo::get_image_file_info(&conn, img_id)?
-            .map(|(p, _, _, _)| p)
-            .ok_or_else(|| AppError::not_found("画像が見つかりません"))?
-    } else {
-        return Err(AppError::invalid_argument("パスまたは画像IDを指定してください"));
-    };
-
-    let target_path = resolve_virtual_path_to_real_or_temp(&state, &raw_target_path)?;
+    let state_clone = Arc::clone(&state);
+    let do_flip_h = flip_h.unwrap_or(false);
+    let do_flip_v = flip_v.unwrap_or(false);
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        resolve_open_target_path(
+            &state_clone,
+            id,
+            path,
+            crop.as_ref(),
+            do_flip_h,
+            do_flip_v,
+            rotation,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))??;
 
     #[cfg(target_os = "android")]
     {
@@ -2775,12 +2992,17 @@ pub async fn get_plugin_actions(
 /// 変更理由: 特定アプリ（CLIP STUDIO等）への依存を本体コアから完全に切り離し、
 /// マニフェスト（plugin.json）に記載されたコマンド・引数定義に基づいて
 /// 汎用的に外部ツールを起動できるようにするため。
+/// ムードボードの非破壊変換（クロップ・反転・回転）が指定された場合は一時 PNG を生成して開く。
 ///
 /// @param app Tauri AppHandle
 /// @param state アプリケーション状態
 /// @param action_id アクション識別子 (例: "action.open_clip_studio")
 /// @param id 画像ID（省略可能）
 /// @param path ファイルパス（省略可能）
+/// @param crop 適用する正規化クロップ矩形（省略可能）
+/// @param flip_h 左右反転を行うかどうか（省略時は false）
+/// @param flip_v 上下反転を行うかどうか（省略時は false）
+/// @param rotation 時計回り回転角度（度、省略可能）
 #[command]
 pub async fn execute_plugin_action(
     app: AppHandle,
@@ -2788,19 +3010,27 @@ pub async fn execute_plugin_action(
     action_id: String,
     id: Option<i64>,
     path: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+    rotation: Option<f64>,
 ) -> Result<(), AppError> {
-    let raw_target_path = if let Some(p) = path {
-        p
-    } else if let Some(img_id) = id {
-        let conn = state.db.reader()?;
-        crate::db::repo::get_image_file_info(&conn, img_id)?
-            .map(|(p, _, _, _)| p)
-            .ok_or_else(|| AppError::not_found("画像が見つかりません"))?
-    } else {
-        return Err(AppError::invalid_argument("パスまたは画像IDを指定してください"));
-    };
-
-    let target_path = resolve_virtual_path_to_real_or_temp(&state, &raw_target_path)?;
+    let state_clone = Arc::clone(&state);
+    let do_flip_h = flip_h.unwrap_or(false);
+    let do_flip_v = flip_v.unwrap_or(false);
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        resolve_open_target_path(
+            &state_clone,
+            id,
+            path,
+            crop.as_ref(),
+            do_flip_h,
+            do_flip_v,
+            rotation,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))??;
 
     let action_def = state
         .format_plugins
@@ -2867,17 +3097,10 @@ pub async fn execute_plugin_action(
     }
 
     // 2. Android環境での起動:
-    // CLIP STUDIO PAINT または .clip 拡張子の場合は専用パッケージとMIMEタイプを指定して起動
+    // CLIP STUDIO PAINT または .clip / .png 拡張子に応じて適切なMIMEタイプとパッケージ名を解決
     #[cfg(target_os = "android")]
     {
-        let is_clip = action_id == "action.open_clip_studio"
-            || target_path.to_lowercase().ends_with(".clip");
-        let mime = if is_clip { Some("application/x-clip") } else { None };
-        let package = if is_clip {
-            Some("jp.co.celsys.clipstudiopaint.googleplay")
-        } else {
-            None
-        };
+        let (mime, package) = resolve_android_plugin_open_params(&action_id, &target_path);
 
         crate::android_native::open_file(&app, &target_path, mime, package)?;
         Ok(())
@@ -2932,6 +3155,108 @@ fn parse_command_args(input: &str) -> Vec<String> {
     args
 }
 
+/// 外部アプリ設定文字列から実行ファイルパスと先頭引数群を安全に分離・正規化する
+///
+/// 変更理由: Windows エクスプローラーの「パスのコピー」等で付与される前後のダブルクォートを
+/// 自動除去するとともに、引用符付き実行ファイルパスの後ろにオプション引数が続くケースを
+/// 安全に分離し、かつ引用符なしのスペース含有パス（`C:\Program Files\...`）は破壊しないようにするため。
+///
+/// @param raw_app_path 設定されたアプリパスまたは実行コマンド文字列
+/// @return `(実行ファイルパスまたはコマンド名, 先頭引数リスト)`
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn resolve_external_app_command(raw_app_path: &str) -> Result<(String, Vec<String>), AppError> {
+    let trimmed = raw_app_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_argument(
+            "起動するアプリケーションのパスまたはコマンドを入力してください",
+        ));
+    }
+
+    let first_char = trimmed.chars().next().unwrap();
+    if first_char == '"' || first_char == '\'' {
+        if let Some(end_offset) = trimmed[1..].find(first_char) {
+            let exe = trimmed[1..1 + end_offset].trim();
+            let after_quote = &trimmed[1 + end_offset + 1..];
+            let rest = after_quote.trim();
+            if exe.is_empty() {
+                return Err(AppError::invalid_argument(
+                    "起動するアプリケーションのパスが空です",
+                ));
+            }
+            if rest.is_empty() {
+                return Ok((exe.to_string(), Vec::new()));
+            }
+            // 閉じ引用符直後が空白で後続引数があるケースのみ引数分離を許可
+            if after_quote
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(false)
+            {
+                return Ok((exe.to_string(), parse_command_args(rest)));
+            }
+        }
+    }
+
+    Ok((trimmed.to_string(), Vec::new()))
+}
+
+/// 外部アプリ起動用の実行パスと最終コマンドライン引数リストを構築する
+///
+/// 変更理由: `open_file_with_app` からプロセス起動前の引数組み立てを切り出して単体テスト可能にし、
+/// `{path}` 置換および未指定時の末尾パス自動付与を一貫して処理するため。
+///
+/// @param raw_app_path 設定されたアプリパスまたはコマンド
+/// @param args 引数テンプレート文字列の配列（オプション）
+/// @param target_path 開く対象ファイルの実パス
+/// @return `(実行ファイルパス, 最終引数リスト)`
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_external_app_invocation(
+    raw_app_path: &str,
+    args: Option<&[String]>,
+    target_path: &str,
+) -> Result<(String, Vec<String>), AppError> {
+    let (exe_path, leading_args) = resolve_external_app_command(raw_app_path)?;
+    let mut final_args = Vec::new();
+    let mut path_inserted = false;
+
+    for arg in leading_args {
+        if arg.contains("{path}") {
+            path_inserted = true;
+            final_args.push(arg.replace("{path}", target_path));
+        } else {
+            final_args.push(arg);
+        }
+    }
+
+    if let Some(extra_args) = args {
+        for raw_arg in extra_args {
+            let tokens = parse_command_args(raw_arg);
+            for token in tokens {
+                let mut cleaned = token;
+                if (cleaned.starts_with('"') && cleaned.ends_with('"') && cleaned.len() >= 2)
+                    || (cleaned.starts_with('\'') && cleaned.ends_with('\'') && cleaned.len() >= 2)
+                {
+                    cleaned = cleaned[1..cleaned.len() - 1].to_string();
+                }
+
+                if cleaned.contains("{path}") {
+                    path_inserted = true;
+                    final_args.push(cleaned.replace("{path}", target_path));
+                } else {
+                    final_args.push(cleaned);
+                }
+            }
+        }
+    }
+
+    if !path_inserted {
+        final_args.push(target_path.to_string());
+    }
+
+    Ok((exe_path, final_args))
+}
+
 /// ユーザー登録された外部アプリケーションでファイルを開く
 ///
 /// 変更理由: カスタム右クリックメニュー項目から指定のペイントソフト等を起動するため。
@@ -2943,6 +3268,10 @@ fn parse_command_args(input: &str) -> Vec<String> {
 /// @param args コマンド引数リスト（オプション）
 /// @param id 画像ID（省略可能）
 /// @param file_path 対象ファイルパス（省略時はIDから検索）
+/// @param crop 適用する正規化クロップ矩形（省略可能）
+/// @param flip_h 左右反転を行うかどうか（省略時は false）
+/// @param flip_v 上下反転を行うかどうか（省略時は false）
+/// @param rotation 時計回り回転角度（度、省略可能）
 #[command]
 pub async fn open_file_with_app(
     #[allow(unused_variables)] app: AppHandle,
@@ -2951,52 +3280,59 @@ pub async fn open_file_with_app(
     #[allow(unused_variables)] args: Option<Vec<String>>,
     id: Option<i64>,
     file_path: Option<String>,
+    crop: Option<crate::models::NormalizedCropRect>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+    rotation: Option<f64>,
 ) -> Result<(), AppError> {
-    let raw_target_path = if let Some(p) = file_path {
-        p
-    } else if let Some(img_id) = id {
-        let conn = state.db.reader()?;
-        crate::db::repo::get_image_file_info(&conn, img_id)?
-            .map(|(p, _, _, _)| p)
-            .ok_or_else(|| AppError::not_found("画像が見つかりません"))?
-    } else {
-        return Err(AppError::invalid_argument("ファイルパスまたは画像IDを指定してください"));
-    };
-
-    let target_path = resolve_virtual_path_to_real_or_temp(&state, &raw_target_path)?;
+    let state_clone = Arc::clone(&state);
+    let do_flip_h = flip_h.unwrap_or(false);
+    let do_flip_v = flip_v.unwrap_or(false);
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        resolve_open_target_path(
+            &state_clone,
+            id,
+            file_path,
+            crop.as_ref(),
+            do_flip_h,
+            do_flip_v,
+            rotation,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("スレッド実行エラー: {}", e)))??;
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let mut cmd = std::process::Command::new(&app_path);
-        let mut path_inserted = false;
+        let (exe_path, final_args) =
+            build_external_app_invocation(&app_path, args.as_deref(), &target_path)?;
 
-        if let Some(extra_args) = args {
-            for raw_arg in extra_args {
-                let tokens = parse_command_args(&raw_arg);
-                for token in tokens {
-                    let mut cleaned = token;
-                    if (cleaned.starts_with('"') && cleaned.ends_with('"') && cleaned.len() >= 2)
-                        || (cleaned.starts_with('\'') && cleaned.ends_with('\'') && cleaned.len() >= 2)
-                    {
-                        cleaned = cleaned[1..cleaned.len() - 1].to_string();
-                    }
-
-                    if cleaned.contains("{path}") {
-                        path_inserted = true;
-                        cmd.arg(cleaned.replace("{path}", &target_path));
-                    } else {
-                        cmd.arg(cleaned);
-                    }
-                }
+        // パス区切り文字を含む場合は実行ファイルの実在性とディレクトリ誤指定を事前検証する
+        if exe_path.contains('\\') || exe_path.contains('/') {
+            let path_obj = std::path::Path::new(&exe_path);
+            if path_obj.is_dir() {
+                tracing::warn!("外部アプリ起動エラー: フォルダが指定されました ({})", exe_path);
+                return Err(AppError::invalid_argument(format!(
+                    "フォルダではなく実行ファイルを指定してください: {}",
+                    exe_path
+                )));
+            }
+            if !path_obj.exists() {
+                tracing::warn!("外部アプリ起動エラー: 実行ファイルが見つかりません ({})", exe_path);
+                return Err(AppError::not_found(format!(
+                    "指定された外部アプリが見つかりません: {}",
+                    exe_path
+                )));
             }
         }
 
-        if !path_inserted {
-            cmd.arg(&target_path);
-        }
+        let mut cmd = std::process::Command::new(&exe_path);
+        cmd.args(&final_args);
 
-        cmd.spawn()
-            .map_err(|e| AppError::internal(format!("アプリケーションの起動に失敗: {}", e)))?;
+        cmd.spawn().map_err(|e| {
+            tracing::error!("外部アプリ ({}) の起動に失敗しました: {}", exe_path, e);
+            AppError::internal(format!("外部アプリ ({}) の起動に失敗しました: {}", exe_path, e))
+        })?;
         Ok(())
     }
     #[cfg(target_os = "android")]
@@ -3626,6 +3962,7 @@ fn write_dynamic_image_to_desktop_clipboard(
 /// @param crop 適用する正規化クロップ矩形（オプション）
 /// @param flip_h 左右反転を行うかどうか
 /// @param flip_v 上下反転を行うかどうか
+/// @param rotation 時計回り回転角度（度、オプション）
 /// @return 成功時は Ok(())、失敗時は AppError
 pub fn copy_image_to_clipboard_with_transform(
     #[allow(unused_variables)] app: Option<&AppHandle>,
@@ -3635,6 +3972,7 @@ pub fn copy_image_to_clipboard_with_transform(
     crop: Option<crate::models::NormalizedCropRect>,
     flip_h: bool,
     flip_v: bool,
+    rotation: Option<f64>,
 ) -> Result<(), AppError> {
     let (resolved_path, orientation) = if let Some(id) = image_id {
         let conn = state.db.reader()?;
@@ -3664,23 +4002,25 @@ pub fn copy_image_to_clipboard_with_transform(
             &resolved_path_str,
             orientation,
         )?;
-        let transformed = crate::similar_search::apply_image_crop_and_flip(
+        let transformed = crate::similar_search::apply_image_transform(
             oriented,
             crop.as_ref(),
             flip_h,
             flip_v,
+            rotation,
         );
         let (width, height) = write_dynamic_image_to_desktop_clipboard(transformed)?;
 
         info!(
-            "Copied image to clipboard: path={:?} ({}x{}, cropped={}, flip_h={}, flip_v={})",
+            "Copied image to clipboard: path={:?} ({}x{}, cropped={}, flip_h={}, flip_v={}, rotation={:.2})",
             resolved_path,
             width,
             height,
             crop.as_ref()
                 .map_or(false, crate::similar_search::is_effective_crop),
             flip_h,
-            flip_v
+            flip_v,
+            crate::similar_search::normalize_rotation_degrees(rotation)
         );
         Ok(())
     }
@@ -3706,9 +4046,10 @@ pub fn copy_image_to_clipboard_with_transform(
             crop.as_ref()
                 .map_or(false, crate::similar_search::is_effective_crop)
                 || flip_h
-                || flip_v;
+                || flip_v
+                || crate::similar_search::is_effective_rotation(rotation);
 
-        // アーカイブ内画像・プラグイン独自形式・回転補正・クロップ/反転が必要な画像は変換後PNGへ単一キャッシュ上書きして共有
+        // アーカイブ内画像・プラグイン独自形式・回転補正・クロップ/反転/回転が必要な画像は変換後PNGへ単一キャッシュ上書きして共有
         if is_archive || is_plugin_format || orientation != 1 || needs_transform {
             let oriented = load_oriented_dynamic_image(
                 state,
@@ -3716,11 +4057,12 @@ pub fn copy_image_to_clipboard_with_transform(
                 &resolved_path_str,
                 orientation,
             )?;
-            let transformed = crate::similar_search::apply_image_crop_and_flip(
+            let transformed = crate::similar_search::apply_image_transform(
                 oriented,
                 crop.as_ref(),
                 flip_h,
                 flip_v,
+                rotation,
             );
             let share_dir = resolve_share_cache_dir(Some(app_handle), Some(&state.cache_dir))?;
             let temp_png = share_dir.join("clipboard_image.png");
@@ -3737,7 +4079,7 @@ pub fn copy_image_to_clipboard_with_transform(
 
     #[cfg(target_os = "ios")]
     {
-        let _ = (orientation, crop, flip_h, flip_v);
+        let _ = (orientation, crop, flip_h, flip_v, rotation);
         Err(AppError::invalid_argument(
             "モバイル環境ではシステムクリップボードへの直接画像コピーはサポートされていません",
         ))
@@ -3760,7 +4102,7 @@ pub fn copy_image_to_clipboard_with_app(
     image_id: Option<i64>,
     file_path: Option<String>,
 ) -> Result<(), AppError> {
-    copy_image_to_clipboard_with_transform(app, state, image_id, file_path, None, false, false)
+    copy_image_to_clipboard_with_transform(app, state, image_id, file_path, None, false, false, None)
 }
 
 /// 画像本体をOSのシステムクリップボードへコピーする内部コア処理
@@ -3778,13 +4120,13 @@ pub fn copy_image_to_clipboard_core(
     image_id: Option<i64>,
     file_path: Option<String>,
 ) -> Result<(), AppError> {
-    copy_image_to_clipboard_with_transform(None, state, image_id, file_path, None, false, false)
+    copy_image_to_clipboard_with_transform(None, state, image_id, file_path, None, false, false, None)
 }
 
 /// 指定した画像本体（RGBAピクセルデータ、AndroidではFileProvider URI）をOSのシステムクリップボードへコピーするコマンド
 ///
 /// 変更理由: 仕様書§2.3の `id` 引数および既存の `imageId`/`filePath` 引数の両方に対応し後方互換性を維持しつつ、
-/// ムードボードの非破壊クロップ矩形・左右/上下反転指定を受け取って反映できるようにするため。
+/// ムードボードの非破壊クロップ矩形・左右/上下反転・回転指定を受け取って反映できるようにするため。
 ///
 /// @param app Tauri AppHandle
 /// @param state アプリケーション共有状態
@@ -3794,6 +4136,7 @@ pub fn copy_image_to_clipboard_core(
 /// @param crop 適用する正規化クロップ矩形（オプション）
 /// @param flip_h 左右反転を行うかどうか（オプション、未指定時は false）
 /// @param flip_v 上下反転を行うかどうか（オプション、未指定時は false）
+/// @param rotation 時計回り回転角度（度、オプション）
 /// @return 成功時は Ok(())、失敗時は AppError
 #[command]
 pub async fn copy_image_to_clipboard(
@@ -3805,6 +4148,7 @@ pub async fn copy_image_to_clipboard(
     crop: Option<crate::models::NormalizedCropRect>,
     flip_h: Option<bool>,
     flip_v: Option<bool>,
+    rotation: Option<f64>,
 ) -> Result<(), AppError> {
     let target_id = id.or(image_id);
     let do_flip_h = flip_h.unwrap_or(false);
@@ -3819,6 +4163,7 @@ pub async fn copy_image_to_clipboard(
             crop,
             do_flip_h,
             do_flip_v,
+            rotation,
         )
     })
     .await
@@ -3922,6 +4267,7 @@ pub async fn copy_png_bytes_to_clipboard(
 /// @param crop 適用する正規化クロップ矩形（オプション）
 /// @param flip_h 左右反転を行うかどうか（オプション、未指定時は false）
 /// @param flip_v 上下反転を行うかどうか（オプション、未指定時は false）
+/// @param rotation 時計回り回転角度（度、オプション）
 /// @return 実行方式・結果URL・診断情報を含む SimilarSearchUploadResult
 #[command]
 pub async fn upload_image_for_similar_search(
@@ -3935,8 +4281,9 @@ pub async fn upload_image_for_similar_search(
     crop: Option<crate::models::NormalizedCropRect>,
     flip_h: Option<bool>,
     flip_v: Option<bool>,
+    rotation: Option<f64>,
 ) -> Result<SimilarSearchUploadResult, AppError> {
-    crate::similar_search::execute_similar_search_upload(
+    crate::similar_search::execute_similar_search_upload_with_transform(
         app,
         Arc::clone(&state),
         id,
@@ -3947,6 +4294,7 @@ pub async fn upload_image_for_similar_search(
         crop,
         flip_h.unwrap_or(false),
         flip_v.unwrap_or(false),
+        rotation,
     )
     .await
 }
@@ -4075,6 +4423,7 @@ pub async fn open_board_export_in_app(
     let export_path = exports_dir.join(format!("{}_{}.png", stem, ts));
     std::fs::write(&export_path, &png_bytes)
         .map_err(|e| AppError::io(format!("一時PNGファイルの書き出しに失敗: {}", e)))?;
+    cleanup_old_temp_files(&exports_dir, 50);
 
     let path_str = export_path.to_string_lossy().to_string();
 
@@ -4085,6 +4434,10 @@ pub async fn open_board_export_in_app(
             action_id.to_string(),
             None,
             Some(path_str.clone()),
+            None,
+            None,
+            None,
+            None,
         )
         .await?;
     } else if let Some(app_path) = app_target.strip_prefix("custom:") {
@@ -4095,10 +4448,24 @@ pub async fn open_board_export_in_app(
             custom_args,
             None,
             Some(path_str.clone()),
+            None,
+            None,
+            None,
+            None,
         )
         .await?;
     } else {
-        open_file_with_default_app(app, state, None, Some(path_str.clone())).await?;
+        open_file_with_default_app(
+            app,
+            state,
+            None,
+            Some(path_str.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
     }
 
     Ok(path_str)
@@ -4944,6 +5311,301 @@ mod tests {
         assert!(
             resolve_archive_path_within_root(&root_str, &outside_zip.to_string_lossy()).is_err()
         );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn test_resolve_external_app_command_and_invocation() {
+        // 1. Windows「パスのコピー」形式（前後ダブルクォート付き）
+        let copied_path =
+            r#""C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe""#;
+        let (exe, args) = build_external_app_invocation(
+            copied_path,
+            Some(&["{path}".to_string()]),
+            r"D:\Illustrations\sample.clip",
+        )
+        .expect("引用符付きパスの解決に失敗");
+        assert_eq!(
+            exe,
+            r"C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe"
+        );
+        assert_eq!(args, vec![r"D:\Illustrations\sample.clip"]);
+
+        // 2. 前後空白付き引用符パス
+        let (exe_ws, lead_ws) =
+            resolve_external_app_command(r#"  "C:\Tools\Paint Tool\paint.exe"  "#)
+                .expect("前後空白付き引用符パスの解決に失敗");
+        assert_eq!(exe_ws, r"C:\Tools\Paint Tool\paint.exe");
+        assert!(lead_ws.is_empty());
+
+        // 3. シングルクォート囲みパス
+        let (exe_sq, lead_sq) =
+            resolve_external_app_command(r"'C:\Tools\My App\app.exe'")
+                .expect("シングルクォート囲みパスの解決に失敗");
+        assert_eq!(exe_sq, r"C:\Tools\My App\app.exe");
+        assert!(lead_sq.is_empty());
+
+        // 4. 無引用スペース含有パスは空白分割されないこと
+        let unquoted_space =
+            r"C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe";
+        let (exe_uq, lead_uq) =
+            resolve_external_app_command(unquoted_space).expect("無引用パスの解決に失敗");
+        assert_eq!(exe_uq, unquoted_space);
+        assert!(lead_uq.is_empty());
+
+        // 5. PATH コマンド名単体
+        let (exe_cmd, lead_cmd) =
+            resolve_external_app_command("mspaint.exe").expect("コマンド名の解決に失敗");
+        assert_eq!(exe_cmd, "mspaint.exe");
+        assert!(lead_cmd.is_empty());
+
+        // 6. 引用符付き実行パス＋先頭引数と引数テンプレートの結合
+        let (exe_with_flag, args_with_flag) = build_external_app_invocation(
+            r#""C:\Program Files\App\app.exe" --new-window"#,
+            Some(&["--open {path}".to_string()]),
+            r"D:\Images\art.png",
+        )
+        .expect("引用符＋先頭引数の解決に失敗");
+        assert_eq!(exe_with_flag, r"C:\Program Files\App\app.exe");
+        assert_eq!(
+            args_with_flag,
+            vec!["--new-window", "--open", r"D:\Images\art.png"]
+        );
+
+        // 7. 引数に {path} が無い場合は末尾に target_path が自動付与されること
+        let (_, args_fallback) = build_external_app_invocation(
+            "mspaint.exe",
+            Some(&["--read-only".to_string()]),
+            r"D:\Images\art.png",
+        )
+        .expect("フォールバック引数構築に失敗");
+        assert_eq!(args_fallback, vec!["--read-only", r"D:\Images\art.png"]);
+
+        // 8. 空文字および引用符のみは InvalidArgument
+        let err_empty = resolve_external_app_command("   ").expect_err("空文字が成功してしまった");
+        assert_eq!(err_empty.code, crate::error::AppErrorCode::InvalidArgument);
+
+        let err_quotes =
+            resolve_external_app_command(r#" "" "#).expect_err("引用符のみが成功してしまった");
+        assert_eq!(err_quotes.code, crate::error::AppErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn test_cleanup_old_temp_files_keeps_newest_and_ignores_subdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+
+        // サブディレクトリは通常ファイルではないため削除されないこと
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let base_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..5u64 {
+            let p = dir.join(format!("file_{}.png", i));
+            let file = std::fs::File::create(&p).unwrap();
+            file.set_modified(base_time + std::time::Duration::from_secs(i * 10))
+                .unwrap();
+        }
+
+        cleanup_old_temp_files(dir, 2);
+
+        assert!(sub.exists());
+        assert!(!dir.join("file_0.png").exists());
+        assert!(!dir.join("file_1.png").exists());
+        assert!(!dir.join("file_2.png").exists());
+        assert!(dir.join("file_3.png").exists());
+        assert!(dir.join("file_4.png").exists());
+    }
+
+    #[test]
+    fn test_build_transformed_temp_filename_deterministic_and_sensitive_to_params() {
+        let crop_a = crate::models::NormalizedCropRect {
+            x: 0.1,
+            y: 0.2,
+            w: 0.5,
+            h: 0.5,
+        };
+        let crop_b = crate::models::NormalizedCropRect {
+            x: 0.2,
+            y: 0.2,
+            w: 0.5,
+            h: 0.5,
+        };
+        let full_crop = crate::models::NormalizedCropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+
+        let name1 = build_transformed_temp_filename(
+            r"D:\Art\sample:01.png",
+            12345,
+            Some(&crop_a),
+            true,
+            false,
+            45.0,
+        );
+        let name2 = build_transformed_temp_filename(
+            r"D:\Art\sample:01.png",
+            12345,
+            Some(&crop_a),
+            true,
+            false,
+            45.0,
+        );
+        assert_eq!(name1, name2);
+        assert!(name1.starts_with("sample_01_"));
+        assert!(name1.ends_with(".png"));
+        // `{stem}_{hash12}.png` 形式（サニタイズ済みステム + 12桁ハッシュ）
+        let stem_and_hash = name1.strip_suffix(".png").unwrap();
+        let hash_part = stem_and_hash.rsplit('_').next().unwrap();
+        assert_eq!(hash_part.len(), 12);
+
+        // パラメータが異なればハッシュが変化すること
+        assert_ne!(
+            name1,
+            build_transformed_temp_filename(r"D:\Art\sample:01.png", 99999, Some(&crop_a), true, false, 45.0)
+        );
+        assert_ne!(
+            name1,
+            build_transformed_temp_filename(r"D:\Art\sample:01.png", 12345, Some(&crop_b), true, false, 45.0)
+        );
+        assert_ne!(
+            name1,
+            build_transformed_temp_filename(r"D:\Art\sample:01.png", 12345, Some(&crop_a), false, false, 45.0)
+        );
+        assert_ne!(
+            name1,
+            build_transformed_temp_filename(r"D:\Art\sample:01.png", 12345, Some(&crop_a), true, true, 45.0)
+        );
+        assert_ne!(
+            name1,
+            build_transformed_temp_filename(r"D:\Art\sample:01.png", 12345, Some(&crop_a), true, false, 90.0)
+        );
+
+        // 無効クロップ(全体)と None、および 0.0 / 360.0 は同一名に正規化されること
+        assert_eq!(
+            build_transformed_temp_filename("a.png", 0, None, false, false, 0.0),
+            build_transformed_temp_filename("a.png", 0, Some(&full_crop), false, false, 360.0)
+        );
+    }
+
+    #[test]
+    fn test_resolve_android_plugin_open_params_clip_vs_png() {
+        // .clip ファイル + action.open_clip_studio -> application/x-clip + CLIP STUDIO パッケージ
+        assert_eq!(
+            resolve_android_plugin_open_params("action.open_clip_studio", "/storage/emulated/0/art.CLIP"),
+            (
+                Some("application/x-clip"),
+                Some("jp.co.celsys.clipstudiopaint.googleplay")
+            )
+        );
+
+        // .png 一時ファイル + action.open_clip_studio -> image/png + CLIP STUDIO パッケージ（既存バグ修正検証）
+        assert_eq!(
+            resolve_android_plugin_open_params(
+                "action.open_clip_studio",
+                "/data/user/0/app/cache/board_open_temp/art_123456789abc.png"
+            ),
+            (
+                Some("image/png"),
+                Some("jp.co.celsys.clipstudiopaint.googleplay")
+            )
+        );
+
+        // 他アクション + .clip ファイル -> application/x-clip + CLIP STUDIO パッケージ
+        assert_eq!(
+            resolve_android_plugin_open_params("action.other", "/tmp/work.clip"),
+            (
+                Some("application/x-clip"),
+                Some("jp.co.celsys.clipstudiopaint.googleplay")
+            )
+        );
+
+        // 他アクション + .png / .jpg -> MIME のみまたは None、パッケージは None
+        assert_eq!(
+            resolve_android_plugin_open_params("action.other", "/tmp/work.png"),
+            (Some("image/png"), None)
+        );
+        assert_eq!(
+            resolve_android_plugin_open_params("action.other", "/tmp/work.jpg"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn test_resolve_open_target_path_with_and_without_transform() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("catalog.db");
+        let data_dir = temp.path().join("data");
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = crate::db::Database::open(&db_path).expect("DB初期化失敗");
+        let thumb_store = Arc::new(
+            crate::db::ThumbnailStore::open_in_memory().expect("サムネストア初期化失敗"),
+        );
+        let pipeline = crate::pipeline::ThumbnailPipeline::new(
+            db.clone(),
+            Arc::clone(&thumb_store),
+            cache_dir.clone(),
+        );
+        let plugins = Arc::new(crate::plugins::FormatPluginRegistry::new(&[], &data_dir));
+        let state = AppState::new(
+            db,
+            thumb_store,
+            data_dir,
+            cache_dir.clone(),
+            pipeline,
+            plugins,
+        );
+
+        let img_path = temp.path().join("board_src_40x20.png");
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(40, 20));
+        img.save(&img_path).expect("テストPNG保存失敗");
+        let img_path_str = img_path.to_string_lossy().to_string();
+
+        // 1. 無変換時は元パスがそのまま返り、board_open_temp は作成されないこと
+        let no_transform = resolve_open_target_path(
+            &state,
+            None,
+            Some(img_path_str.clone()),
+            None,
+            false,
+            false,
+            Some(0.0),
+        )
+        .expect("無変換パス解決に失敗");
+        assert_eq!(no_transform, img_path_str);
+        assert!(!cache_dir.join("board_open_temp").exists());
+
+        // 2. クロップ (w=0.5 -> 20x20) + 90度回転 -> board_open_temp 配下に PNG が生成されること
+        let crop = crate::models::NormalizedCropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        };
+        let transformed_path = resolve_open_target_path(
+            &state,
+            None,
+            Some(img_path_str),
+            Some(&crop),
+            true,
+            false,
+            Some(90.0),
+        )
+        .expect("変換パス解決に失敗");
+        let out_path = Path::new(&transformed_path);
+        assert!(out_path.exists());
+        assert_eq!(out_path.parent().unwrap(), cache_dir.join("board_open_temp"));
+        let decoded = image::open(out_path).expect("生成PNG読み込み失敗");
+        assert_eq!(decoded.width(), 20);
+        assert_eq!(decoded.height(), 20);
+
+        state.thumb_pipeline.shutdown();
     }
 }
 

@@ -100,9 +100,10 @@ src/
 │   │   ├── ImageViewerModal.tsx    # 原寸画像表示モーダル、回転・反転・パン・ズーム・レスポンシブバー
 │   │   └── useViewerGestures.ts    # マウス・タッチジェスチャー制御（ピンチ・スワイプ・長押し450ms）
 │   ├── Moodboard/
-│   │   ├── MoodboardCanvas.tsx     # 無限キャンバス、画像/メモ/グループ自由配置、複数選択、非破壊クロップ、PNG出力
-│   │   ├── MoodboardToolbar.tsx    # 上部共通ツールバー（2モード自動並べ替えメニュー、複数選択モード、エクスポート、ズーム）
-│   │   ├── GroupActionBar.tsx      # 複数選択・グループ選択時アクションバー（グループ化、インライン名編集、低彩度6色、ロック、Z順、解除）
+│   │   ├── MoodboardCanvas.tsx     # 無限キャンバス、画像/メモ/グループ自由配置、複数選択、非破壊クロップ、スコープ別PNG出力、グループ/空白右クリックメニュー
+│   │   ├── MoodboardToolbar.tsx    # 上部共通ツールバー（2モード自動並べ替えメニュー、複数選択モード、アプリに送る/出力、ズーム）
+│   │   ├── GroupActionBar.tsx      # 複数選択・グループ選択時アクションバー（グループ化、アプリに送る、インライン名編集、低彩度6色、ロック、Z順、解除）
+│   │   ├── MoodboardSendMenu.tsx   # ボード全体/グループ/複数選択共通の外部アプリ送信・コピー・PNG保存・出力オプションメニュー
 │   │   └── AddToBoardModal.tsx     # タイムライン画像追加モーダル（遷移タイマー安全解放・エラー通知付き）
 │   ├── ContextMenu/
 │   │   ├── ContextMenu.tsx         # 右クリック/長押しメニュー（デスクトップ座標クランプ / モバイルボトムシート / ボードグループ操作）
@@ -130,10 +131,11 @@ src/
 │   └── types.ts                    # ContextMenuActionPlugin / ActionContext 型定義
 └── utils/
     ├── menuPosition.ts             # フローティングメニュー座標クランプ、セーフエリア読取、サブメニュー方向判定
-    ├── boardCrop.ts                # ムードボード非破壊クロップ・反転幾何計算、位置補償、変換判定
+    ├── boardCrop.ts                # ムードボード非破壊クロップ・反転・回転正規化・幾何計算、位置補償、実効変換判定
     ├── moodboardGroup.ts           # ムードボード低彩度6色グループパレット、グループ外枠AABB・移動・Z順一括計算
     ├── moodboardLayout.ts          # ムードボード自動並べ替え（サイズ維持 preserveSize / 横幅中央値揃え uniformWidth）
-    ├── moodboardExporter.ts        # ムードボードPNG 1枚画像合成エクスポート（グループ枠背面描画対応）
+    ├── moodboardAppTargets.ts       # ムードボード送信先候補解決（command定義プラグイン・カスタム外部アプリ・OS既定アプリ）
+    ├── moodboardExporter.ts        # ムードボードPNG 1枚画像合成エクスポート（グループ枠背面描画・グループ要素抽出対応）
     ├── imageMetadata.ts            # フォーマット解析、可逆/非可逆判定、生データ比・圧縮率計算
     ├── gestureMath.ts              # ピンチズーム・パン境界クランプ・スワイプ方向判定
     ├── webDropParser.ts            # Web/ローカルD&D解析、WebView2 ネイティブパス解決連携
@@ -221,8 +223,9 @@ src/
   * **カメラの自動追従 (Zoom to Fit) と単一トランザクション一括保存**:
     * 配置後の全要素（ロック済み要素およびグループ外枠を含む）の外接矩形 `overallBounds` を算出し、キャンバス中央へカメラ（`pan`, `zoom`）を自動フィット。
     * 算出された `itemUpdates` と `noteUpdates` を `backendApi.batchUpdateBoardLayout` により単一 SQLite トランザクションで高速に一括永続化。
-  * **PNG 1枚画像エクスポートとの統合 (`moodboardExporter.ts`)**:
+  * **PNG 1枚画像エクスポート＆スコープ別送信 (`moodboardExporter.ts`, `moodboardAppTargets.ts`, `MoodboardSendMenu.tsx`)**:
     * `calculateMoodboardExportLayout` がグループ枠の外接矩形を含めて全体 AABB を拡張し、`renderMoodboardToPngBytes` が `computeGroupRenderZIndex` に従って所属メンバーの背面に低彩度角丸背景・枠線・ヘッダーバー・グループ名タイトルを Canvas 描画する。
+    * `collectGroupExportElements`（`moodboardExporter.ts`）と `resolveBoardSendAppTargets`（`moodboardAppTargets.ts`）により、ボード全体・単一グループ・複数選択範囲の 3 スコープ出力、グループ枠／重なりメモの同梱切替、および `command` 定義付きプラグインを含む送信先一覧構築を共通化している（詳細は §22 を参照）。
 * **共通詳細情報パネル連携 (`ImageDetailPanel`)**:
   * タイムラインのビューアモーダルとムードボードのキャンバス右下で全く同一のコンポーネントを利用し、UI/UX の一貫性を担保。
   * 選択中画像の詳細をキーボードショートカット `I` またはアクションバーの「詳細情報」ボタンで即座に展開・格納。
@@ -1009,12 +1012,14 @@ flowchart TD
   * バックエンドが `PluginActionDefinition` に親フォーマットプラグインの `plugin_id` を自動付与して返却するため、フロントエンド側で不安定な正規表現推測を行うことなく、親プラグインの有効/無効状態およびアクション自身の有効/無効状態を `isPluginIdEnabled` で正確に判定。
 * **ムードボードへのコンテキストメニュー適用 (`MoodboardCanvas.tsx`, `ContextMenu.tsx`)**:
   * ムードボード上の画像アイテム（`BoardItem`）右クリック時に `openContextMenu({ x, y, record, boardItemContext })` を呼び出し、タイムラインやビューワと共通のファイル操作・外部アプリ連携（CLIP STUDIO PAINTで開く等）を提供。
-  * `boardItemContext`（`BoardItemContextMenuProps`）には現在の `crop`（`NormalizedCropRect | null`）、`flipH`、`flipV`、および `onStartCrop` / `onResetCrop` コールバックを含め、コンテキストメニュー上部の「ボード配置操作」セクションに最前面へ移動、最背面へ移動、左右反転、上下反転、未ロック時の「クリッピングを編集」、クロップ済みかつ未ロック時の「クリッピングをリセット」、位置ロック切替、ボードから外すを統合表示する。
-  * さらに `ContextMenu.tsx` は `boardCtx` から有効変換をまとめた `boardTransform: ImageTransformParams | undefined` を構築して `ActionContext.transform` および `executeSimilarImageSearch` へ引き渡し、右クリックからの画像コピー・類似画像Web検索が見かけ通りの切り抜き＋反転状態で実行されるようにする。
+  * `boardItemContext`（`BoardItemContextMenuProps`）には現在の `crop`（`NormalizedCropRect | null`）、`flipH`、`flipV`、`rotation`、および `onStartCrop` / `onResetCrop` コールバックを含め、コンテキストメニュー上部の「ボード配置操作」セクションに最前面へ移動、最背面へ移動、左右反転、上下反転、未ロック時の「クリッピングを編集」、クロップ済みかつ未ロック時の「クリッピングをリセット」、位置ロック切替、ボードから外すを統合表示する。
+  * さらに `ContextMenu.tsx` は `boardCtx` から有効変換をまとめた `boardTransform: ImageTransformParams | undefined`（`crop` / `flipH` / `flipV` / `rotation`）を構築して `ActionContext.transform`（`action.open_default`、カスタムアプリ、動的プラグインアクション、`action.copy_image`、`action.search_similar_web`）および `executeSimilarImageSearch` へ引き渡し、右クリックからの画像コピー・類似画像Web検索・外部アプリ起動が見かけ通りの切り抜き＋反転＋回転状態で実行されるようにする。また `boardCtx && boardTransform` が真のときのみ `action.open_default` 直下に「元ファイルを開く」（`contextMenu.openOriginalFile`）を表示し、変換パラメータなしで `openFileWithDefaultApp({ id })` を実行できるようにする（無変換時は非表示）。
   * 右クリックメニューから「ゴミ箱へ移動」が実行された場合も `timelineRefreshTick` の変化を検知してボードアイテム一覧を即座に再同期。
 * **プラグイン管理 & 外部アプリ連携設定モーダル (`ContextMenuSettingsModal.tsx`)**:
   * **「プラグイン管理」タブ**: 導入済み・ビルトインプラグイン（`format.raw`, `archive.zip` 等）一覧の表示、個別の有効/無効（ON/OFF）トグル、「ZIPから追加」「フォルダから追加」によるワンクリック導入、プラグインフォルダを開くボタン、即時再読込ボタンを提供。`handleTogglePlugin` で有効/無効を切り替えた際は、`updateAppSettings` と一覧再取得（`fetchPlugins`）の完了直後に `await backendApi.rescan()` を呼び出してから `refreshTimeline()` を実行し、監視フォルダの再スキャンとタイムライン更新を即座に反映。
-  * **「カスタム外部アプリ連携」タブ**: 任意の外部ペイントソフトやツールの実行ファイルパス、引数テンプレート（`{path}` 置換）、対象拡張子リスト（カンマ区切り）を GUI から追加・編集・削除可能。
+  * **「カスタム外部アプリ連携」タブ**: 任意の外部ペイントソフトやツールの実行ファイルパス（デスクトップ環境では「参照...」ファイル選択ダイアログも利用可）、引数テンプレート（`{path}` 置換）、対象拡張子リスト（カンマ区切り）を GUI から追加・編集・削除可能。
+    * Windows エクスプローラーの「パスのコピー」等で付与される前後引用符（`"` / `'`）は保存時（フロントエンド `normalizeExternalAppPath`）および実行時（バックエンド `resolve_external_app_command`）の二重防御で自動サニタイズし、引用符付き実行ファイル＋先頭引数の組み合わせにも対応。
+    * バックエンド `open_file_with_app` はパス区切り文字を含む指定時に実行ファイルの実在性とディレクトリ誤指定を事前検証し、失敗時はログ出力および `AppError` 返却を行い、コンテキストメニュー側（`ContextMenu.tsx`）でもエラートースト（`showCopyToast(..., "error")`）でユーザーへ失敗理由を即時通知する。
 * **環境非依存・モバイル互換原則（最重要設計）**:
   * **初期設定の環境独立性**: `AppSettings` の `custom_context_menu_items` 初期値は空配列 `[]` とし、特定OS依存パスや特定プラグインIDを本体コードにハードコードしない。
   * **プラットフォーム抽象化レイヤー**:
@@ -1122,7 +1127,7 @@ flowchart TD
 ### 14.2 ネイティブ連携コンポーネント詳細
 1. **`AndroidMediaPlugin.kt` (`src-tauri/gen/android/app/src/main/java/com/imagemediaviewer/desktop/`)**:
    * `@TauriPlugin` アノテーションを持つネイティブ Kotlin プラグイン。
-   * `@Command openFile(invoke)`: `FileProvider.getUriForFile` により安全な `content://com.imagemediaviewer.desktop.fileprovider` URI を動的発行し、`FLAG_GRANT_READ_URI_PERMISSION` を付与。MIME タイプを自動判定（`.clip` は `application/x-clip`）し、指定されたパッケージ（`jp.co.celsys.clipstudiopaint.googleplay` 等）または OS 標準 Chooser シートを表示。
+   * `@Command openFile(invoke)`: `FileProvider.getUriForFile` により安全な `content://com.imagemediaviewer.desktop.fileprovider` URI を動的発行し、`FLAG_GRANT_READ_URI_PERMISSION` を付与。`commands.rs` の `resolve_android_plugin_open_params` により実ファイル拡張子基準で MIME タイプ（`.clip` は `application/x-clip`、`.png` は `image/png`、その他は自動判定）を解決し、指定されたパッケージ（`action.open_clip_studio` または `.clip` 指定時は `jp.co.celsys.clipstudiopaint.googleplay`）または OS 標準 Chooser シートを表示。
    * `@Command openFolder(invoke)`: `DocumentsContract` を用いて Android 標準 Files アプリ（`content://com.android.externalstorage.documents/document/primary%3A<相対パス>`）をダイレクト起動。フォールバックとして MIME `resource/folder` の Intent Chooser およびストレージ設定画面表示と Toast フィードバックを多層的に実装。
    * `@Command trashFile(invoke)`: `File.delete()` を実行し、Scoped Storage 制約による失敗時は `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` に対する ContentResolver 削除を試行。削除後は `MediaScannerConnection.scanFile` で OS メディアインデックスを即座に更新。
    * `@Command copyImage(invoke)`: ファイル実在検証後、`FileProvider.getUriForFile` で `content://` URI を生成し、Android システムサービスの `ClipboardManager` へ `ClipData.newUri(activity.contentResolver, "Image", contentUri)` として設定。
@@ -1146,14 +1151,14 @@ flowchart TD
 ### 14.4 画像クリップボードコピー＆類似画像Web検索の多層連携設計 (`ipc.ts`, `registry.ts`, `similar_search.rs`, `commands.rs`)
 * **全プラットフォーム統一クリップボードコピー (`copyImageWithToast`, `copyImageViaBrowserCanvasFallback`, `copy_image_to_clipboard`)**:
   * `action.copy_image` のモバイル非表示制限および `copyImageWithToast` 冒頭の早期リターンを廃止し、Android を含む全プラットフォームで `backendApi.copyImageToClipboard` を最優先実行。
-  * **オンザフライ切り抜き＋反転対応＆容量ゼロ設計 (`copy_image_to_clipboard_with_transform`)**: `copyImageWithToast`、`copyImageToClipboard`、および Rust コマンド `copy_image_to_clipboard` はオプショナルな変換パラメータ `crop?: NormalizedCropRect | null`, `flipH?: boolean`, `flipV?: boolean` を受け取れる契約を持つ（未指定時は互換維持のため余分なキーを含めない）。デスクトップ環境では `load_oriented_dynamic_image` の結果に対しインメモリで `apply_image_crop_and_flip` を適用してクリップボードへ転送し、ディスクへの一時ファイル保存ゼロを達成。
-  * **Android バックエンド処理**: `load_oriented_dynamic_image` を共通ヘルパーとして切り出し（DRY）、アーカイブ仮想パス（`!/`）・プラグイン形式・EXIF `orientation != 1`、または有効なクロップ／反転（`needs_transform`）が必要な画像はデコード・変換（`apply_image_crop_and_flip`）してキャッシュ配下 `imv_share_cache/clipboard_image.png` へ単一上書き保存してから `android_native::copy_image` を呼び出す。無変換の正立通常ファイルは実パスを直接 `android_native::copy_image` へ渡し、ムードボード合成PNG（`copy_png_bytes_to_clipboard`）も `imv_share_cache/clipboard_board.png` 経由でコピー。
-  * **ブラウザ Canvas フォールバック (`copyImageViaBrowserCanvasFallback`)**: バックエンドコピー失敗時、画像IDが存在すれば Canvas フォールバックを実行。非同期画像ロードと `canvas.toBlob` 待機による User Activation 消失を防ぐため、`new ClipboardItem({ "image/png": blobPromise })` で `Promise<Blob>` を直接渡す方式を優先し、`ClipboardItem` が `Promise` 未対応の環境・テストモック向けには解決済み `Blob` を渡す同期再試行フォールバックを備える。有効な `transform`（`ImageTransformParams`）が渡された場合は元画像サイズから `(sx, sy, sw, sh)` を切り抜いて Canvas 寸法を切り抜きサイズに設定し、さらに `ctx.save()` / `ctx.translate()` / `ctx.scale()` で可視領域その場反転を描画してからエンコードする（無変換時は従来どおり `ctx.drawImage(img, 0, 0)` のみを実行）。
+  * **オンザフライ切り抜き＋反転＋回転対応＆容量ゼロ設計 (`copy_image_to_clipboard_with_transform`)**: `copyImageWithToast`、`copyImageToClipboard`、および Rust コマンド `copy_image_to_clipboard` はオプショナルな変換パラメータ `crop?: NormalizedCropRect | null`, `flipH?: boolean`, `flipV?: boolean`, `rotation?: number` を受け取れる契約を持つ（未指定時は互換維持のため余分なキーを含めない）。デスクトップ環境では `load_oriented_dynamic_image` の結果に対しインメモリで `apply_image_transform`（`apply_image_crop_and_flip` ＋ 90°/180°/270° 無劣化回転または `rotate_rgba_arbitrary` 任意角回転）を適用してクリップボードへ転送し、ディスクへの一時ファイル保存ゼロを達成。
+  * **Android バックエンド処理**: `load_oriented_dynamic_image` を共通ヘルパーとして切り出し（DRY）、アーカイブ仮想パス（`!/`）・プラグイン形式・EXIF `orientation != 1`、または有効なクロップ／反転／回転（`needs_transform`）が必要な画像はデコード・変換（`apply_image_transform`）してキャッシュ配下 `imv_share_cache/clipboard_image.png` へ単一上書き保存してから `android_native::copy_image` を呼び出す。無変換の正立通常ファイルは実パスを直接 `android_native::copy_image` へ渡し、ムードボード合成PNG（`copy_png_bytes_to_clipboard`）も `imv_share_cache/clipboard_board.png` 経由でコピー。
+  * **ブラウザ Canvas フォールバック (`copyImageViaBrowserCanvasFallback`)**: バックエンドコピー失敗時、画像IDが存在すれば Canvas フォールバックを実行。非同期画像ロードと `canvas.toBlob` 待機による User Activation 消失を防ぐため、`new ClipboardItem({ "image/png": blobPromise })` で `Promise<Blob>` を直接渡す方式を優先し、`ClipboardItem` が `Promise` 未対応の環境・テストモック向けには解決済み `Blob` を渡す同期再試行フォールバックを備える。有効な `transform`（`ImageTransformParams`）が渡された場合は元画像サイズから `(sx, sy, sw, sh)` を切り抜き、回転角が 0° 以外のときは回転後 AABB 寸法（90°/270° は幅高入替、任意角は `ceil(sw*|cos|+sh*|sin|)`）の Canvas へ中心基準で `ctx.rotate(rad)` ＋ `ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1)` 描画を行ってからエンコードする（無変換時は従来どおり `ctx.drawImage(img, 0, 0)` のみを実行）。
 * **類似画像Web検索のモジュール分離と多層ルーティング (`registry.ts`, `similar_search.rs`, `commands.rs`)**:
-  * **バックエンド責務分離とデータ駆動設計 (`similar_search.rs`)**: 類似画像検索ロジックおよびユニットテストを `commands.rs` から独立モジュール `similar_search.rs` へ移設・刷新し、`commands.rs` の `upload_image_for_similar_search` は `execute_similar_search_upload` へ委譲する。検索エンジン種別は `SimilarSearchEngine`（`GoogleLens`, `Yandex`, `Bing`, `SauceNao`）で識別し、各エンジンのブラウザ自動 POST フォーム仕様を `BrowserFormSpec`（`BrowserFormPayloadKind::BinaryFileField` / `Base64HiddenField`）の定数テーブル `browser_form_spec(engine)` でデータ駆動管理する。
-  1. **クリップボード保持**: プラットフォームを問わず最初に `backendApi.copyImageToClipboard` を実行し、失敗時は `console.warn` で警告を記録した上で `copyImageViaBrowserCanvasFallback` へフォールバック。`executeSimilarImageSearch` の第6引数 `transform?: ImageTransformParams` に有効な変換が存在する場合（`resolveEffectiveTransform` / `hasEffectiveImageTransform`）は `{ id, crop, flipH, flipV }` 付きでクリップボードコピーと Canvas フォールバックを実行し、無変換時は従来どおり `copyImageToClipboard(recordId)` を呼び出す。
-  2. **直リンク画像URLのみの `urlTemplate` 優先と変換時バイパス (`isLikelyDirectImageUrl`)**: `sourceUrl` が `http(s)://` で始まる場合でも、Pixiv 作品ページ（`pixiv.net/artworks/...`）・X ポストページ（`x.com/.../status/...`）・Pinterest ピンページ等の HTML 記事 URL や、`localhost` / `127.0.0.1` / `::1` / `0.0.0.0` / `pximg.net` 等の直接取得不可・Hotlink 制限ドメインを誤って `urlTemplate` へルーティングしないよう、`isLikelyDirectImageUrl` で画像拡張子末尾（`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif`, `.jfif`）または既知画像 CDN パターン（`pbs.twimg.com/media/` + `format=` クエリ等）と判定された場合のみ `urlTemplate` で直接検索を開く。さらに**ムードボード上でクロップまたは反転が適用された画像（`hasVisualTransform === true`）では、公開直リンク `sourceUrl` があっても元URL検索では可視領域と一致しないため `urlTemplate` を強制バイパス**し、記事 URL 等と同様に手順3以降のオンザフライ変換・アップロード経路へ誘導する。
-  3. **オンザフライ切り抜き＋反転と拡張 IPC 契約 (`apply_image_crop_and_flip`, `SimilarSearchUploadResult`)**: バックエンドは `load_oriented_dynamic_image` による正立デコード直後に `apply_image_crop_and_flip` を通し、`is_effective_crop` が `true` の場合は安全クランプ済み矩形で `crop_imm` 切り抜きを行い、続いて切り抜き後の可視領域そのものに対して `fliph()` / `flipv()` を適用する（無変換時は加工なしの透過返却）。その後、長辺 1000px 以内へ縮小・JPEG（品質 85）エンコードし、`upload_image_for_similar_search`（引数に `engineName`, `locale`, `crop`, `flipH`, `flipV` を対応。フロントエンドからは変換時のみ `crop`, `flipH`, `flipV` を送信）から `SimilarSearchUploadResult { resultUrl, sharedNatively, openedViaForm, method, diagnostic }`（`method` は `"browser_form"` | `"direct_upload"` | `"android_share"` | `"fallback"`）を返却する。切り抜き済み画像の恒久ファイル保存は行わず容量消費ゼロを保つ。
+  * **バックエンド責務分離とデータ駆動設計 (`similar_search.rs`)**: 類似画像検索ロジックおよびユニットテストを `commands.rs` から独立モジュール `similar_search.rs` へ移設・刷新し、`commands.rs` の `upload_image_for_similar_search` は `execute_similar_search_upload_with_transform`（および後方互換ラッパー `execute_similar_search_upload`）へ委譲する。検索エンジン種別は `SimilarSearchEngine`（`GoogleLens`, `Yandex`, `Bing`, `SauceNao`）で識別し、各エンジンのブラウザ自動 POST フォーム仕様を `BrowserFormSpec`（`BrowserFormPayloadKind::BinaryFileField` / `Base64HiddenField`）の定数テーブル `browser_form_spec(engine)` でデータ駆動管理する。
+  1. **クリップボード保持**: プラットフォームを問わず最初に `backendApi.copyImageToClipboard` を実行し、失敗時は `console.warn` で警告を記録した上で `copyImageViaBrowserCanvasFallback` へフォールバック。`executeSimilarImageSearch` の第6引数 `transform?: ImageTransformParams` に有効な変換が存在する場合（`resolveEffectiveTransform` / `hasEffectiveImageTransform`）は `{ id, crop, flipH, flipV, rotation? }` 付きでクリップボードコピーと Canvas フォールバックを実行し、無変換時は従来どおり `copyImageToClipboard(recordId)` を呼び出す。
+  2. **直リンク画像URLのみの `urlTemplate` 優先と変換時バイパス (`isLikelyDirectImageUrl`)**: `sourceUrl` が `http(s)://` で始まる場合でも、Pixiv 作品ページ（`pixiv.net/artworks/...`）・X ポストページ（`x.com/.../status/...`）・Pinterest ピンページ等の HTML 記事 URL や、`localhost` / `127.0.0.1` / `::1` / `0.0.0.0` / `pximg.net` 等の直接取得不可・Hotlink 制限ドメインを誤って `urlTemplate` へルーティングしないよう、`isLikelyDirectImageUrl` で画像拡張子末尾（`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif`, `.jfif`）または既知画像 CDN パターン（`pbs.twimg.com/media/` + `format=` クエリ等）と判定された場合のみ `urlTemplate` で直接検索を開く。さらに**ムードボード上でクロップ・反転・回転が適用された画像（`hasVisualTransform === true`）では、公開直リンク `sourceUrl` があっても元URL検索では可視領域と一致しないため `urlTemplate` を強制バイパス**し、記事 URL 等と同様に手順3以降のオンザフライ変換・アップロード経路へ誘導する。
+  3. **オンザフライ切り抜き＋反転＋回転と拡張 IPC 契約 (`apply_image_transform`, `SimilarSearchUploadResult`)**: バックエンドは `load_oriented_dynamic_image` による正立デコード直後に `apply_image_transform` を通し、`is_effective_crop` が `true` の場合は安全クランプ済み矩形で `crop_imm` 切り抜きを行い、続いて切り抜き後の可視領域そのものに対して `fliph()` / `flipv()` を適用し、最後に `normalize_rotation_degrees` に応じて時計回り回転（90°/180°/270° は無劣化回転、それ以外はバイリニア補間＋透過背景 `rotate_rgba_arbitrary`）を適用する（無変換時は加工なしの透過返却）。その後、長辺 1000px 以内へ縮小・JPEG（品質 85）エンコードし、`upload_image_for_similar_search`（引数に `engineName`, `locale`, `crop`, `flipH`, `flipV`, `rotation` を対応。フロントエンドからは有効変換時のみ対応キーを送信）から `SimilarSearchUploadResult { resultUrl, sharedNatively, openedViaForm, method, diagnostic }`（`method` は `"browser_form"` | `"direct_upload"` | `"android_share"` | `"fallback"`）を返却する。切り抜き済み画像の恒久ファイル保存は行わず容量消費ゼロを保つ。
   4. **デスクトップ環境: 一時 HTML 自動 POST フォーム方式 (`browser_form`)**:
      * `GoogleLens`（`https://lens.google.com/v3/upload?re=df&ep=gisb` + `hl` / `st`、`encoded_image`）、`Bing`（`https://www.bing.com/images/search?view=detailv2&iss=sbiupload&FORM=SBIHMP`、`imageBin` Base64）、`SauceNAO`（`https://saucenao.com/search.php`、`file`）については、ユーザーの実ブラウザセッション・Cookie・TLS 指紋を活かしてボット判定や検索結果URL形式変更の影響を回避するため、一時 HTML 自動 POST フォームを生成して既定ブラウザで開く（`openedViaForm: true`, `method: "browser_form"`）。
      * **HTML 安全性・戻るループ防止 (`build_auto_submit_html`)**: `<meta name="referrer" content="no-referrer">` を付与し、`html_escape` / `js_string_literal` により XSS・スクリプト破壊を防止、`fallback_paste_url` も `http(s)://` のみ許可。JS で Base64 JPEG から `File` + `DataTransfer` を構築して `<input type="file">` に復元し、送信する。ブラウザの「戻る」ボタン押下時は `performance.getEntriesByType("navigation")[0]?.type === "back_forward"`、`pageshow`（`ev.persisted`）、および `try/catch` で保護された `sessionStorage` フラグを検知して自動送信を抑止し、「再検索する」ボタン＋「検索ページを開く」リンクを表示して無限ループを防止する（`<noscript>` フォールバックも同梱）。
@@ -1495,6 +1500,44 @@ flowchart TD
 * **Zip Slip / パストラバーサル防止 (`commands.rs`)**: `install_plugin_from_path` を外部コマンド非依存の Rust `zip::ZipArchive` + `entry.enclosed_name()` 検証へ移行し、`open_archive_folder_core` に `resolve_archive_path_within_root` を導入して監視フォルダ外へのパストラバーサルを遮断。また `trash_file` 等では `is_quick_hash_referenced_elsewhere` で他画像の参照有無を確認してからサムネイルキャッシュを削除。
 * **プラグイン実行・トレイ常駐・ウィンドウ状態整合**: Windows での CLI プラグイン実行時に `CREATE_NO_WINDOW (0x0800_0000)` を付与し、動的ライブラリのロード結果（失敗含む）をキャッシュ。`AppState.stay_in_tray`（`Arc<AtomicBool>`）で設定変更とウィンドウクローズ挙動を即時同期し、終了時に `thumb_pipeline.shutdown()` を実行。Tauri 環境では `useWindowState.ts` の論理ピクセル保存を無効化して Rust 側の物理ピクセル保存（最大化時は非最大化サイズを保持）へ一元化。
 * **Android & ビルドスクリプト (`AndroidMediaPlugin.kt`, `MainActivity.kt`, `build-plugins.mjs`, `build-android.mjs`)**: `openFolder` の `Uri.encode(relPath)` による `%2F` エンコード修正、起動時 `extractAssetsPlugins` の既存プラグイン上書き防止、`CARGO_TARGET_DIR` 尊重、および macOS / Linux 環境向けの SDK / NDK / `JAVA_HOME` 探索・ホストツールチェイン自動選択を実装。
+
+---
+
+## 22. ムードボード「見えている状態」外部アプリ連携・回転変換・スコープ別出力設計
+
+### 22.1 非破壊回転対応と原寸一時 PNG 出力パイプライン (`similar_search.rs`, `commands.rs`, `boardCrop.ts`, `registry.ts`, `ipc.ts`)
+* **フロントエンド・バックエンド間の回転判定統一 (`ROTATION_EPSILON = 0.01`)**:
+  * `src/utils/boardCrop.ts`（`ROTATION_EPSILON`, `normalizeRotationDegrees`, `isRotationActive`, `hasEffectiveImageTransform`）および `src-tauri/src/similar_search.rs`（`ROTATION_EPSILON`, `normalize_rotation_degrees`, `is_effective_rotation`）で同一の角度正規化規則（非有限/`None` → `0.0`、`[0, 360)` 剰余正規化、`0°/360° ±0.01°` 未満は `0.0`）を共有し、浮動小数誤差による不要な再エンコードを防止。
+  * `ImageTransformParams`（`crop`, `flipH`, `flipV`, `rotation`）および `BoardItemContextMenuProps.rotation` を追加し、`ContextMenu.tsx` の `rawBoardTransform` → `boardTransform` 経由で `ActionContext.transform` へ引き渡す。
+* **変換適用順序と任意角度バイリニア回転 (`apply_image_transform`, `rotate_rgba_arbitrary`)**:
+  * バックエンドは画面表示と同一順序（`load_oriented_dynamic_image` による EXIF Orientation 補正 → `apply_image_crop_and_flip` による正規化クロップ・可視領域その場反転 → 時計回り回転）で原寸ピクセル解像度のまま変換を適用。
+  * 回転角 `norm_deg` が `90° / 180° / 270°`（`±0.01°` 以内）の場合は `rotate90()` / `rotate180()` / `rotate270()` で無劣化回転し、それ以外の任意角は `rotate_rgba_arbitrary`（出力寸法 `ceil(w*|cos θ| + h*|sin θ|) × ceil(w*|sin θ| + h*|cos θ|)`、中心基準逆写像による 4 近傍バイリニア補間、境界外 `[0, 0, 0, 0]` 透過）を外部クレート追加なしの純粋 Rust で実行する。
+* **オンデマンド一時 PNG 生成と決定論的キャッシュ掃除 (`resolve_open_target_path`, `build_transformed_temp_filename`, `cleanup_old_temp_files`)**:
+  * `open_file_with_default_app`、`open_file_with_app`、および `execute_plugin_action` の各 Tauri コマンドにオプショナル引数 `crop`, `flip_h`, `flip_v`, `rotation` を追加し、`spawn_blocking` 内で `resolve_open_target_path` を実行する（未指定・無変換時は余分な IPC キーを付けず、従来の元ファイル実体またはアーカイブ展開パスをそのまま返却）。
+  * 有効な変換がある場合は `state.cache_dir.join("board_open_temp")` へ原寸 PNG を書き出し、ファイル名は `build_transformed_temp_filename`（`sanitize_export_file_stem` による安全化＋`raw_path`, `rev`, 有効 `crop`, `flip_h`, `flip_v`, 正規化 `rotation` の BLAKE3 ハッシュ先頭 12 桁による `{stem}_{hash12}.png`）で決定論的に生成。書き出し後に `cleanup_old_temp_files(&temp_dir, 50)` で更新日時降順に最新 50 件のみを保持する。
+  * `open_board_export_in_app` が `state.data_dir.join("moodboard_exports")` へ書き出す一時 PNG についても同様に `cleanup_old_temp_files(&exports_dir, 50)` を呼び出してディスク肥大化を防止。
+* **「元ファイルを開く」による未加工実体アクセス (`ContextMenu.tsx`, `registry.ts`)**:
+  * `boardCtx && boardTransform` が真の（1つ以上の有効な変換が適用された）ムードボード画像のみ、`action.open_default` の直下に `contextMenu.openOriginalFile`（「元ファイルを開く」）を表示し、クリック時に変換パラメータなしの `backendApi.openFileWithDefaultApp({ id })` を実行して元ファイル実体（`.clip` 等）を直接開く（無変換時は非表示）。
+* **Android プラグインアクション MIME 解決の拡張子ベース化 (`resolve_android_plugin_open_params`)**:
+  * テスト容易性のため `#[cfg]` 外に配置した純粋関数 `resolve_android_plugin_open_params(action_id, target_path)` により、`.clip` は `Some("application/x-clip")`、`.png` は `Some("image/png")`、その他は `None` を返却し、`action_id == "action.open_clip_studio" || is_clip_file` の場合にパッケージ `jp.co.celsys.clipstudiopaint.googleplay` を指定する。これにより変換済み一時 PNG やボード出力 PNG をプラグインアクションへ渡した際に誤って `application/x-clip` が付与される問題を防止。
+
+### 22.2 ムードボード送信先解決・スコープ別 1 枚出力＆メニュー統合 (`moodboardAppTargets.ts`, `moodboardExporter.ts`, `MoodboardSendMenu.tsx`, `GroupActionBar.tsx`, `MoodboardCanvas.tsx`)
+* **送信先外部アプリ候補解決 (`src/utils/moodboardAppTargets.ts`)**:
+  * `resolveBoardSendAppTargets` が `BoardSendAppTarget[]`（`kind: "plugin" | "custom" | "default"`）を一元生成。
+  * プラグイン抽出時は否定パターン（`!def.id`, `!def.pluginId`）および `isPluginIdEnabled` に加え、`Boolean(def.command) || !def.extensions?.length || def.extensions に "png" を含む` を判定条件とすることで、`extensions: ["clip"]` かつ外部起動コマンド `command` を持つ CLIP STUDIO PAINT プラグイン等も合成 PNG の送信先候補として確実に提示する。続けて有効なカスタム外部アプリ（`custom:<正規化パス>`）と末尾の OS 既定アプリ（`default`）を連結する。
+* **グループ出力要素抽出＆重なりメモ判定 (`src/utils/moodboardExporter.ts`)**:
+  * `collectGroupExportElements({ group, items, notes, includeGroupFrame = true, includeOverlappingNotes = true })` により、対象グループ所属メンバーを抽出し、`computeGroupBounds(group, members)` の外接矩形 `[bounds.x, bounds.x + bounds.width] × [bounds.y, bounds.y + bounds.height]` 内に中心座標 `(note.x + note.width * note.scale / 2, note.y + note.height * note.scale / 2)` が含まれる `BoardNote` を重なりメモとして検出し、`overlappingNoteCount` と共に返却する。
+  * `buildExportScopeLabel(boardName, scopeName)` によりボード全体・グループ名・選択範囲件数の統一表示／保存名を生成する。
+* **共通送信・出力メニューと 4 つの UI 導線 (`MoodboardSendMenu.tsx`, `MoodboardToolbar.tsx`, `GroupActionBar.tsx`, `MoodboardCanvas.tsx`)**:
+  * **共通コンポーネント (`MoodboardSendMenu.tsx`)**: スコープヘッダー → 「ドローソフト・外部アプリで開く」（`appTargets` 全件＋「連携アプリを設定...」）→ 「出力・コピー」（クリップボードコピー／PNG 保存）→ 出力オプション（背景透過、`showGroupFrameOption` 時の「グループ枠・タイトルを含める」、`groupNotesCount > 0` 時の「重なりメモを含める（`{count}`件）」）を描画するセクション部品 `MoodboardSendMenuSections` と外側シェル `MoodboardSendMenu` へ分割統合。デスクトップでは `"bottom-right"`（ツールバー直下）・`"top-center"`（下部バー上側）・`"floating"`（`computeFloatingMenuPosition` + `ResizeObserver` による画面端クランプ）の 3 配置モードを切り替え、モバイル（`isCompact`）時はタップ貫通防止バックドロップ付きボトムシート（`max-h-[75dvh]`）として表示する。
+  * **スコープ別 4 導線と相互排他制御 (`MoodboardCanvas.tsx`)**:
+    * 出力ロジックは `MoodboardExportScope`（`"board" | "group" | "selection"`）、`resolveExportScopeData`、および `buildScopedExportPngBytes` へ統合。
+    1. **上部ツールバー (`MoodboardToolbar.tsx`)**: 「アプリに送る / 出力」（`Send` アイコン）からボード全体スコープで開閉。
+    2. **下部バー (`GroupActionBar.tsx`)**: グループ選択時および 2 枚以上選択時に「アプリに送る」ボタンを表示し、`actionBarSendMenuScope`（`"group" | "selection" | null`）で `MoodboardSendMenu`（デスクトップ `placement="top-center"`、モバイルボトムシート）を `backdrop-blur`・`overflow-x-auto` コンテナ外側から開閉。
+    3. **グループ枠右クリックメニュー (`groupContextMenu`)**: 静止右クリック（`suppressNextContextMenuRef` による右ドラッグパンとの競合抑止）時にグループを選択状態にし、`MoodboardSendMenuSections` によるグループ出力・出力オプションに加えて、グループ名変更（`groupRenameTriggerTick` 経由で `GroupActionBar` のインライン編集を起動）・ロック切替・最前面/最背面移動・グループ解除を提供。
+    4. **キャンバス空白領域右クリックメニュー (`canvasContextMenu`)**: 静止右クリック時に開き、要素が存在する場合の `MoodboardSendMenuSections`（ボード全体送信・コピー・PNG 保存・背景透過切替）に加え、貼り付け（右クリック位置配置）・メモ追加・全体表示を提供。
+  * 既存の画像 `ContextMenu`、メモ右クリックメニュー、各種送信・グループ・キャンバスメニューは `closeAllBoardMenus` により同時に複数開かないよう相互排他的にクローズする。
+
 
 
 

@@ -13,6 +13,7 @@ import {
   Crop,
   Eye,
   ExternalLink,
+  FileImage,
   FilterX,
   FlipHorizontal,
   FlipVertical,
@@ -705,6 +706,7 @@ export const ContextMenu: React.FC = () => {
         crop: hasBoardCrop ? boardCtx.crop : undefined,
         flipH: Boolean(boardCtx.flipH),
         flipV: Boolean(boardCtx.flipV),
+        rotation: boardCtx.rotation,
       }
     : undefined;
   const boardTransform =
@@ -717,6 +719,31 @@ export const ContextMenu: React.FC = () => {
     appSettings,
     detail
   ).filter((action) => !(boardCtx && action.id === "action.open_source_url"));
+
+  /**
+   * コンテキストメニュー内のアクション実行エラーをトースト通知する共通ヘルパー
+   *
+   * 変更理由: 通常アクション実行と「元ファイルを開く」実行でエラーメッセージ整形・通知ロジックの重複を防ぐため。
+   *
+   * @param err 捕捉したエラーオブジェクト
+   */
+  const showActionErrorToast = (err: unknown) => {
+    const errMsg =
+      err && typeof err === "object" && "message" in err
+        ? String((err as { message: unknown }).message)
+        : err instanceof Error
+        ? err.message
+        : String(err);
+    showCopyToast(
+      L(
+        `実行に失敗しました: ${errMsg}`,
+        `Failed to execute: ${errMsg}`,
+        `执行失败：${errMsg}`
+      ),
+      5000,
+      "error"
+    );
+  };
 
   const handleActionClick = async (action: (typeof actions)[0]) => {
     closeContextMenu();
@@ -734,8 +761,27 @@ export const ContextMenu: React.FC = () => {
 
     try {
       await action.execute(actionContext);
-    } catch (err) {
+    } catch (err: unknown) {
       console.error(`アクション [${action.id}] の実行に失敗しました:`, err);
+      showActionErrorToast(err);
+    }
+  };
+
+  /**
+   * ムードボード上の変換済み画像に対して変換パラメータ無しの元ファイル実体を既定アプリで開く
+   *
+   * 変更理由: クロップ・反転・回転適用中でもワンクリックで未加工の元ファイル（.clip等）を開けるようにするため。
+   */
+  const handleOpenOriginalFileClick = async () => {
+    const targetId = contextMenu.record?.id;
+    closeContextMenu();
+    if (!targetId) return;
+
+    try {
+      await backendApi.openFileWithDefaultApp({ id: targetId });
+    } catch (err: unknown) {
+      console.error("元ファイルを開く処理に失敗しました:", err);
+      showActionErrorToast(err);
     }
   };
 
@@ -1327,7 +1373,7 @@ export const ContextMenu: React.FC = () => {
           );
         }
 
-        return (
+        const buttonEl = (
           <button
             key={action.id}
             role="menuitem"
@@ -1342,6 +1388,26 @@ export const ContextMenu: React.FC = () => {
             <span className="truncate flex-1">{action.label(locale)}</span>
           </button>
         );
+
+        // 変更理由: ボード上でクロップ・反転・回転が適用されている画像では「既定のアプリで開く」が加工済み画像を渡すため、
+        // 直下に未変換の元ファイル実体を開く項目を追加して使い分けできるようにする。
+        if (action.id === "action.open_default" && boardCtx && boardTransform) {
+          return (
+            <React.Fragment key={action.id}>
+              {buttonEl}
+              <button
+                role="menuitem"
+                onClick={handleOpenOriginalFileClick}
+                className={`w-full text-left ${itemBtnPadding} flex items-center gap-2.5 transition-colors hover:bg-accent/20 hover:text-accent text-textPrimary`}
+              >
+                <FileImage className="w-4 h-4 flex-shrink-0" />
+                <span className="truncate flex-1">{t("contextMenu.openOriginalFile")}</span>
+              </button>
+            </React.Fragment>
+          );
+        }
+
+        return buttonEl;
       })}
 
       {!boardCtx && contextMenu.record && (

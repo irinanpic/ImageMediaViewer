@@ -89,6 +89,119 @@ export function rotatePointAroundCenter(
 }
 
 /**
+ * グループ単位エクスポート要素抽出関数の入力オプション
+ *
+ * 変更理由: グループ右クリックメニューやツールバーから特定グループのみを単一PNGとして出力／外部アプリ送信する際、
+ * グループ枠の有無やグループ枠内に中心が入る重なりメモの同梱可否を一貫したルールで制御するため。
+ */
+export interface CollectGroupExportElementsOptions {
+  /** 抽出対象のグループ */
+  group: BoardGroup;
+  /** ボード上の全画像アイテム一覧 */
+  items: BoardItem[];
+  /** ボード上の全付箋メモ一覧 */
+  notes: BoardNote[];
+  /** 出力結果にグループ枠自体を含めるか（デフォルト: true） */
+  includeGroupFrame?: boolean;
+  /** グループ枠内に中心点が含まれる重なりメモを含めるか（デフォルト: true） */
+  includeOverlappingNotes?: boolean;
+}
+
+/**
+ * グループ単位エクスポート要素抽出結果
+ */
+export interface CollectedGroupExportElements {
+  /** 対象グループに所属する画像アイテム配列 */
+  items: BoardItem[];
+  /** グループ枠に重なる付箋メモ配列（includeOverlappingNotes=false の場合は空配列） */
+  notes: BoardNote[];
+  /** 対象グループ配列（includeGroupFrame=true かつメンバー存在時は [group]、それ以外は空配列） */
+  groups: BoardGroup[];
+  /** オプション設定に関わらず検出されたグループ枠内重なりメモの総数 */
+  overlappingNoteCount: number;
+}
+
+/**
+ * 指定グループに所属するアイテム、グループ枠、およびグループ枠内に中心点が入る重なりメモを抽出する
+ *
+ * 変更理由: グループ枠内に配置した付箋メモをグループ書き出し時にも取りこぼさず同梱し、
+ * さらに UI 上で「重なりメモを含める ({count})」の件数表示と切り替えを正確に同期させるため。
+ *
+ * @param options 抽出対象グループ・全アイテム・全メモ・同梱オプション
+ * @return 抽出されたアイテム・メモ・グループ配列および重なりメモ件数
+ */
+export function collectGroupExportElements(
+  options: CollectGroupExportElementsOptions
+): CollectedGroupExportElements {
+  const {
+    group,
+    items,
+    notes,
+    includeGroupFrame = true,
+    includeOverlappingNotes = true,
+  } = options;
+
+  const members = items.filter((item) => item.groupId === group.id);
+  const bounds = computeGroupBounds(group, members);
+
+  if (!bounds) {
+    return {
+      items: members,
+      notes: [],
+      groups: [],
+      overlappingNoteCount: 0,
+    };
+  }
+
+  const minX = bounds.x;
+  const maxX = bounds.x + bounds.width;
+  const minY = bounds.y;
+  const maxY = bounds.y + bounds.height;
+
+  const overlappingNotes = notes.filter((note) => {
+    const safeWidth = Number.isFinite(note.width) ? note.width : 0;
+    const safeHeight = Number.isFinite(note.height) ? note.height : 0;
+    const safeScale = Number.isFinite(note.scale) ? note.scale : 1;
+    const centerX = note.x + (safeWidth * safeScale) / 2;
+    const centerY = note.y + (safeHeight * safeScale) / 2;
+    return centerX >= minX && centerX <= maxX && centerY >= minY && centerY <= maxY;
+  });
+
+  return {
+    items: members,
+    notes: includeOverlappingNotes ? overlappingNotes : [],
+    groups: includeGroupFrame ? [group] : [],
+    overlappingNoteCount: overlappingNotes.length,
+  };
+}
+
+/**
+ * ボード名と任意の出力スコープ名（グループ名や選択範囲名など）から表示・ファイル名向けのスコープラベルを生成する
+ *
+ * 変更理由: ボード全体・グループ単位・選択範囲単位の書き出し時において、
+ * トースト通知および一時ファイル名・デフォルト保存名の命名規則を一貫させるため。
+ *
+ * @param boardName ムードボード名
+ * @param scopeName グループ名または選択範囲ラベル（省略・空文字可）
+ * @return 整形済みのスコープラベル文字列
+ */
+export function buildExportScopeLabel(boardName: string, scopeName?: string | null): string {
+  const trimmedBoard = boardName.trim();
+  const trimmedScope = scopeName?.trim() ?? "";
+
+  if (trimmedBoard && trimmedScope) {
+    return `${trimmedBoard} - ${trimmedScope}`;
+  }
+  if (trimmedBoard) {
+    return trimmedBoard;
+  }
+  if (trimmedScope) {
+    return trimmedScope;
+  }
+  return "moodboard";
+}
+
+/**
  * ムードボード上の全アイテム・メモ・グループ枠から全体バウンディングボックス（AABB）と出力スケールを算出する
  *
  * 変更理由: 仕様書§3.2.2に基づき、クリッピング領域・回転・グループ枠のパディングおよびヘッダーを考慮した

@@ -18,3 +18,31 @@ export function getFileName(filePath?: string | null): string {
   if (!trimmed) return "";
   return trimmed.split(/[\\/]/).pop() || "";
 }
+
+/**
+ * 外部アプリのパス設定文字列を正規化する（前後空白と全体囲み引用符の除去）
+ *
+ * 変更理由: Windows エクスプローラーの「パスのコピー」等で付与される前後の
+ * ダブルクォート・シングルクォートを自動除去し、OS のプロセス起動 API へ
+ * そのまま渡せる実パスへ整形するため。
+ * 引用符の後ろにコマンドライン引数が続く入力（例: `"C:\app.exe" --flag`）は
+ * バックエンド側のコマンドパーサへ委ねるため無加工で保持する。
+ *
+ * @param rawPath ユーザー入力された実行ファイルパスまたはコマンド文字列
+ * @return 正規化済み文字列
+ */
+export function normalizeExternalAppPath(rawPath?: string | null): string {
+  if (!rawPath) return "";
+  const trimmed = rawPath.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      const inner = trimmed.slice(1, -1);
+      if (!inner.includes(first)) {
+        return inner.trim();
+      }
+    }
+  }
+  return trimmed;
+}
